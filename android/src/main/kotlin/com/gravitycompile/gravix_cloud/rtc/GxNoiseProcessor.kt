@@ -36,9 +36,6 @@ import java.nio.ByteBuffer
 internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProcessing {
   private const val TAG = "GravixNS"
   private const val SUMMARY_EVERY_S = 10
-  /** Singer mode makeup gain on built-in mics (dB), see applyMakeup. 0 until
-   * the singer level is measured on the test phones (one reading so far). */
-  internal const val SINGER_BUILTIN_MAKEUP_DB = 0f
 
   @Volatile private var handle = 0L
   @Volatile private var controller: AudioProcessingController? = null
@@ -81,6 +78,10 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
   // the recorder source singer mode asked for (GxSingerSource), null = kept
   @Volatile private var singerSource: Int? = null
   @Volatile private var makeupDb = 0f
+  // singer level normaliser (0.11.4, GravixSingerOptions.level*): the settings
+  // from Dart and what applyMakeup last set
+  @Volatile private var singerLevel = GxSingerLevel()
+  @Volatile private var levelMaxDb = 0f
   @Volatile private var decided = GxNsNative.ENGINE_OFF
   @Volatile private var decidedReason = "mode_off"
 
@@ -128,7 +129,7 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
   private var cpuTicks0 = -1L
   private var cpuWall0 = 0L
   private val statsBuf = IntArray(13)
-  private val statusBuf = IntArray(12)
+  private val statusBuf = IntArray(19)
 
   // ============================== audio thread ==============================
 
@@ -337,8 +338,9 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
   private fun bypassWanted(): Boolean = (musicBypassEnabled && musicActive) || singerMode
 
   /** Singer mode on / off (nsSetSingerMode from Dart, any thread); [source] = the GxSingerSource asked for. */
-  fun setSingerMode(on: Boolean, source: Int? = null) {
+  fun setSingerMode(on: Boolean, source: Int? = null, level: GxSingerLevel? = null) {
     singerSource = if (on) source else null
+    if (level != null) singerLevel = level
     if (singerMode == on) { applyMakeup("source"); return }
     singerMode = on
     val h = handle
@@ -350,24 +352,33 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
   }
 
   /**
-   * Singer mode on a built-in mic: the raw sources (MIC / VOICE_RECOGNITION /
-   * UNPROCESSED) have no HAL AGC and come in quiet (Redmi seat, MIC: sung
-   * median -39 dBFS, 2026-11-20). A fixed makeup gain on the bypassed signal,
-   * before the -1 dBFS limiter. Never on a wired / USB / Bluetooth input (a
-   * sound card or headset sets its own level) or the kept call source, and
-   * not while room music plays: on the PRE route it is in the same buffer and
-   * would be lifted with the voice (0.11.2 levels then).
+   * Singer mode gains on the bypassed signal, before the -1 dBFS limiter
+   * (0.11.4): the raw sources (MIC / VOICE_RECOGNITION / UNPROCESSED) have no
+   * HAL AGC and come in quiet (field: sung median -39 dBFS vs the -14 dBFS
+   * talk target). The level normaliser (boost-only by measurement, so a hot
+   * sound card gets nothing) on built-in mics (also an unknown route), wired
+   * and Bluetooth per the options, never USB (an interface sets its own
+   * level); the fixed makeup on built-in mics only. Neither while room music
+   * plays: on the PRE route it is in the same buffer and would be lifted with
+   * the voice.
    */
   @Synchronized
   private fun applyMakeup(why: String) {
-    val src = singerSource
-    val builtIn = route == "speaker" || route == "earpiece"
-    val want = if (singerMode && !musicActive && builtIn && src != null && src != GxSingerSource.VOICE_COMMUNICATION) SINGER_BUILTIN_MAKEUP_DB else 0f
+    val lv = singerLevel
+    val on = singerMode && !musicActive
+    val builtIn = route == "speaker" || route == "earpiece" || route == "unknown"
+    val routeOk = builtIn || (route == "wired" && lv.onWired) || (GxNsRoute.isBluetooth(route) && lv.onBluetooth)
+    val maxDb = if (on && lv.enabled && routeOk) lv.maxDb else 0f
+    val fixed = if (on && builtIn) lv.builtInMakeupDb else 0f
     val h = handle
-    if (h != 0L) GxNsNative.nativeSetBypassMakeup(h, want)
-    if (want != makeupDb) {
-      makeupDb = want
-      if (h != 0L) log("singerMakeup", decided, "db=$want why=$why source=$src route=$route")
+    if (h != 0L) {
+      GxNsNative.nativeSetSingerLevel(h, lv.targetDbfs, maxDb, lv.riseDbPerS)
+      GxNsNative.nativeSetBypassMakeup(h, fixed)
+    }
+    if (fixed != makeupDb || maxDb != levelMaxDb) {
+      makeupDb = fixed
+      levelMaxDb = maxDb
+      if (h != 0L) log("singerMakeup", decided, "levelMax=$maxDb target=${lv.targetDbfs} rise=${lv.riseDbPerS} fixed=$fixed why=$why source=$singerSource route=$route")
     }
   }
 
@@ -537,7 +548,7 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
     val h = handle
     if (h == 0L) return null
     val s = IntArray(10)
-    val st = IntArray(12)
+    val st = IntArray(19)
     GxNsNative.nativeStats(h, s)
     GxNsNative.nativeStatus(h, st)
     return mapOf(
@@ -548,6 +559,9 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
       "route" to route, "rate" to st[4], "latencySamples" to st[5], "agcGainDb" to st[6] / 100.0,
       "preGainDb" to st[7] / 100.0, "agcAppliedDb" to st[9] / 100.0, "preGainAppliedDb" to st[8] / 100.0,
       "pauseAttDb" to st[10] / 100.0, "musicDetected" to (st[11] != 0),
+      "preRmsDb" to st[12] / 100.0, "prePeakDb" to st[13] / 100.0, "postRmsDb" to st[14] / 100.0, "postPeakDb" to st[15] / 100.0,
+      "makeupDb" to st[16] / 100.0, "singerGainDb" to st[17] / 100.0, "singerLevelDb" to st[18] / 100.0,
+      "singerMode" to singerMode,
       "musicBypass" to (musicActive && musicBypassEnabled), "installed" to (controller != null),
       "shapeReject" to shapeReject,
       "studioModel" to studioEngine?.model?.id, "studioAttached" to studioAttached,
@@ -727,13 +741,19 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
       (if (cpu != null) " cpu=${String.format(java.util.Locale.US, "%.1f", cpu)}" else "") +
       " frames=${statsBuf[0]} underflows=${statsBuf[7]} switches=${statsBuf[9]} errors=$processErrors" +
       " music=${musicActive && musicBypassEnabled} musicDetected=$musicDetected agcDb=${statusBuf[6] / 100.0} preDb=${statusBuf[7] / 100.0}" +
-      " agcAppliedDb=${statusBuf[9] / 100.0} preAppliedDb=${statusBuf[8] / 100.0} pauseAttDb=${statusBuf[10] / 100.0}"
+      " agcAppliedDb=${statusBuf[9] / 100.0} preAppliedDb=${statusBuf[8] / 100.0} pauseAttDb=${statusBuf[10] / 100.0}" +
+      " pre=${statusBuf[12] / 100.0}/${statusBuf[13] / 100.0} post=${statusBuf[14] / 100.0}/${statusBuf[15] / 100.0}" +
+      " singer=$singerMode makeupDb=${statusBuf[16] / 100.0} singerGainDb=${statusBuf[17] / 100.0} singerLevelDb=${statusBuf[18] / 100.0}"
     log("summary", lastActive.coerceAtLeast(0), detail)
     emit(
       "summary",
       mapOf(
         "p50Us" to statsBuf[1], "p95Us" to statsBuf[2], "p99Us" to statsBuf[3], "maxUs" to statsBuf[4],
         "over" to statsBuf[5], "cpu" to cpu,
+        "preRmsDb" to statusBuf[12] / 100.0, "prePeakDb" to statusBuf[13] / 100.0,
+        "postRmsDb" to statusBuf[14] / 100.0, "postPeakDb" to statusBuf[15] / 100.0,
+        "agcAppliedDb" to statusBuf[9] / 100.0, "preGainAppliedDb" to statusBuf[8] / 100.0,
+        "makeupDb" to statusBuf[16] / 100.0, "singerGainDb" to statusBuf[17] / 100.0,
       ),
     )
     GxNsNative.nativeResetStats(h)

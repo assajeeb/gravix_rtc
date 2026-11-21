@@ -56,6 +56,8 @@ internal object GxNsNative {
   @JvmStatic external fun nativeResetMusic(h: Long)
   /** Makeup gain (dB, 0..18) on the bypassed (dry) signal, before the -1 dBFS limiter (singer mode). */
   @JvmStatic external fun nativeSetBypassMakeup(h: Long, db: Float)
+  /** Singer level normaliser on the bypass (0.11.4); maxDb 0 = off. */
+  @JvmStatic external fun nativeSetSingerLevel(h: Long, targetDbfs: Float, maxDb: Float, riseDbPerS: Float)
   @JvmStatic external fun nativeRequestReset(h: Long)
   @JvmStatic external fun nativeResetStats(h: Long)
 

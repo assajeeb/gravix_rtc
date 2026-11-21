@@ -100,8 +100,11 @@ typedef enum {
 #define GX_NS_EXT_SUPPRESS_DB 20
 #define GX_NS_EXT_SUPPRESS_BLOCKS 200
 #define GX_NS_MUSIC_FLOOR_DB 6     /* auto music: the NS takes at most this off the input */
-#define GX_NS_MUSIC_MAX_DBFS (-18) /* auto music: held boosts never lift the music over this */
-#define GX_NS_MAKEUP_MAX_DB 18       /* gx_ns_set_bypass_makeup ceiling */
+#define GX_NS_MUSIC_MAX_DBFS (-14) /* auto music: boosts never lift the music over this (0.11.4: was -18) */
+#define GX_NS_MAKEUP_MAX_DB 30       /* bypass makeup + singer level ceiling */
+#define GX_NS_SINGER_TARGET_DBFS (-16) /* singer level normaliser defaults (gx_ns_set_singer_level) */
+#define GX_NS_SINGER_MAX_DB 24
+#define GX_NS_SINGER_RISE_DB_S 3
 #define GX_NS_EXT_VS_RNN_DB 10 /* ... or this far under RNNoise (its shadow) on the same speech blocks */
 
 /* Why the active engine differs from the requested one (gx_ns_status.reason). */
@@ -179,6 +182,13 @@ typedef struct {
   float pause_att_db;       /* pause expander attenuation (>= 0) */
   int talk;                 /* the talk detector: this block is talk (or its hangover) */
   int music_detected;       /* auto music: the mic carries music, the chain is relaxed (2026-11-20) */
+  /* 0.11.4: levels of the last ~1 s window (dBFS, -120 = silence) and the
+   * bypass gains (singer mode) */
+  float pre_rms_db, pre_peak_db;   /* the input, before the pre-gain */
+  float post_rms_db, post_peak_db; /* the output, after the limiter */
+  float makeup_db;                 /* bypass gain applied now (fixed makeup + singer level) */
+  float singer_gain_db;            /* the singer level normaliser's gain (held in pauses) */
+  float singer_level_db;           /* its sung-level estimate (-120 = none yet) */
 } gx_ns_status;
 
 GX_NS_API void gx_ns_default_config(gx_ns_config *cfg);
@@ -206,11 +216,13 @@ GX_NS_API void gx_ns_reset_stats(struct gx_ns *st);
 GX_NS_API void gx_ns_set_pregain(struct gx_ns *st, int enabled);
 /* Auto music (2026-11-20): music played into the mic (a speaker, another app,
  * an instrument) is detected from the input itself (sustained, tonal, changing
- * notes, no speech pauses: about 3 s to enter, 3 s of non-music to leave).
+ * notes, no speech pauses: about 3 s to enter, 15 s of non-music to leave;
+ * 0.11.4, was 3 s: songs on a gapped input dropped out mid-song).
  * While detected, over ~300 ms: the NS keeps at least half of the input
  * (attenuation <= GX_NS_MUSIC_FLOOR_DB), the pause gate stays open and the
- * pause expander is off, the pre-gain and AGC hold their gains (no learning;
- * boosts capped so the music is not lifted over GX_NS_MUSIC_MAX_DBFS). Music
+ * pause expander is off, the pre-gain and AGC learn only slowly and only up
+ * (<= 1 dB/s, 0.11.4; boosts capped so the music is not lifted over
+ * GX_NS_MUSIC_MAX_DBFS). Music
  * bypass and engine off already take the chain out: detection then rests.
  * Off = exactly the chain without it. */
 GX_NS_API void gx_ns_set_auto_music(struct gx_ns *st, int enabled);
@@ -222,6 +234,15 @@ GX_NS_API void gx_ns_reset_music(struct gx_ns *st);
  * limiter (GX_NS_DEFAULT config limiter_dbfs, -1 dBFS), so a hot input is
  * limited, never clipped. 0..GX_NS_MAKEUP_MAX_DB; 0 = none (default). */
 GX_NS_API void gx_ns_set_bypass_makeup(struct gx_ns *st, float db);
+/* Singer level normaliser (0.11.4) while the bypass is on: boost-only, toward
+ * `target_dbfs` (sung-level estimate: block RMS over the noise floor averaged
+ * over ~2 s (10 dB louder for 0.5 s: ~0.2 s); blocks 12 dB under the estimate are not counted, so
+ * a quieter far-end echo or room sound does not pull it down), at most
+ * `max_db`, rising at most `rise_db_per_s` and only on voiced blocks (held in
+ * pauses), falling at once (<= 1 dB per 10 ms) when the singing gets louder.
+ * Adds to the fixed makeup; the sum is capped at GX_NS_MAKEUP_MAX_DB, then the
+ * -1 dBFS limiter. max_db 0 = off (default; the bypass is then bit-identical). */
+GX_NS_API void gx_ns_set_singer_level(struct gx_ns *st, float target_dbfs, float max_db, float rise_db_per_s);
 /* Detector features of the last block (tuning, gxns_replay --music):
  * [0] dip share, [1] tonal share, [2] note onsets in the window, [3] stable
  * peaks this block, [4] state (0/1), [5] relax amount 0..1, [6] music level dBFS. */

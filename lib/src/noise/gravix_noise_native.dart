@@ -17,6 +17,7 @@ import 'package:flutter/services.dart' show MissingPluginException, PlatformExce
 
 import '../rtc_core/src/support/native.dart';
 import '../rtc_core/src/track/options.dart';
+import '../room/gravix_singer_mode.dart' show GravixSingerOptions;
 import 'gravix_noise_capture.dart';
 import 'gravix_noise_options.dart';
 import 'gravix_noise_resolver.dart';
@@ -126,9 +127,15 @@ class GravixNoiseNative {
   /// Singer mode (Android): our chain bypassed and the capture [source]
   /// (`keep` | `mic` | `voiceRecognition` | `unprocessed`). Null: not on
   /// this platform.
-  static Future<Map<String, Object?>?> setSingerMode(bool on, String source) =>
-      _call('nsSetSingerMode', {'on': on, 'source': source});
+  /// [options] carries the singer level normaliser settings (0.11.4); null =
+  /// its defaults.
+  static Future<Map<String, Object?>?> setSingerMode(bool on, String source, {GravixSingerOptions? options}) => _call(
+    'nsSetSingerMode',
+    {'on': on, 'source': source, ...gravixSingerLevelArgs(options ?? const GravixSingerOptions())},
+  );
 
+  /// The native state. iOS: its nested state map (stats under `stats`);
+  /// Android (0.11.4; null before): the flat `nsStats` map, levels included.
   static Future<Map<String, Object?>?> getState() => _call('nsGetState', const {});
 
   static Future<Map<String, Object?>?> _call(String method, Map<String, Object?> args) async {
@@ -143,6 +150,17 @@ class GravixNoiseNative {
     }
   }
 }
+
+/// The singer level arguments of `nsSetSingerMode` (0.11.4).
+Map<String, Object?> gravixSingerLevelArgs(GravixSingerOptions o) => {
+  'levelNormalizer': o.levelNormalizer,
+  'levelTargetDbfs': o.levelTargetDbfs,
+  'levelMaxGainDb': o.levelMaxGainDb,
+  'levelRiseDbPerSec': o.levelRiseDbPerSec,
+  'levelOnWired': o.levelOnWired,
+  'levelOnBluetooth': o.levelOnBluetooth,
+  'builtInMakeupDb': o.builtInMakeupDb,
+};
 
 /// `nsConfigure` reply in one shape. Android: `{ok, installed, engine, reason,
 /// route, rate}`; iOS: its state map (`platform: ios`, `active`, `installed`,

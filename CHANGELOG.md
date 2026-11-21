@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.11.4 — 2026-11-22
+
+### Added
+- Android singer mode: **singer level normaliser**. With the NS chain bypassed, the raw MIC
+  source came in far under talk (field: sung median -39 dBFS vs the -14 dBFS talk target; a
+  wired headset mic measured -40). The normaliser lifts a quiet singer toward
+  `levelTargetDbfs` (-16), by at most `levelMaxGainDb` (+24 dB). The boost rises at most
+  `levelRiseDbPerSec` (3 dB/s), and only while someone sings. It holds in pauses and falls at
+  once when the singing gets louder; the -1 dBFS limiter then catches any peaks.
+  - It never cuts: a hot input such as a sound card at -12 dBFS gets nothing and is
+    bit-identical to before.
+  - A far-end echo or room sound more than 12 dB under the singing does not pull the boost
+    up, and a short bump or clap does not lock it.
+  - It applies on built-in and wired mics, on Bluetooth by measurement, and never on USB. It
+    is off while in-app room music plays.
+- `GravixSingerOptions` has new fields (all optional, defaults shown): `levelNormalizer`
+  (true), `levelTargetDbfs` (-16), `levelMaxGainDb` (24, max 30), `levelRiseDbPerSec` (3),
+  `levelOnWired` (true), `levelOnBluetooth` (true) and `builtInMakeupDb` (0: a fixed extra
+  gain on built-in mics).
+  - `GravixSingerOptions.fromJson` / `toJson` let you tune all of them from server config.
+- Levels in the NS state and report (Android): `preRmsDb`, `prePeakDb` (the mic input),
+  `postRmsDb` and `postPeakDb` (what is sent), plus `agcGainDb`, `preGainDb`, `makeupDb` and
+  `singerGainDb`.
+  - They are on `GravixNsState`, are refreshed by `refreshStats()`, and appear in
+    `GravixNsReport` on the 10 s `summary` step. The native `[GravixNS] summary` log line
+    carries them too.
+
+### Changed
+- Auto music holds **15 s** after the music stops (was 3 s): songs on a gapped input dropped
+  out every few seconds.
+  - While it is on, the music may reach -14 dBFS (was -18), and the gain learns slowly and
+    only upward (at most 1 dB/s) on the music itself, not on pauses or the room after the song.
+  - Talk with no music is bit-identical to 0.11.3. After a song, the relaxed chain lasts up
+    to 15 s.
+
+### Fixed
+- `GravixNoiseNative.getState()` returned null on Android: the method existed only on iOS. It
+  now returns the flat `nsStats` map, levels included.
+
+### Verified
+- Phones: Redmi Note 11 (built-in mic) and Infinix X6728 (wired headset), with RNNoise as in
+  the field.
+  - Stimulus: speech and a song from a speaker. Levels were measured on the sent signal
+    (capdump), Opus with DTX on to a loopback peer.
+
+  | Phone (route) | Normal talk | Singer talk | Singer song |
+  |---|---|---|---|
+  | Redmi (built-in) | -13.5 | -13.9 | -15.9 |
+  | Infinix (wired) | -14.1 | -16.0 | -16.4 |
+
+  - All values are dBFS. 0.11.3 singer mode was -21.5 / -23.2 on the Redmi; the Infinix
+    headset mic came in at -40.
+  - On the Infinix the boost takes about 8 s to reach +24 dB (the 3 dB/s rise limit).
+  - Normal-mode talk is unchanged: Redmi -13.5 vs -14.4 dBFS on 0.11.3, within run-to-run
+    variation.
+  - Song dips over 10 dB in singer mode: 11 of 280 frames on the Redmi, against 91 in normal
+    mode on 0.11.3.
+- Auto music on a real song capture (Infinix): about 3 dB louder, at the -14 dBFS cap, and it
+  stayed on through the song (1 toggle).
+  - Redmi: the voice-call capture still gates the sound in the HAL before Gravix NS, so auto
+    music does not engage there; singer mode is the fix for those phones.
+- Tests:
+  - C core: 15/15 ctest, ASan/UBSan clean. New `test_singer_level`: target, rise limit, max
+    cap, hot input untouched, echo, loud jump, short bump, route reset, off identical.
+    `test_music` adds the 15 s hold, a gapped song, boost-only learning and no climb on the
+    room after a song.
+  - Bit-identical to v0.11.3 on real captures with the normaliser off and no music detected.
+  - Dart: 2178 tests. Kotlin: 89 tests. Analyze is clean.
+- iOS: builds against the shared core (new status fields only); the singer normaliser is
+  Android-only.
+
 ## 0.11.3 — 2026-11-21
 
 ### Added

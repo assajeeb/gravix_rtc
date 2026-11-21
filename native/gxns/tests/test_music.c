@@ -193,14 +193,78 @@ int main(void) {
     free(bed);
   }
 
-  /* 2. leaves once the music stops (12 s music, then 8 s of speech-like bursts) */
+  /* 2. holds 15 s after the music stops, then leaves (12 s music, then 20 s of
+   * speech-like bursts; 0.11.4: the hold was 3 s) */
   {
     struct gx_ns *s1 = mk(1);
-    gen_music(x, SR * 12, -26, 5);
-    gen_speechlike(x + SR * 12, n - SR * 12, SR, -26);
-    run(s1, x, n, &f, &l);
+    const int n2 = SR * 32;
+    float *w = malloc(sizeof(float) * (size_t)n2);
+    gen_music(w, SR * 12, -26, 5);
+    gen_speechlike(w + SR * 12, n2 - SR * 12, SR, -26);
+    run(s1, w, n2, &f, &l);
     CHECK(f >= 0, "music detected");
-    CHECK(l >= 0 && l < 1200 + 450, "music left within 4.5 s of its end (last at %.2f s)", l / 100.0);
+    CHECK(l >= 1200 + 1300, "held at least 13 s after its end (last at %.2f s)", l / 100.0);
+    CHECK(l >= 0 && l < 1200 + 1650, "music left within 16.5 s of its end (last at %.2f s)", l / 100.0);
+    free(w);
+    gx_ns_destroy(s1);
+  }
+
+  /* 2c. 0.11.4: a quiet song with gaps (6 s on / 2.5 s room tone) stays
+   * detected through the gaps; the boosts only rise while it plays and the
+   * music never passes the -14 dBFS cap */
+  {
+    struct gx_ns *s1 = mk(1);
+    const int n2 = SR * 40;
+    float *w = malloc(sizeof(float) * (size_t)n2), *src = malloc(sizeof(float) * (size_t)n2);
+    int b, k, on = 0, blocks = 0, drops = 0, prev = 0, fell = 0;
+    float g_prev = -100.f, pg_prev = -100.f;
+    gx_ns_status st2;
+    gen_music(src, n2, -34, 9);
+    gen_noise(w, n2, 32768.0 * pow(10, -70 / 20.0) * 1.7, 3);
+    for (k = 0; k < n2; k++) if (fmod((double)k / SR, 8.5) < 6.0) w[k] += src[k];
+    for (b = 0; b + F <= n2; b += F) {
+      gx_ns_process(s1, w + b, F, SR);
+      gx_ns_get_status(s1, &st2);
+      if (b >= SR * 12) {
+        blocks++;
+        on += st2.music_detected;
+        if (prev && !st2.music_detected) drops++;
+        if (st2.music_detected && (st2.agc_gain_db < g_prev - 0.001f || st2.pregain_db < pg_prev - 0.001f)) fell++;
+      }
+      prev = st2.music_detected;
+      g_prev = st2.agc_gain_db; pg_prev = st2.pregain_db;
+    }
+    CHECK(blocks > 0 && on == blocks, "gapped song held from 12 s on (%d/%d blocks, %d drops)", on, blocks, drops);
+    CHECK(fell == 0, "boosts never fall while music plays (%d blocks fell)", fell);
+    {
+      double out = rms_db(w + SR * 30 + gx_ns_latency_samples(s1, SR), SR * 5);
+      CHECK(out <= -13.0, "music under the -14 dBFS cap (+1 dB margin): %.1f dBFS", out);
+      CHECK(out > -26.0, "quiet music lifted toward the cap: %.1f dBFS", out);
+    }
+    free(w); free(src);
+    gx_ns_destroy(s1);
+  }
+
+  /* 2d. review 0.11.4: after the music, room noise during the leave hold
+   * must not pull the boosts up (12 s music at -32, then -55 room noise) */
+  {
+    struct gx_ns *s1 = mk(1);
+    const int n2 = SR * 30;
+    float *w = malloc(sizeof(float) * (size_t)n2);
+    int b2;
+    float g12 = 0.f, p12 = 0.f;
+    gx_ns_status st2;
+    gen_music(w, SR * 12, -32, 11);
+    gen_noise(w + SR * 12, n2 - SR * 12, 32768.0 * pow(10, -55 / 20.0) * 1.7, 5);
+    for (b2 = 0; b2 + F <= n2; b2 += F) {
+      gx_ns_process(s1, w + b2, F, SR);
+      if (b2 == SR * 12 - F) { gx_ns_get_status(s1, &st2); g12 = st2.agc_gain_db; p12 = st2.pregain_db; }
+    }
+    gx_ns_get_status(s1, &st2);
+    CHECK(st2.agc_gain_db <= g12 + 0.5f && st2.pregain_db <= p12 + 0.5f,
+          "no gain climb on the room after the music (agc %.1f -> %.1f, pre %.1f -> %.1f)", g12, st2.agc_gain_db, p12, st2.pregain_db);
+    CHECK(rms_db(w + SR * 26, SR * 3) < -40.0, "room noise not pumped up (%.1f dBFS)", rms_db(w + SR * 26, SR * 3));
+    free(w);
     gx_ns_destroy(s1);
   }
 

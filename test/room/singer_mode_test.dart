@@ -7,6 +7,7 @@
 // switch.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gravix_rtc/gravix_rtc.dart';
+import 'package:gravix_rtc/src/noise/gravix_noise_native.dart' show gravixSingerLevelArgs;
 import 'package:gravix_rtc/src/room/gravix_singer_mode.dart';
 
 const _talk = AudioProcessingOptions(
@@ -170,8 +171,8 @@ void main() {
     c = GravixSingerModeController(
       mic: () => micUp ? _FakeMic(w) : null,
       music: () => music,
-      native: (on, source) async {
-        nativeCalls.add((on, source));
+      native: (on, options) async {
+        nativeCalls.add((on, options?.captureSource ?? GravixSingerCaptureSource.keep));
         return nativeOk;
       },
       defaults: () => (processing: _talk, dtx: true, bitrate: 64000),
@@ -329,5 +330,58 @@ void main() {
     expect(o.dtx, isFalse);
     expect(o.encoding?.maxBitrate, 96000);
     expect(GravixRoomService.audioPublishOptionsFor(red: false).encoding?.maxBitrate, 64000);
+  });
+
+  group('singer level options (0.11.4)', () {
+    test('defaults and server config map', () {
+      const d = GravixSingerOptions();
+      expect(d.levelNormalizer, isTrue);
+      expect(d.levelTargetDbfs, -16);
+      expect(d.levelMaxGainDb, 24);
+      expect(d.levelRiseDbPerSec, 3);
+      expect(d.builtInMakeupDb, 0);
+      expect(GravixSingerOptions.fromJson(const {}), d);
+      expect(GravixSingerOptions.fromJson(d.toJson()), d);
+      final o = GravixSingerOptions.fromJson(const {
+        'levelTargetDbfs': -16,
+        'levelMaxGainDb': 20.5,
+        'levelOnBluetooth': false,
+        'captureSource': 'unprocessed',
+        'maxBitrate': 'bad',
+      });
+      expect(o.levelTargetDbfs, -16);
+      expect(o.levelMaxGainDb, 20.5);
+      expect(o.levelOnBluetooth, isFalse);
+      expect(o.captureSource, GravixSingerCaptureSource.unprocessed);
+      expect(o.maxBitrate, 96000);
+      expect(o, isNot(d));
+      expect(o.copyWith(levelTargetDbfs: -16, levelMaxGainDb: 24, levelOnBluetooth: true, captureSource: GravixSingerCaptureSource.mic), d);
+    });
+
+    test('native args carry the level settings', () {
+      final a = gravixSingerLevelArgs(const GravixSingerOptions(levelMaxGainDb: 12, levelOnWired: false));
+      expect(a['levelMaxGainDb'], 12);
+      expect(a['levelOnWired'], isFalse);
+      expect(a['levelTargetDbfs'], -16);
+      expect(a['levelNormalizer'], isTrue);
+    });
+
+    test('the controller hands the options to the native side', () async {
+      const o = GravixSingerOptions(levelMaxGainDb: 10);
+      GravixSingerOptions? got;
+      final c = GravixSingerModeController(
+        mic: () => null,
+        music: () => null,
+        native: (on, options) async {
+          got = options;
+          return true;
+        },
+        defaults: () => (processing: _talk, dtx: true, bitrate: 64000),
+      );
+      await c.set(true, o);
+      expect(got, o);
+      await c.set(false, o);
+      expect(got, isNull);
+    });
   });
 }

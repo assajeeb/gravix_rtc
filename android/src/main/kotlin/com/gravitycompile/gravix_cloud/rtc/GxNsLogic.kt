@@ -150,3 +150,31 @@ internal fun gxNsLine(step: String, eng: String, route: String, rate: Int, elaps
   if (!detail.isNullOrEmpty()) b.append(' ').append(detail)
   return b.toString()
 }
+
+/** Singer level normaliser settings from Dart (GravixSingerOptions.level*, 0.11.4). */
+internal data class GxSingerLevel(
+  val enabled: Boolean = true,
+  val targetDbfs: Float = -16f,
+  val maxDb: Float = 24f,
+  val riseDbPerS: Float = 3f,
+  val onWired: Boolean = true,
+  val onBluetooth: Boolean = true,
+  val builtInMakeupDb: Float = 0f,
+) {
+  companion object {
+    /** From the nsSetSingerMode arguments; missing / wrong-typed keys keep the defaults, values clamped. */
+    fun of(args: Map<String, Any?>): GxSingerLevel {
+      val d = GxSingerLevel()
+      fun n(k: String, v: Float, lo: Float, hi: Float) = ((args[k] as? Number)?.toFloat() ?: v).coerceIn(lo, hi)
+      return GxSingerLevel(
+        enabled = args["levelNormalizer"] as? Boolean ?: d.enabled,
+        targetDbfs = n("levelTargetDbfs", d.targetDbfs, -40f, -6f),
+        maxDb = n("levelMaxGainDb", d.maxDb, 0f, 30f),
+        riseDbPerS = n("levelRiseDbPerSec", d.riseDbPerS, 0.5f, 30f),
+        onWired = args["levelOnWired"] as? Boolean ?: d.onWired,
+        onBluetooth = args["levelOnBluetooth"] as? Boolean ?: d.onBluetooth,
+        builtInMakeupDb = n("builtInMakeupDb", d.builtInMakeupDb, 0f, 30f),
+      )
+    }
+  }
+}

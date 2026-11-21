@@ -160,8 +160,12 @@ class GravixRoomService implements GravixAudioHost {
       );
     },
     music: () => GravixSingerRoomMusicHooks(roomMusic),
-    native: (on, source) async {
-      final r = await GravixNoiseNative.setSingerMode(on, source.name);
+    native: (on, options) async {
+      final r = await GravixNoiseNative.setSingerMode(
+        on,
+        (options?.captureSource ?? GravixSingerCaptureSource.keep).name,
+        options: options,
+      );
       return r != null && r['ok'] == true;
     },
     defaults: () => (

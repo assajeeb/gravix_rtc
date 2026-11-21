@@ -169,10 +169,11 @@ class GravixNoiseSuppressionOptions {
   /// Music played INTO the microphone (a song from a speaker or another app,
   /// an instrument) is detected from the sound itself and the chain relaxes
   /// while it lasts: the noise suppressor keeps most of the music, the pause
-  /// gate and expander stop cutting the quiet passages, and the gain holds
-  /// instead of pumping. It takes about 3 s of music to start and about 3 s
-  /// of speech or quiet to end; speech, noise, fans and babble do not trigger
-  /// it. Watch [GravixNsState.musicDetected] (for example, to suggest singer
+  /// gate and expander stop cutting the quiet passages, and the gain only
+  /// rises slowly (never pumps down) with the music capped at -14 dBFS. It
+  /// takes about 3 s of music to start and holds 15 s after the music stops
+  /// (0.11.4; a song's gaps no longer end it); speech, noise, fans and babble
+  /// do not trigger it. Watch [GravixNsState.musicDetected] (for example, to suggest singer
   /// mode). Off = the chain exactly as before 0.11.3. Room music played by the
   /// SDK uses [musicBypass] instead.
   final bool autoMusic;

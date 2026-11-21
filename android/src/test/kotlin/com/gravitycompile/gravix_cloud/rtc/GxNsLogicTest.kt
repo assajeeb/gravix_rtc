@@ -125,4 +125,18 @@ class GxNsLogicTest {
     assertFalse(gxNsPackUrlOk("http://cdn.example/x.ort"))
     assertFalse(gxNsPackUrlOk("file:///sdcard/x.ort"))
   }
+
+  @Test
+  fun singerLevelArgs() {
+    assertEquals(GxSingerLevel(), GxSingerLevel.of(emptyMap()))
+    val l = GxSingerLevel.of(mapOf("levelTargetDbfs" to -16.0, "levelMaxGainDb" to 40, "levelRiseDbPerSec" to "x",
+      "levelOnWired" to false, "levelNormalizer" to false, "builtInMakeupDb" to 15.0))
+    assertEquals(-16f, l.targetDbfs)
+    assertEquals(30f, l.maxDb) // clamped
+    assertEquals(3f, l.riseDbPerS) // wrong type: default
+    assertFalse(l.onWired)
+    assertTrue(l.onBluetooth)
+    assertFalse(l.enabled)
+    assertEquals(15f, l.builtInMakeupDb)
+  }
 }

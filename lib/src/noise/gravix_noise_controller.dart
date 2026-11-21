@@ -42,6 +42,14 @@ class GravixNsState {
     this.p50Us,
     this.p95Us,
     this.overBudget,
+    this.preRmsDb,
+    this.prePeakDb,
+    this.postRmsDb,
+    this.postPeakDb,
+    this.agcGainDb,
+    this.preGainDb,
+    this.makeupDb,
+    this.singerGainDb,
   });
 
   /// What the app asked for.
@@ -73,6 +81,30 @@ class GravixNsState {
   final int? p95Us;
   final int? overBudget;
 
+  /// The microphone input level, last ~1 s window (dBFS RMS; -120 silence). Android, 0.11.4.
+  final double? preRmsDb;
+
+  /// Its peak (dBFS).
+  final double? prePeakDb;
+
+  /// The level we send (after NS, AGC, singer level, limiter; dBFS RMS).
+  final double? postRmsDb;
+
+  /// Its peak (dBFS).
+  final double? postPeakDb;
+
+  /// The AGC gain applied now (dB).
+  final double? agcGainDb;
+
+  /// The pre-gain applied now (dB).
+  final double? preGainDb;
+
+  /// Singer mode: the bypass gain applied now (fixed makeup + singer level, dB).
+  final double? makeupDb;
+
+  /// Singer mode: the singer level normaliser's gain (dB).
+  final double? singerGainDb;
+
   GravixNsState copyWith({
     GravixNoiseSuppressionMode? mode,
     GravixNsEngine? engine,
@@ -85,6 +117,14 @@ class GravixNsState {
     int? p50Us,
     int? p95Us,
     int? overBudget,
+    double? preRmsDb,
+    double? prePeakDb,
+    double? postRmsDb,
+    double? postPeakDb,
+    double? agcGainDb,
+    double? preGainDb,
+    double? makeupDb,
+    double? singerGainDb,
   }) => GravixNsState(
     mode: mode ?? this.mode,
     engine: engine ?? this.engine,
@@ -97,6 +137,14 @@ class GravixNsState {
     p50Us: p50Us ?? this.p50Us,
     p95Us: p95Us ?? this.p95Us,
     overBudget: overBudget ?? this.overBudget,
+    preRmsDb: preRmsDb ?? this.preRmsDb,
+    prePeakDb: prePeakDb ?? this.prePeakDb,
+    postRmsDb: postRmsDb ?? this.postRmsDb,
+    postPeakDb: postPeakDb ?? this.postPeakDb,
+    agcGainDb: agcGainDb ?? this.agcGainDb,
+    preGainDb: preGainDb ?? this.preGainDb,
+    makeupDb: makeupDb ?? this.makeupDb,
+    singerGainDb: singerGainDb ?? this.singerGainDb,
   );
 
   @override
@@ -112,16 +160,44 @@ class GravixNsState {
       other.musicDetected == musicDetected &&
       other.p50Us == p50Us &&
       other.p95Us == p95Us &&
-      other.overBudget == overBudget;
+      other.overBudget == overBudget &&
+      other.preRmsDb == preRmsDb &&
+      other.prePeakDb == prePeakDb &&
+      other.postRmsDb == postRmsDb &&
+      other.postPeakDb == postPeakDb &&
+      other.agcGainDb == agcGainDb &&
+      other.preGainDb == preGainDb &&
+      other.makeupDb == makeupDb &&
+      other.singerGainDb == singerGainDb;
 
   @override
-  int get hashCode =>
-      Object.hash(mode, engine, reason, route, rate, installed, musicBypass, musicDetected, p50Us, p95Us, overBudget);
+  int get hashCode => Object.hash(
+    mode,
+    engine,
+    reason,
+    route,
+    rate,
+    installed,
+    musicBypass,
+    musicDetected,
+    p50Us,
+    p95Us,
+    overBudget,
+    preRmsDb,
+    prePeakDb,
+    postRmsDb,
+    postPeakDb,
+    agcGainDb,
+    preGainDb,
+    makeupDb,
+    singerGainDb,
+  );
 
   @override
   String toString() =>
       'GravixNsState(mode=${mode.name} eng=${gravixNsEngineName(engine)} reason=$reason '
-      'route=${gravixNsRouteName(route)} rate=${rate ?? '?'} installed=$installed music=$musicBypass musicDetected=$musicDetected p95=${p95Us ?? '-'})';
+      'route=${gravixNsRouteName(route)} rate=${rate ?? '?'} installed=$installed music=$musicBypass musicDetected=$musicDetected p95=${p95Us ?? '-'}'
+      '${preRmsDb == null ? '' : ' pre=$preRmsDb/$prePeakDb post=$postRmsDb/$postPeakDb agc=$agcGainDb pg=$preGainDb makeup=$makeupDb singer=$singerGainDb'})';
 }
 
 /// The native side, a seam for tests.
@@ -506,6 +582,14 @@ class GravixNoiseSuppression {
       p50Us: e['p50Us'] is int ? e['p50Us'] as int : null,
       p95Us: e['p95Us'] is int ? e['p95Us'] as int : null,
       overBudget: e['over'] is int ? e['over'] as int : null,
+      preRmsDb: _num(e['preRmsDb']),
+      prePeakDb: _num(e['prePeakDb']),
+      postRmsDb: _num(e['postRmsDb']),
+      postPeakDb: _num(e['postPeakDb']),
+      agcGainDb: _num(e['agcAppliedDb']),
+      preGainDb: _num(e['preGainAppliedDb']),
+      makeupDb: _num(e['makeupDb']),
+      singerGainDb: _num(e['singerGainDb']),
     );
     _state.value = s;
     _options?.onReport?.call(
@@ -524,9 +608,19 @@ class GravixNoiseSuppression {
         framesOverBudget: s.overBudget,
         cpuPercent: e['cpu'] is num ? (e['cpu'] as num).toDouble() : null,
         musicDetected: s.musicDetected,
+        preRmsDb: s.preRmsDb,
+        prePeakDb: s.prePeakDb,
+        postRmsDb: s.postRmsDb,
+        postPeakDb: s.postPeakDb,
+        agcGainDb: s.agcGainDb,
+        preGainDb: s.preGainDb,
+        makeupDb: s.makeupDb,
+        singerGainDb: s.singerGainDb,
       ),
     );
   }
+
+  static double? _num(Object? v) => v is num ? v.toDouble() : null;
 
   /// Fresh frame-time stats from the native processor (also updates [state]).
   Future<GravixNsState> refreshStats() async {

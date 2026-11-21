@@ -118,7 +118,7 @@ static void dl_read(const delay_line *d, float *out, int n, int delay) {
 #define GX_MU_STAY_ONSETS 10
 #endif
 #define GX_MU_ENTER_RUN 30   /* the enter test holds 300 ms (on top of the 3 s window) */
-#define GX_MU_LEAVE_RUN 300  /* the stay test fails for 3 s */
+#define GX_MU_LEAVE_RUN 1500 /* the stay test fails for 15 s (0.11.4: was 3 s; gapped songs dropped out mid-song) */
 #define GX_MU_RAMP 30        /* 300 ms fades */
 
 typedef struct {
@@ -235,6 +235,15 @@ struct gx_ns {
   uint32_t mu_reset_seen;
   _Atomic float req_makeup_db;
   float mk_lin, mk_db; /* bypass makeup gain applied to the last block */
+  /* singer level normaliser (0.11.4), audio thread; requests below */
+  _Atomic float req_sl_target, req_sl_max, req_sl_rise;
+  float sl_level_db, sl_gain_db;
+  int sl_have, sl_loud; /* sl_loud: consecutive blocks 10 dB over the estimate */
+  /* level meters (0.11.4): ~1 s windows, published as dBFS */
+  double lm_pre_acc, lm_post_acc;
+  float lm_pre_pk, lm_post_pk;
+  int lm_n;
+  _Atomic float pub_pre_rms, pub_pre_pk, pub_post_rms, pub_post_pk, pub_mk_db, pub_sl_gain, pub_sl_level;
   atomic_int pub_music;
   _Atomic float pub_mu_dbg[7];
   float mu_buf[GX_MU_N];             /* the last GX_MU_N input samples */
@@ -527,6 +536,13 @@ gx_ns *gx_ns_create(const gx_ns_config *cfg) {
   atomic_init(&st->pub_music, 0);
   atomic_init(&st->req_mu_reset, 0);
   atomic_init(&st->req_makeup_db, 0.f);
+  atomic_init(&st->req_sl_target, (float)GX_NS_SINGER_TARGET_DBFS);
+  atomic_init(&st->req_sl_max, 0.f);
+  atomic_init(&st->req_sl_rise, (float)GX_NS_SINGER_RISE_DB_S / 100.f);
+  st->sl_level_db = -120.f;
+  atomic_init(&st->pub_pre_rms, -120.f); atomic_init(&st->pub_pre_pk, -120.f);
+  atomic_init(&st->pub_post_rms, -120.f); atomic_init(&st->pub_post_pk, -120.f);
+  atomic_init(&st->pub_mk_db, 0.f); atomic_init(&st->pub_sl_gain, 0.f); atomic_init(&st->pub_sl_level, -120.f);
   st->mk_lin = 1.f;
   for (i = 0; i < 7; i++) atomic_init(&st->pub_mu_dbg[i], 0.f);
 
@@ -598,6 +614,16 @@ void gx_ns_set_auto_music(gx_ns *st, int on) { atomic_store(&st->req_auto_music,
 void gx_ns_reset_music(gx_ns *st) { atomic_fetch_add(&st->req_mu_reset, 1); }
 void gx_ns_set_bypass_makeup(gx_ns *st, float db) {
   atomic_store(&st->req_makeup_db, db < 0.f ? 0.f : db > (float)GX_NS_MAKEUP_MAX_DB ? (float)GX_NS_MAKEUP_MAX_DB : db);
+}
+void gx_ns_set_singer_level(gx_ns *st, float target_dbfs, float max_db, float rise_db_per_s) {
+  if (!(target_dbfs <= 0.f) || target_dbfs < -60.f) target_dbfs = (float)GX_NS_SINGER_TARGET_DBFS;
+  if (!(max_db > 0.f)) max_db = 0.f;
+  if (max_db > (float)GX_NS_MAKEUP_MAX_DB) max_db = (float)GX_NS_MAKEUP_MAX_DB;
+  if (!(rise_db_per_s > 0.f)) rise_db_per_s = (float)GX_NS_SINGER_RISE_DB_S;
+  if (rise_db_per_s > 30.f) rise_db_per_s = 30.f;
+  atomic_store(&st->req_sl_target, target_dbfs);
+  atomic_store(&st->req_sl_rise, rise_db_per_s / 100.f); /* per 10 ms block */
+  atomic_store(&st->req_sl_max, max_db);
 }
 void gx_ns_get_music_debug(gx_ns *st, float out[7]) {
   int i;
@@ -737,11 +763,29 @@ static float energy_vad(gx_ns *st, float rms_db) {
   return (rms_db > st->nf_db + 10.f && rms_db > -60.f) ? 1.f : 0.f;
 }
 
+/* Auto music (0.11.4): may the gains learn on this block? Only on the music
+ * itself: the stay test passing (not counting down the leave hold) and the
+ * block near the music level (not a pause or the room after the song). */
+static int mu_learn_ok(const gx_ns *st, float rms_db) {
+  return st->mu_state && st->mu_run < 50 && st->mu_have_lvl && rms_db > st->mu_lvl_db - 10.f;
+}
+
 /* Measures x (pre-gain) and applies the smoothed gain in place. */
 static void agc_block(gx_ns *st, float *x, float vad, int gated) {
   int i;
   float rms_db = block_rms_db(x, GX_NS_BLOCK), g_lin, step;
-  if (vad >= 0.5f && rms_db > -65.f && st->mu_m <= 0.f) { /* auto music: held */
+  if (st->mu_m > 0.f) {
+    /* auto music (0.11.4): learns slowly on the music, boost-only (<= 1 dB/s
+     * up, never down); the applied boost stays capped (music_cap) */
+    if (rms_db > -65.f && mu_learn_ok(st, rms_db)) {
+      float want;
+      if (!st->have_level) { st->level_db = rms_db; st->have_level = 1; }
+      else st->level_db += 0.01f * (rms_db - st->level_db);
+      want = st->cfg.agc_target_dbfs - st->level_db;
+      if (want > st->cfg.agc_max_gain_db) want = st->cfg.agc_max_gain_db;
+      if (want > st->gain_db) st->gain_db = want - st->gain_db < 0.01f ? want : st->gain_db + 0.01f;
+    }
+  } else if (vad >= 0.5f && rms_db > -65.f) {
     if (!st->have_level) { st->level_db = rms_db; st->have_level = 1; }
     else st->level_db += 0.05f * (rms_db - st->level_db);
     {
@@ -774,8 +818,18 @@ static void pregain_block(gx_ns *st, float *x, float rms_db, int on) {
     st->pg_gain_db = 0.f;
   } else {
     /* learns on talk (post-NS detector, last block) that RNNoise also calls voice */
-    int speech = st->talk_now && st->vad >= 0.5f && rms_db > -80.f && st->mu_m <= 0.f; /* auto music: held */
-    if (speech) {
+    int speech = st->talk_now && st->vad >= 0.5f && rms_db > -80.f && st->mu_m <= 0.f;
+    if (st->mu_m > 0.f) {
+      if (st->pg_have && rms_db > -80.f && mu_learn_ok(st, rms_db)) {
+        /* auto music (0.11.4): slow boost-only learning on the music (<= 1 dB/s
+         * up, never down; the applied boost stays capped by music_cap) */
+        float want;
+        st->pg_level_db += 0.01f * (rms_db - st->pg_level_db);
+        want = st->cfg.pregain_target_dbfs - st->pg_level_db;
+        if (want > st->cfg.pregain_max_db) want = st->cfg.pregain_max_db;
+        if (want > st->pg_gain_db) st->pg_gain_db = want - st->pg_gain_db < 0.01f ? want : st->pg_gain_db + 0.01f;
+      }
+    } else if (speech) {
       float want;
       int first = !st->pg_have;
       if (first) { st->pg_level_db = rms_db; st->pg_have = 1; }
@@ -950,11 +1004,17 @@ static void process_block(gx_ns *st, float *blk) {
 
   /* pre-gain (all engines), then the probe-only AGC before NS */
   in_rms_db = block_rms_db(blk, GX_NS_BLOCK);
+  for (i = 0; i < GX_NS_BLOCK; i++) {
+    float a = fabsf(blk[i]);
+    st->lm_pre_acc += (double)blk[i] * blk[i];
+    if (a > st->lm_pre_pk) st->lm_pre_pk = a;
+  }
   /* auto music: a new capture stream (gx_ns_reset_music / route reset / rate
    * change) starts from scratch, not relaxed */
   g = atomic_load_explicit(&st->req_mu_reset, memory_order_relaxed);
   if (g != st->mu_reset_seen || st->reset_pending) {
     st->mu_reset_seen = g;
+    if (st->reset_pending) { st->sl_have = 0; st->sl_level_db = -120.f; st->sl_gain_db = 0.f; st->sl_loud = 0; } /* a new route: its own level */
     mu_reset(st);
     st->mu_m = 0.f;
     st->mu_have_lvl = 0;
@@ -978,7 +1038,8 @@ static void process_block(gx_ns *st, float *blk) {
         st->mu_lvl_db = mx;
         st->mu_have_lvl = 1;
       }
-      else st->mu_lvl_db += 0.01f * (in_rms_db - st->mu_lvl_db); /* ~1 s */
+      else if (st->mu_run < 50 && in_rms_db > st->mu_lvl_db - 15.f)
+        st->mu_lvl_db += 0.01f * (in_rms_db - st->mu_lvl_db); /* ~1 s; 0.11.4: not from pauses / the room after the song */
     }
     st->mu_m = st->mu_m + 1.f / GX_MU_RAMP < 1.f ? st->mu_m + 1.f / GX_MU_RAMP : 1.f;
   } else {
@@ -1236,10 +1297,42 @@ static void process_block(gx_ns *st, float *blk) {
     }
   }
 
-  /* bypass makeup gain (singer mode on a quiet built-in mic): <= 1.5 dB per
-   * block toward the target (12 dB in 80 ms), ramped inside the block */
+  /* singer level normaliser (0.11.4, see gx_ns_set_singer_level) + the fixed
+   * bypass makeup: <= 1.5 dB per block toward the sum, ramped inside the block */
   {
-    float want = bypass ? atomic_load_explicit(&st->req_makeup_db, memory_order_relaxed) : 0.f, g_lin;
+    float sl_max = bypass ? atomic_load_explicit(&st->req_sl_max, memory_order_relaxed) : 0.f;
+    float want, g_lin;
+    if (bypass && sl_max > 0.f) {
+      /* voiced: over the noise floor, and not far under the sung level (a
+       * quieter echo / room sound must not pull the estimate down) */
+      int voiced = in_rms_db > st->nf_db + 10.f && in_rms_db > -65.f && (!st->sl_have || in_rms_db > st->sl_level_db - 12.f);
+      if (voiced) {
+        float t, w;
+        if (!st->sl_have) { st->sl_level_db = in_rms_db; st->sl_have = 1; }
+        else {
+          /* ~2 s average (dB); 10 dB louder for 0.5 s: ~0.2 s (a short bump or
+           * clap must not lift the estimate out of reach of the singing) */
+          st->sl_loud = in_rms_db > st->sl_level_db + 10.f ? st->sl_loud + 1 : st->sl_loud > 0 ? st->sl_loud - 1 : 0; /* net loud blocks */
+          st->sl_level_db += (st->sl_loud >= 50 ? 0.05f : 0.005f) * (in_rms_db - st->sl_level_db);
+        }
+        t = atomic_load_explicit(&st->req_sl_target, memory_order_relaxed);
+        w = t - st->sl_level_db;
+        if (w > sl_max) w = sl_max;
+        if (w < 0.f) w = 0.f;
+        if (w > st->sl_gain_db) {
+          float r = atomic_load_explicit(&st->req_sl_rise, memory_order_relaxed);
+          st->sl_gain_db = w - st->sl_gain_db > r ? st->sl_gain_db + r : w;
+        } else {
+          st->sl_gain_db = st->sl_gain_db - w > 1.f ? st->sl_gain_db - 1.f : w;
+        }
+      } else if (st->sl_gain_db > sl_max) {
+        st->sl_gain_db = sl_max; /* the cap was lowered */
+      }
+    } else if (st->sl_gain_db > 0.f) {
+      st->sl_gain_db = st->sl_gain_db > 1.f ? st->sl_gain_db - 1.f : 0.f; /* off: fades in 10 ms steps */
+    }
+    want = (bypass ? atomic_load_explicit(&st->req_makeup_db, memory_order_relaxed) : 0.f) + st->sl_gain_db;
+    if (want > (float)GX_NS_MAKEUP_MAX_DB) want = (float)GX_NS_MAKEUP_MAX_DB;
     if (st->mk_db < want) st->mk_db = want - st->mk_db > 1.5f ? st->mk_db + 1.5f : want;
     else if (st->mk_db > want) st->mk_db = st->mk_db - want > 1.5f ? st->mk_db - 1.5f : want;
     g_lin = st->mk_db == 0.f ? 1.f : db_to_lin(st->mk_db);
@@ -1249,6 +1342,26 @@ static void process_block(gx_ns *st, float *blk) {
   }
 
   limiter_block(st, blk);
+
+  /* level meters: ~1 s windows */
+  for (i = 0; i < GX_NS_BLOCK; i++) {
+    float a = fabsf(blk[i]);
+    st->lm_post_acc += (double)blk[i] * blk[i];
+    if (a > st->lm_post_pk) st->lm_post_pk = a;
+  }
+  if (++st->lm_n >= 100) {
+    const double fs2 = 32768.0 * 32768.0, n = 100.0 * GX_NS_BLOCK;
+    atomic_store_explicit(&st->pub_pre_rms, st->lm_pre_acc / n < 1e-3 ? -120.f : (float)(10.0 * log10(st->lm_pre_acc / n / fs2)), memory_order_relaxed);
+    atomic_store_explicit(&st->pub_post_rms, st->lm_post_acc / n < 1e-3 ? -120.f : (float)(10.0 * log10(st->lm_post_acc / n / fs2)), memory_order_relaxed);
+    atomic_store_explicit(&st->pub_pre_pk, st->lm_pre_pk < 0.03f ? -120.f : 20.f * log10f(st->lm_pre_pk / 32768.f), memory_order_relaxed);
+    atomic_store_explicit(&st->pub_post_pk, st->lm_post_pk < 0.03f ? -120.f : 20.f * log10f(st->lm_post_pk / 32768.f), memory_order_relaxed);
+    st->lm_pre_acc = st->lm_post_acc = 0.0;
+    st->lm_pre_pk = st->lm_post_pk = 0.f;
+    st->lm_n = 0;
+  }
+  atomic_store_explicit(&st->pub_mk_db, st->mk_db, memory_order_relaxed);
+  atomic_store_explicit(&st->pub_sl_gain, st->sl_gain_db, memory_order_relaxed);
+  atomic_store_explicit(&st->pub_sl_level, st->sl_have ? st->sl_level_db : -120.f, memory_order_relaxed);
 
   st->vad = vad;
   atomic_store_explicit(&st->pub_vad, vad, memory_order_relaxed);
@@ -1360,4 +1473,11 @@ void gx_ns_get_status(gx_ns *st, gx_ns_status *o) {
   o->pause_att_db = atomic_load_explicit(&st->pub_pause_att_db, memory_order_relaxed);
   o->talk = atomic_load_explicit(&st->pub_talk, memory_order_relaxed);
   o->music_detected = atomic_load_explicit(&st->pub_music, memory_order_relaxed);
+  o->pre_rms_db = atomic_load_explicit(&st->pub_pre_rms, memory_order_relaxed);
+  o->pre_peak_db = atomic_load_explicit(&st->pub_pre_pk, memory_order_relaxed);
+  o->post_rms_db = atomic_load_explicit(&st->pub_post_rms, memory_order_relaxed);
+  o->post_peak_db = atomic_load_explicit(&st->pub_post_pk, memory_order_relaxed);
+  o->makeup_db = atomic_load_explicit(&st->pub_mk_db, memory_order_relaxed);
+  o->singer_gain_db = atomic_load_explicit(&st->pub_sl_gain, memory_order_relaxed);
+  o->singer_level_db = atomic_load_explicit(&st->pub_sl_level, memory_order_relaxed);
 }

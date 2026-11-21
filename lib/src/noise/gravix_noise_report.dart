@@ -112,6 +112,14 @@ class GravixNsReport {
     this.musicBypassMs,
     this.cpuPercent,
     this.musicDetected,
+    this.preRmsDb,
+    this.prePeakDb,
+    this.postRmsDb,
+    this.postPeakDb,
+    this.agcGainDb,
+    this.preGainDb,
+    this.makeupDb,
+    this.singerGainDb,
   });
 
   final String step;
@@ -145,6 +153,30 @@ class GravixNsReport {
   /// and later reports while it lasts); null when the native side did not say.
   final bool? musicDetected;
 
+  /// The microphone input level, last ~1 s window (dBFS RMS; -120 silence). Android, 0.11.4.
+  final double? preRmsDb;
+
+  /// Its peak (dBFS).
+  final double? prePeakDb;
+
+  /// The level we send (after NS, AGC, singer level, limiter; dBFS RMS).
+  final double? postRmsDb;
+
+  /// Its peak (dBFS).
+  final double? postPeakDb;
+
+  /// The AGC gain applied now (dB).
+  final double? agcGainDb;
+
+  /// The pre-gain applied now (dB).
+  final double? preGainDb;
+
+  /// Singer mode: the bypass gain applied now (fixed makeup + singer level, dB).
+  final double? makeupDb;
+
+  /// Singer mode: the singer level normaliser's gain (dB).
+  final double? singerGainDb;
+
   Map<String, dynamic> toJson() => {
     'step': step,
     'mode': gravixNsModeName(mode),
@@ -173,5 +205,13 @@ class GravixNsReport {
     if (musicBypassMs != null) 'musicBypassMs': musicBypassMs,
     if (cpuPercent != null) 'cpuPercent': cpuPercent,
     if (musicDetected != null) 'musicDetected': musicDetected,
+    if (preRmsDb != null) 'preRmsDb': preRmsDb,
+    if (prePeakDb != null) 'prePeakDb': prePeakDb,
+    if (postRmsDb != null) 'postRmsDb': postRmsDb,
+    if (postPeakDb != null) 'postPeakDb': postPeakDb,
+    if (agcGainDb != null) 'agcGainDb': agcGainDb,
+    if (preGainDb != null) 'preGainDb': preGainDb,
+    if (makeupDb != null) 'makeupDb': makeupDb,
+    if (singerGainDb != null) 'singerGainDb': singerGainDb,
   };
 }

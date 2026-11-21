@@ -66,6 +66,11 @@ JNIEXPORT void JNICALL JNI_FN(nativeSetBypassMakeup)(JNIEnv *env, jclass cls, jl
   if (h) gx_ns_set_bypass_makeup(ST(h), db);
 }
 
+JNIEXPORT void JNICALL JNI_FN(nativeSetSingerLevel)(JNIEnv *env, jclass cls, jlong h, jfloat target, jfloat max_db, jfloat rise) {
+  (void)env; (void)cls;
+  if (h) gx_ns_set_singer_level(ST(h), target, max_db, rise);
+}
+
 JNIEXPORT void JNICALL JNI_FN(nativeSetAgc)(JNIEnv *env, jclass cls, jlong h, jboolean on, jint order) {
   (void)env; (void)cls;
   if (!h) return;
@@ -114,7 +119,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeStats)(JNIEnv *env, jclass cls, jlong h, jin
  * when it has 12); returns vad*1000 */
 JNIEXPORT jint JNICALL JNI_FN(nativeStatus)(JNIEnv *env, jclass cls, jlong h, jintArray out) {
   gx_ns_status s;
-  jint v[12];
+  jint v[19];
   jsize len;
   (void)cls;
   if (!h || (len = (*env)->GetArrayLength(env, out)) < 7) return 0;
@@ -123,7 +128,11 @@ JNIEXPORT jint JNICALL JNI_FN(nativeStatus)(JNIEnv *env, jclass cls, jlong h, ji
   v[6] = (jint)(s.agc_gain_db * 100.f); v[7] = (jint)(s.pregain_db * 100.f);
   v[8] = (jint)(s.pregain_applied_db * 100.f); v[9] = (jint)(s.agc_applied_db * 100.f); v[10] = (jint)(s.pause_att_db * 100.f);
   v[11] = s.music_detected;
-  (*env)->SetIntArrayRegion(env, out, 0, len >= 12 ? 12 : len >= 11 ? 11 : len >= 8 ? 8 : 7, v);
+  /* 0.11.4: levels (dBFS x100) and the bypass gains (dB x100) */
+  v[12] = (jint)(s.pre_rms_db * 100.f); v[13] = (jint)(s.pre_peak_db * 100.f);
+  v[14] = (jint)(s.post_rms_db * 100.f); v[15] = (jint)(s.post_peak_db * 100.f);
+  v[16] = (jint)(s.makeup_db * 100.f); v[17] = (jint)(s.singer_gain_db * 100.f); v[18] = (jint)(s.singer_level_db * 100.f);
+  (*env)->SetIntArrayRegion(env, out, 0, len >= 19 ? 19 : len >= 12 ? 12 : len >= 11 ? 11 : len >= 8 ? 8 : 7, v);
   return (jint)(s.vad * 1000.f);
 }
 

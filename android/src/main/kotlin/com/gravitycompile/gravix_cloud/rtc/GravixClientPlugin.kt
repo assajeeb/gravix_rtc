@@ -780,6 +780,12 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
         result.success(GxNoiseProcessor.stats())
       }
 
+      // 0.11.4: GravixNoiseNative.getState() on Android = the flat nsStats map
+      // (it returned null here before: the method was iOS-only)
+      "nsGetState" -> {
+        result.success(GxNoiseProcessor.stats())
+      }
+
       "getAudioProcessingState" -> {
         handleGetAudioProcessingState(result)
       }
@@ -861,7 +867,8 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
           false
         }
         val source = if (on) GxSingerSource.resolve(name, Build.VERSION.SDK_INT, unprocessed) else null
-        GxNoiseProcessor.setSingerMode(on, source)
+        @Suppress("UNCHECKED_CAST")
+        GxNoiseProcessor.setSingerMode(on, source, GxSingerLevel.of((call.arguments as? Map<String, Any?>) ?: emptyMap()))
         captureSwitcher.setSingerSource(source)
         // the source is requested: the recorder restart runs on the module
         // thread and falls back to the original source if the phone refuses it

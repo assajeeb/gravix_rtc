@@ -79,7 +79,51 @@ class GravixSingerOptions {
     this.captureSource = GravixSingerCaptureSource.mic,
     this.disableDtx = true,
     this.maxBitrate = 96000,
+    this.levelNormalizer = true,
+    this.levelTargetDbfs = -16,
+    this.levelMaxGainDb = 24,
+    this.levelRiseDbPerSec = 3,
+    this.levelOnWired = true,
+    this.levelOnBluetooth = true,
+    this.builtInMakeupDb = 0,
   });
+
+  /// From a server / remote config map (keys as the field names; missing or
+  /// wrong-typed keys keep the defaults), e.g.
+  /// `{"levelTargetDbfs": -18, "levelMaxGainDb": 18, "captureSource": "mic"}`.
+  factory GravixSingerOptions.fromJson(Map<String, dynamic> j) {
+    const d = GravixSingerOptions();
+    bool b(String k, bool v) => j[k] is bool ? j[k] as bool : v;
+    double n(String k, double v) => j[k] is num ? (j[k] as num).toDouble() : v;
+    final src = GravixSingerCaptureSource.values.where((e) => e.name == j['captureSource']);
+    return GravixSingerOptions(
+      echoCancellation: b('echoCancellation', d.echoCancellation),
+      captureSource: src.isEmpty ? d.captureSource : src.first,
+      disableDtx: b('disableDtx', d.disableDtx),
+      maxBitrate: j['maxBitrate'] is num ? (j['maxBitrate'] as num).toInt() : d.maxBitrate,
+      levelNormalizer: b('levelNormalizer', d.levelNormalizer),
+      levelTargetDbfs: n('levelTargetDbfs', d.levelTargetDbfs),
+      levelMaxGainDb: n('levelMaxGainDb', d.levelMaxGainDb),
+      levelRiseDbPerSec: n('levelRiseDbPerSec', d.levelRiseDbPerSec),
+      levelOnWired: b('levelOnWired', d.levelOnWired),
+      levelOnBluetooth: b('levelOnBluetooth', d.levelOnBluetooth),
+      builtInMakeupDb: n('builtInMakeupDb', d.builtInMakeupDb),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'echoCancellation': echoCancellation,
+    'captureSource': captureSource.name,
+    'disableDtx': disableDtx,
+    'maxBitrate': maxBitrate,
+    'levelNormalizer': levelNormalizer,
+    'levelTargetDbfs': levelTargetDbfs,
+    'levelMaxGainDb': levelMaxGainDb,
+    'levelRiseDbPerSec': levelRiseDbPerSec,
+    'levelOnWired': levelOnWired,
+    'levelOnBluetooth': levelOnBluetooth,
+    'builtInMakeupDb': builtInMakeupDb,
+  };
 
   /// Keep echo cancellation (WebRTC's / the phone's) on. Default false: for
   /// headphones or a sound card. True on the loudspeaker (see the echo risk).
@@ -96,6 +140,36 @@ class GravixSingerOptions {
   /// room music already uses; 128000 is untested against the server's limits.
   final int maxBitrate;
 
+  /// Singer level normaliser (Android, 0.11.4): with our chain bypassed the
+  /// raw MIC source comes in quiet (field: sung median -39 dBFS vs the -14
+  /// dBFS talk target). Boost-only toward [levelTargetDbfs] (the sung level,
+  /// measured on voiced blocks), at most [levelMaxGainDb], rising at most
+  /// [levelRiseDbPerSec] and held in pauses, falling at once when the singing
+  /// gets louder; then the -1 dBFS limiter. A hot input (a sound card) gets
+  /// nothing. Off while room music plays (it is in the same buffer). Built-in
+  /// mics always; wired / Bluetooth per [levelOnWired] / [levelOnBluetooth];
+  /// never on USB (an audio interface / sound card sets its own level).
+  final bool levelNormalizer;
+
+  /// The sung level the normaliser lifts to (dBFS, block RMS of singing).
+  final double levelTargetDbfs;
+
+  /// Its maximum boost (dB, 0..30). 24 by default: a wired headset mic in singer mode measured -40 dBFS.
+  final double levelMaxGainDb;
+
+  /// How fast its boost may rise (dB per second; it falls at once).
+  final double levelRiseDbPerSec;
+
+  /// The normaliser on a wired headset mic.
+  final bool levelOnWired;
+
+  /// The normaliser on a Bluetooth headset mic (boost-only by measurement).
+  final bool levelOnBluetooth;
+
+  /// A fixed makeup gain (dB, 0..30) on built-in mics, on top of the
+  /// normaliser (or instead of it with [levelNormalizer] false). Default 0.
+  final double builtInMakeupDb;
+
   /// The WebRTC voice processing singer mode asks for.
   AudioProcessingOptions get processing => AudioProcessingOptions(
     echoCancellation: echoCancellation,
@@ -109,11 +183,25 @@ class GravixSingerOptions {
     GravixSingerCaptureSource? captureSource,
     bool? disableDtx,
     int? maxBitrate,
+    bool? levelNormalizer,
+    double? levelTargetDbfs,
+    double? levelMaxGainDb,
+    double? levelRiseDbPerSec,
+    bool? levelOnWired,
+    bool? levelOnBluetooth,
+    double? builtInMakeupDb,
   }) => GravixSingerOptions(
     echoCancellation: echoCancellation ?? this.echoCancellation,
     captureSource: captureSource ?? this.captureSource,
     disableDtx: disableDtx ?? this.disableDtx,
     maxBitrate: maxBitrate ?? this.maxBitrate,
+    levelNormalizer: levelNormalizer ?? this.levelNormalizer,
+    levelTargetDbfs: levelTargetDbfs ?? this.levelTargetDbfs,
+    levelMaxGainDb: levelMaxGainDb ?? this.levelMaxGainDb,
+    levelRiseDbPerSec: levelRiseDbPerSec ?? this.levelRiseDbPerSec,
+    levelOnWired: levelOnWired ?? this.levelOnWired,
+    levelOnBluetooth: levelOnBluetooth ?? this.levelOnBluetooth,
+    builtInMakeupDb: builtInMakeupDb ?? this.builtInMakeupDb,
   );
 
   @override
@@ -122,15 +210,35 @@ class GravixSingerOptions {
       other.echoCancellation == echoCancellation &&
       other.captureSource == captureSource &&
       other.disableDtx == disableDtx &&
-      other.maxBitrate == maxBitrate;
+      other.maxBitrate == maxBitrate &&
+      other.levelNormalizer == levelNormalizer &&
+      other.levelTargetDbfs == levelTargetDbfs &&
+      other.levelMaxGainDb == levelMaxGainDb &&
+      other.levelRiseDbPerSec == levelRiseDbPerSec &&
+      other.levelOnWired == levelOnWired &&
+      other.levelOnBluetooth == levelOnBluetooth &&
+      other.builtInMakeupDb == builtInMakeupDb;
 
   @override
-  int get hashCode => Object.hash(echoCancellation, captureSource, disableDtx, maxBitrate);
+  int get hashCode => Object.hash(
+    echoCancellation,
+    captureSource,
+    disableDtx,
+    maxBitrate,
+    levelNormalizer,
+    levelTargetDbfs,
+    levelMaxGainDb,
+    levelRiseDbPerSec,
+    levelOnWired,
+    levelOnBluetooth,
+    builtInMakeupDb,
+  );
 
   @override
   String toString() =>
       'GravixSingerOptions(echoCancellation: $echoCancellation, captureSource: ${captureSource.name}, '
-      'disableDtx: $disableDtx, maxBitrate: $maxBitrate)';
+      'disableDtx: $disableDtx, maxBitrate: $maxBitrate, level: ${levelNormalizer ? '$levelTargetDbfs dBFS max +$levelMaxGainDb dB $levelRiseDbPerSec dB/s wired=$levelOnWired bt=$levelOnBluetooth' : 'off'}, '
+      'builtInMakeupDb: $builtInMakeupDb)';
 }
 
 /// What [GravixRoomService.setSingerMode] did.
@@ -230,8 +338,8 @@ class GravixSingerModeController {
   /// Room music (null: none attached).
   final GravixSingerMusicHooks? Function() music;
 
-  /// The native side: (on, source) -> applied.
-  final Future<bool> Function(bool on, GravixSingerCaptureSource source) native;
+  /// The native side: (on, options; null when off) -> applied.
+  final Future<bool> Function(bool on, GravixSingerOptions? options) native;
 
   /// The microphone's profile without singer mode (processing, DTX, bitrate):
   /// what it is restored to when it was published while singer mode was on.
@@ -273,7 +381,7 @@ class GravixSingerModeController {
     }
     _options = o; // before any await: a music session starting now sees it held
     _dtxTried = false;
-    final nativeOk = await _native(true, o.captureSource, notes);
+    final nativeOk = await _native(true, o, notes);
     if (m == null) {
       notes.add('no microphone published: applies when it is');
       return GravixSingerModeState(on: true, options: o, nativeApplied: nativeOk, notes: notes);
@@ -318,7 +426,7 @@ class GravixSingerModeController {
     _options = null;
     final before = _before;
     _before = null;
-    final nativeOk = await _native(false, GravixSingerCaptureSource.keep, notes);
+    final nativeOk = await _native(false, null, notes);
     final m = mic();
     if (m == null) return GravixSingerModeState(on: false, nativeApplied: nativeOk, notes: notes);
     final d = defaults();
@@ -371,7 +479,7 @@ class GravixSingerModeController {
       final notes = <String>[];
       // the native side again (idempotent): a capture source asked for while
       // the audio device module was not up yet applies now
-      await _native(true, o.captureSource, notes);
+      await _native(true, o, notes);
       await _applyTo(m, o, notes);
       if (notes.isNotEmpty) debugPrint('singer mode on the new microphone: $notes');
     });
@@ -379,9 +487,9 @@ class GravixSingerModeController {
     return c;
   }
 
-  Future<bool> _native(bool on, GravixSingerCaptureSource source, List<String> notes) async {
+  Future<bool> _native(bool on, GravixSingerOptions? options, List<String> notes) async {
     try {
-      final ok = await native(on, source);
+      final ok = await native(on, options);
       if (!ok) notes.add('native singer mode unavailable on this platform');
       return ok;
     } catch (e) {
