@@ -105,6 +105,8 @@ typedef enum {
 #define GX_NS_SINGER_TARGET_DBFS (-16) /* singer level normaliser defaults (gx_ns_set_singer_level) */
 #define GX_NS_SINGER_MAX_DB 24
 #define GX_NS_SINGER_RISE_DB_S 3
+#define GX_NS_SINGER_PAUSE_MS 500     /* 0.11.5 pause guard: unvoiced this long, the level boost eases out */
+#define GX_NS_SINGER_PAUSE_FALL_DB_S 30 /* at this rate (24 dB in 0.8 s); back in one 10 ms block on the voice */
 #define GX_NS_EXT_VS_RNN_DB 10 /* ... or this far under RNNoise (its shadow) on the same speech blocks */
 
 /* Why the active engine differs from the requested one (gx_ns_status.reason). */
@@ -241,7 +243,10 @@ GX_NS_API void gx_ns_set_bypass_makeup(struct gx_ns *st, float db);
  * `max_db`, rising at most `rise_db_per_s` and only on voiced blocks (held in
  * pauses), falling at once (<= 1 dB per 10 ms) when the singing gets louder.
  * Adds to the fixed makeup; the sum is capped at GX_NS_MAKEUP_MAX_DB, then the
- * -1 dBFS limiter. max_db 0 = off (default; the bypass is then bit-identical). */
+ * -1 dBFS limiter. max_db 0 = off (default; the bypass is then bit-identical).
+ * 0.11.5 pause guard: after GX_NS_SINGER_PAUSE_MS with nothing over the noise
+ * floor the boost eases out (GX_NS_SINGER_PAUSE_FALL_DB_S), never under the
+ * fixed makeup; back at once after 20 ms of singing, gradually on other sound. */
 GX_NS_API void gx_ns_set_singer_level(struct gx_ns *st, float target_dbfs, float max_db, float rise_db_per_s);
 /* Detector features of the last block (tuning, gxns_replay --music):
  * [0] dip share, [1] tonal share, [2] note onsets in the window, [3] stable

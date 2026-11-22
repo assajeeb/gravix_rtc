@@ -34,6 +34,16 @@ static void gen_singer(float *x, int n, double dbfs, unsigned seed) {
   free(nz);
 }
 
+/* the same over a louder floor (dBFS) */
+static void gen_singer_floor(float *x, int n, double dbfs, double floor_dbfs, unsigned seed) {
+  float *nz = malloc(sizeof(float) * (size_t)n);
+  int i;
+  gen_speechlike(x, n, SR, dbfs);
+  gen_noise(nz, n, 32768.0 * pow(10, floor_dbfs / 20.0) * 1.7, seed);
+  for (i = 0; i < n; i++) x[i] += nz[i];
+  free(nz);
+}
+
 static double peak_dbfs(const float *x, int n) {
   double p = 0; int i;
   for (i = 0; i < n; i++) if (fabsf(x[i]) > p) p = fabsf(x[i]);
@@ -149,6 +159,105 @@ int main(void) {
     gx_ns_request_reset(st);
     run_frames(st, x, F * 2, F, SR);
     CHECK(singer_gain(st) < 0.1f, "reset clears the singer gain (%.2f)", singer_gain(st));
+    gx_ns_destroy(st);
+  }
+
+  /* 5c. 0.11.5 pause guard: in a 3 s pause the level boost eases out (the
+   * -70 room is not raised by 20+ dB), never under the input; the held boost
+   * is back within the first 10 ms block of the next phrase */
+  {
+    struct gx_ns *st = mk_bypass(0.f);
+    gx_ns_status ps;
+    float *z = malloc(sizeof(float) * (size_t)(SR * 3));
+    int b2;
+    double in_r, out_r;
+    float g0;
+    gx_ns_set_singer_level(st, -16.f, 24.f, 3.f);
+    gen_singer(x, SR * 25, -39, 15);
+    run_frames(st, x, SR * 25, F, SR);
+    g0 = singer_gain(st);
+    CHECK(g0 > 18.f, "boost before the pause (%.2f dB)", g0);
+    gen_noise(z, SR * 3, 32768.0 * pow(10, -70 / 20.0) * 1.7, 16);
+    memcpy(y, z, sizeof(float) * (size_t)(SR * 3));
+    run_frames(st, y, SR * 3, F, SR);
+    in_r = rms_db(z + SR * 2, SR);
+    out_r = rms_db(y + SR * 2, SR);
+    gx_ns_get_status(st, &ps);
+    CHECK(out_r < in_r + 3.0, "pause not boosted (in %.1f, out %.1f dBFS)", in_r, out_r);
+    CHECK(out_r > in_r - 1.0, "pause never cut under the input (in %.1f, out %.1f dBFS)", in_r, out_r);
+    CHECK(ps.makeup_db < 1.f && ps.singer_gain_db > g0 - 0.5f, "eased out, estimate held (makeup %.1f, gain %.1f)", ps.makeup_db, ps.singer_gain_db);
+    gen_singer(x, SR, -39, 17);
+    for (b2 = 0; b2 + F <= SR; b2 += F) {
+      gx_ns_process(st, x + b2, F, SR);
+      gx_ns_get_status(st, &ps);
+      if (ps.makeup_db > g0 - 1.f) break;
+    }
+    CHECK(ps.makeup_db > g0 - 1.f && b2 < SR / 2, "boost back on the phrase (%.1f dB after %d ms)", ps.makeup_db, b2 * 1000 / SR);
+    free(z);
+    gx_ns_destroy(st);
+  }
+
+  /* 5d. 0.11.5: soft singing 15 dB under the estimate is not a
+   * pause: the boost stays on */
+  {
+    struct gx_ns *st = mk_bypass(0.f);
+    gx_ns_status ps;
+    float g0;
+    gx_ns_set_singer_level(st, -16.f, 24.f, 3.f);
+    gen_singer(x, SR * 25, -39, 18);
+    run_frames(st, x, SR * 25, F, SR);
+    g0 = singer_gain(st);
+    gen_singer(y, SR * 3, -54, 19);
+    run_frames(st, y, SR * 12 / 10, F, SR); /* ends inside a syllable (the generator pauses 0.6 s every 3 s) */
+    gx_ns_get_status(st, &ps);
+    CHECK(ps.makeup_db > g0 - 1.f, "soft passage keeps the boost (%.1f of %.1f dB)", ps.makeup_db, g0);
+    gx_ns_destroy(st);
+  }
+
+  /* 5e. 0.11.5, the GC Party case: a -52 dBFS room under a -39 singer. The
+   * pause is still found (the floor tracks), and the room in a long pause is
+   * not raised */
+  {
+    struct gx_ns *st = mk_bypass(0.f);
+    gx_ns_status ps;
+    float *z = malloc(sizeof(float) * (size_t)(SR * 3));
+    double in_r, out_r;
+    gx_ns_set_singer_level(st, -16.f, 24.f, 3.f);
+    gen_singer_floor(x, SR * 25, -39, -52, 20);
+    run_frames(st, x, SR * 25, F, SR);
+    gen_noise(z, SR * 3, 32768.0 * pow(10, -52 / 20.0) * 1.7, 21);
+    memcpy(y, z, sizeof(float) * (size_t)(SR * 3));
+    run_frames(st, y, SR * 3, F, SR);
+    in_r = rms_db(z + SR * 2, SR);
+    out_r = rms_db(y + SR * 2, SR);
+    gx_ns_get_status(st, &ps);
+    printf("5e: gain %.1f, pause in %.1f out %.1f, makeup %.1f\n", ps.singer_gain_db, in_r, out_r, ps.makeup_db);
+    CHECK(out_r < in_r + 3.0 && out_r > in_r - 1.0, "-52 room pause not raised (in %.1f, out %.1f)", in_r, out_r);
+    free(z);
+    gx_ns_destroy(st);
+  }
+
+  /* 5f. 0.11.5: a pause with room bursts (+8 dB for 50 ms every 900 ms) must
+   * not pump the boost (count makeup swings over 6 dB) */
+  {
+    struct gx_ns *st = mk_bypass(0.f);
+    gx_ns_status ps;
+    int b2, swings = 0, k;
+    float last = -1.f;
+    gx_ns_set_singer_level(st, -16.f, 24.f, 3.f);
+    gen_singer(x, SR * 25, -39, 22);
+    run_frames(st, x, SR * 25, F, SR);
+    gen_noise(y, SR * 4, 32768.0 * pow(10, -60 / 20.0) * 1.7, 23);
+    for (b2 = 0; b2 + SR / 20 <= SR * 4; b2 += SR * 9 / 10)
+      for (k = 0; k < SR / 20; k++) y[b2 + k] *= 2.5f;
+    for (b2 = 0; b2 + F <= SR * 4; b2 += F) {
+      gx_ns_process(st, y + b2, F, SR);
+      gx_ns_get_status(st, &ps);
+      if (last >= 0.f && fabsf(ps.makeup_db - last) > 6.f) swings++;
+      last = ps.makeup_db;
+    }
+    printf("5f: swings %d, makeup end %.1f\n", swings, ps.makeup_db);
+    CHECK(swings <= 2, "no pumping on room bursts (%d swings)", swings);
     gx_ns_destroy(st);
   }
 

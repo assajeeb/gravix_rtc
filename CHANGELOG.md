@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.5 — 2026-11-23
+
+### Changed
+- Android singer mode: **pause guard** for the singer level normaliser. The boost was held
+  through pauses, so the room and the mic hiss under a quiet singer were raised by up to
+  +24 dB between phrases. GC Party capture: silence -51.7 dBFS in, -48 out.
+  - After 0.5 s with nothing over the noise floor, the level boost eases out at 30 dB/s
+    (24 dB in 0.8 s). It never goes under the fixed makeup, so the output is never quieter
+    than the input.
+  - The held boost comes back at once after 20 ms of singing. Other sound (a room burst,
+    a soft line) brings it back gradually after 30 ms, so short room bursts in a pause
+    don't pump it. The sung-level estimate is not touched.
+  - Soft singing under the estimate is not a pause; it keeps the boost.
+  - Tested: a -52 dBFS room under a -39 singer (the GC Party case) is no longer raised in
+    pauses: -52.2 in, -52.2 out, against about +3.6 dB on 0.11.4.
+  - Nothing changes outside singer mode, or with the normaliser off (`levelMaxGainDb: 0`).
+- Tests: `test_singer_level`:
+  - 5c: the pause eases out, is never cut, and comes back.
+  - 5d: a soft passage keeps the boost.
+  - 5e: the -52 dBFS room.
+  - 5f: no pumping on room bursts.
+
 ## 0.11.4 — 2026-11-22
 
 ### Added

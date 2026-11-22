@@ -239,6 +239,9 @@ struct gx_ns {
   _Atomic float req_sl_target, req_sl_max, req_sl_rise;
   float sl_level_db, sl_gain_db;
   int sl_have, sl_loud; /* sl_loud: consecutive blocks 10 dB over the estimate */
+  int sl_quiet;         /* 0.11.5: blocks in a row with nothing over the floor (pause guard) */
+  int sl_act;           /* 0.11.5: blocks in a row with signal */
+  float sl_duck_db;     /* 0.11.5: part of sl_gain_db taken off in a pause */
   /* level meters (0.11.4): ~1 s windows, published as dBFS */
   double lm_pre_acc, lm_post_acc;
   float lm_pre_pk, lm_post_pk;
@@ -1014,7 +1017,7 @@ static void process_block(gx_ns *st, float *blk) {
   g = atomic_load_explicit(&st->req_mu_reset, memory_order_relaxed);
   if (g != st->mu_reset_seen || st->reset_pending) {
     st->mu_reset_seen = g;
-    if (st->reset_pending) { st->sl_have = 0; st->sl_level_db = -120.f; st->sl_gain_db = 0.f; st->sl_loud = 0; } /* a new route: its own level */
+    if (st->reset_pending) { st->sl_have = 0; st->sl_level_db = -120.f; st->sl_gain_db = 0.f; st->sl_loud = 0; st->sl_quiet = 0; st->sl_act = 0; st->sl_duck_db = 0.f; } /* a new route: its own level */
     mu_reset(st);
     st->mu_m = 0.f;
     st->mu_have_lvl = 0;
@@ -1302,10 +1305,35 @@ static void process_block(gx_ns *st, float *blk) {
   {
     float sl_max = bypass ? atomic_load_explicit(&st->req_sl_max, memory_order_relaxed) : 0.f;
     float want, g_lin;
+    int sl_release = 0;
     if (bypass && sl_max > 0.f) {
       /* voiced: over the noise floor, and not far under the sung level (a
        * quieter echo / room sound must not pull the estimate down) */
-      int voiced = in_rms_db > st->nf_db + 10.f && in_rms_db > -65.f && (!st->sl_have || in_rms_db > st->sl_level_db - 12.f);
+      int active = in_rms_db > st->nf_db + 10.f && in_rms_db > -65.f;
+      int voiced = active && (!st->sl_have || in_rms_db > st->sl_level_db - 12.f);
+      /* pause guard (0.11.5): only a real pause (nothing over the noise floor;
+       * soft singing under the estimate is not one) for GX_NS_SINGER_PAUSE_MS
+       * eases the level boost out (the room / hiss under the singer is not
+       * raised by up to 24 dB), never under the fixed makeup, so the output is
+       * never quieter than the input. The held sl_gain_db is back at once
+       * after 2 blocks (20 ms) of singing; other signal (a room burst, a soft
+       * line) brings it back gradually after 3 blocks, so short room bursts in
+       * a pause do not pump it. */
+      if (active) {
+        st->sl_quiet = 0;
+        if (st->sl_act < 1000) st->sl_act++;
+        if (st->sl_duck_db > 0.f) {
+          if (voiced && st->sl_act >= 2) { st->sl_duck_db = 0.f; sl_release = 1; }
+          else if (st->sl_act >= 3) st->sl_duck_db = st->sl_duck_db > 1.5f ? st->sl_duck_db - 1.5f : 0.f;
+        }
+      } else {
+        st->sl_act = 0;
+        if (st->sl_quiet < GX_NS_SINGER_PAUSE_MS / 10) st->sl_quiet++;
+        else if (st->sl_duck_db < st->sl_gain_db)
+          st->sl_duck_db = st->sl_gain_db - st->sl_duck_db > (float)GX_NS_SINGER_PAUSE_FALL_DB_S / 100.f
+                               ? st->sl_duck_db + (float)GX_NS_SINGER_PAUSE_FALL_DB_S / 100.f
+                               : st->sl_gain_db;
+      }
       if (voiced) {
         float t, w;
         if (!st->sl_have) { st->sl_level_db = in_rms_db; st->sl_have = 1; }
@@ -1328,12 +1356,19 @@ static void process_block(gx_ns *st, float *blk) {
       } else if (st->sl_gain_db > sl_max) {
         st->sl_gain_db = sl_max; /* the cap was lowered */
       }
-    } else if (st->sl_gain_db > 0.f) {
-      st->sl_gain_db = st->sl_gain_db > 1.f ? st->sl_gain_db - 1.f : 0.f; /* off: fades in 10 ms steps */
+      if (st->sl_duck_db > st->sl_gain_db) st->sl_duck_db = st->sl_gain_db;
+    } else {
+      st->sl_quiet = 0;
+      st->sl_act = 0;
+      st->sl_duck_db = st->sl_duck_db > 1.f ? st->sl_duck_db - 1.f : 0.f;
+      if (st->sl_gain_db > 0.f)
+        st->sl_gain_db = st->sl_gain_db > 1.f ? st->sl_gain_db - 1.f : 0.f; /* off: fades in 10 ms steps */
+      if (st->sl_duck_db > st->sl_gain_db) st->sl_duck_db = st->sl_gain_db;
     }
-    want = (bypass ? atomic_load_explicit(&st->req_makeup_db, memory_order_relaxed) : 0.f) + st->sl_gain_db;
+    want = (bypass ? atomic_load_explicit(&st->req_makeup_db, memory_order_relaxed) : 0.f) + st->sl_gain_db - st->sl_duck_db;
     if (want > (float)GX_NS_MAKEUP_MAX_DB) want = (float)GX_NS_MAKEUP_MAX_DB;
-    if (st->mk_db < want) st->mk_db = want - st->mk_db > 1.5f ? st->mk_db + 1.5f : want;
+    if (sl_release && st->mk_db < want) st->mk_db = want; /* back within this 10 ms block (ramped) */
+    else if (st->mk_db < want) st->mk_db = want - st->mk_db > 1.5f ? st->mk_db + 1.5f : want;
     else if (st->mk_db > want) st->mk_db = st->mk_db - want > 1.5f ? st->mk_db - 1.5f : want;
     g_lin = st->mk_db == 0.f ? 1.f : db_to_lin(st->mk_db);
     if (g_lin != 1.f || st->mk_lin != 1.f)
