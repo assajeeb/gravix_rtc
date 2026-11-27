@@ -255,6 +255,7 @@ void main() {
     bool earlyMic = false,
     bool publishMic = false,
     bool answerMeta = true,
+    bool muteReleasesMic = true,
   }) async {
     final server = FakeSignalServer()
       ..joinResponse = ((_) => fakeJoinResponse())
@@ -265,6 +266,7 @@ void main() {
     final s = GravixRoomService(
       reconnectPolicy: FastPolicy(),
       videoEffect: effect,
+      muteReleasesMic: muteReleasesMic,
       createRoom: (options) {
         final r = Room(
           engine: Engine(
@@ -712,7 +714,8 @@ void main() {
       'L3 leave during the republish, the old track engine-muted, rejoin and mute: the old track closing does not lift the new mute',
       () async {
         GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
-        final (s, server) = await service();
+        // the engine mute is the rollback path (0.12.1)
+        final (s, server) = await service(muteReleasesMic: false);
         await s.setMicEnabled(true);
         await s.setCameraEnabled(true);
         final first = server.sockets.last;
@@ -740,6 +743,36 @@ void main() {
       },
     );
   });
+
+  test(
+    'L3b (0.12.1, the mic released on mute) leave during the republish, rejoin and mute: no capture stays open',
+    () async {
+      GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
+      final (s, server) = await service();
+      await s.setMicEnabled(true);
+      await s.setCameraEnabled(true);
+      final first = server.sockets.last;
+      server.holdAddTrack = (ws) => !identical(ws, first);
+      fullReconnect(s.room!);
+      await eventually(
+        () => server.sockets.last != first && adds(server.sockets.last).isNotEmpty,
+        timeout: const Duration(seconds: 3),
+      );
+      await settle(20);
+      await s.disconnect().timeout(const Duration(seconds: 12));
+      server.holdAddTrack = null;
+      expect(await s.connect(url: 'wss://x.example', token: 'tok', publishMic: false), isTrue);
+      await s.setMicEnabled(true);
+      await s.setMicEnabled(true);
+      await s.setCameraEnabled(false);
+      await s.setMicEnabled(false);
+      await settle(5500);
+      expect(GravixEngineMicMute.engaged, isFalse, reason: 'a released mute needs no module mute');
+      expect(s.isMicMuted.value, isTrue);
+      final mic = s.room!.localParticipant!.getTrackPublicationBySource(TrackSource.microphone)?.track;
+      expect(mic?.isActive ?? false, isFalse, reason: 'a muted mic keeps no capture: nothing can reach the room');
+    },
+  );
 
   group('restart', () {
     for (final cam in [false, true]) {
@@ -1370,8 +1403,8 @@ void main() {
       expect(m.enabled, isFalse, reason: 'muted on the wire, capture enabled');
     });
 
-    Future<(LocalAudioTrack?, FakeMediaTrack)> swapMuted() async {
-      final (s, _) = await service();
+    Future<(LocalAudioTrack?, FakeMediaTrack)> swapMuted({bool muteReleasesMic = false}) async {
+      final (s, _) = await service(muteReleasesMic: muteReleasesMic);
       await s.setMicEnabled(true);
       await s.setMicEnabled(false);
       final lp = s.localParticipant!;
@@ -1397,6 +1430,22 @@ void main() {
         final (fresh, m) = await swapMuted();
         expect(fresh!.voiceOnlyMuted, isTrue);
         expect(m.enabled, isTrue, reason: 'disabled: the music is zeroed with the voice');
+      },
+    );
+
+    test(
+      '0.12.1 mic swap of a mic released on mute (music start / stop): the new capture closes once published',
+      () async {
+        GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
+        addTearDown(GravixEngineMicMute.debugReset);
+        GravixMusicVoiceMute.predicate = (_) => true;
+        addTearDown(() => GravixMusicVoiceMute.predicate = null);
+        final (fresh, m) = await swapMuted(muteReleasesMic: true);
+        expect(fresh!.muted, isTrue);
+        expect(fresh.voiceOnlyMuted, isFalse, reason: 'no capture is kept for the music');
+        expect(GravixEngineMicMute.engaged, isFalse, reason: 'no module mute: there is no capture to zero');
+        expect(fresh.isActive, isFalse, reason: 'the swap opened a capture for the publish; a muted mic keeps none');
+        expect(m.enabled, isFalse);
       },
     );
 

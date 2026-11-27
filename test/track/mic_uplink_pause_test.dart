@@ -133,7 +133,12 @@ void main() {
     int? maxBitrate = 64000,
   }) async {
     final media = _FakeTrack();
-    final t = LocalAudioTrack(TrackSource.microphone, _FakeStream(), media, const AudioCaptureOptions());
+    final t = LocalAudioTrack(
+      TrackSource.microphone,
+      _FakeStream(),
+      media,
+      const AudioCaptureOptions(stopAudioCaptureOnMute: false),
+    );
     final signals = <InternalTrackMuteUpdatedEvent>[];
     t.events.on<InternalTrackMuteUpdatedEvent>(signals.add);
     await t.start();
@@ -226,7 +231,12 @@ void main() {
 
   test('not published yet (no sender): mute / unmute work, nothing to cap', () async {
     final media = _FakeTrack();
-    final t = LocalAudioTrack(TrackSource.microphone, _FakeStream(), media, const AudioCaptureOptions());
+    final t = LocalAudioTrack(
+      TrackSource.microphone,
+      _FakeStream(),
+      media,
+      const AudioCaptureOptions(stopAudioCaptureOnMute: false),
+    );
     await t.start();
     calls.clear();
     await t.mute(stopOnMute: false);

@@ -150,6 +150,11 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
       await applyWanted(fresh);
       await doPublish(fresh, options);
       await applyWanted(fresh); // the newest call decides, both ways
+      // GRAVIX (0.12.1): a mute that releases the mic: the publish needed a capture, a muted mic
+      // keeps none (the unmute restarts it on this sender)
+      if (fresh.muted && !fresh.gravixMuteKeepsCapture && fresh.currentOptions.stopAudioCaptureOnMute) {
+        await fresh.stop();
+      }
     } catch (e) {
       debugPrint('mic republish (attempt ${attempt + 1}) failed: $e');
       continue;

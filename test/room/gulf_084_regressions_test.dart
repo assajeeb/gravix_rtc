@@ -188,13 +188,19 @@ void main() {
     List<lk_models.ParticipantInfo> others = const [],
     String url = 'wss://x.example',
     bool audioOnly = false,
+    bool stopAudioCaptureOnMute = true,
   }) async {
     final server = FakeSignalServer()
       ..joinResponse = ((_) => fakeJoinResponse(others: others))
       ..answerOffers = true;
     final pcs = FakeCamPcFactory();
     autoConnectPcs(pcs);
-    final opts = RoomOptions(reconnectPolicy: FastPolicy(), recovery: recovery, adaptiveStream: adaptive);
+    final opts = RoomOptions(
+      reconnectPolicy: FastPolicy(),
+      recovery: recovery,
+      adaptiveStream: adaptive,
+      defaultAudioCaptureOptions: AudioCaptureOptions(stopAudioCaptureOnMute: stopAudioCaptureOnMute),
+    );
     final r = room = Room(
       engine: Engine(
         connectOptions: ConnectOptions(timeouts: fastTimeouts(), autoSubscribe: autoSubscribe),
@@ -1207,14 +1213,14 @@ void main() {
 
   group('a mic that must keep its capture, muted during its own republish', () {
     Future<(Room, FakeSignalServer, LocalAudioTrack)> micOnSecondSession() async {
-      final (r, server, _) = await make();
+      final (r, server, _) = await make(stopAudioCaptureOnMute: false);
       final lp = r.localParticipant!;
       final m = FakeMediaTrack('mic-1');
       final mic = LocalAudioTrack(
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       await lp.publishAudioTrack(mic);
       final first = server.sockets.last;
@@ -1245,14 +1251,15 @@ void main() {
       addTearDown(GravixEngineMicMute.debugReset);
       GravixMusicVoiceMute.predicate = (_) => true;
       addTearDown(() => GravixMusicVoiceMute.predicate = null);
-      final (r, server, _) = await make();
+      // voice-only needs a mute that keeps the capture (0.12.1: stop-on-mute releases it)
+      final (r, server, _) = await make(stopAudioCaptureOnMute: false);
       final lp = r.localParticipant!;
       final m = FakeMediaTrack('mic-1');
       final mic = LocalAudioTrack(
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       await lp.publishAudioTrack(mic);
       final first = server.sockets.last;
@@ -1852,7 +1859,7 @@ void main() {
     test('#3 a leave during the republish lets go of the engine mute', () async {
       GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
       addTearDown(GravixEngineMicMute.debugReset);
-      final (r, server, _) = await make();
+      final (r, server, _) = await make(stopAudioCaptureOnMute: false);
       final lp = r.localParticipant!;
       final mic = (await lp.setMicrophoneEnabled(true))!.track!;
       final first = server.sockets.last;

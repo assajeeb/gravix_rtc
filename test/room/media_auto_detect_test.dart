@@ -664,7 +664,7 @@ void main() {
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       final lp = r.localParticipant!;
       final pub = await lp.publishAudioTrack(mic);
@@ -696,7 +696,7 @@ void main() {
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       final lp = r.localParticipant!;
       final pub = await lp.publishAudioTrack(mic);
@@ -729,7 +729,7 @@ void main() {
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       final lp = r.localParticipant!;
       final pub = await lp.publishAudioTrack(mic);
@@ -757,7 +757,7 @@ void main() {
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       final lp = r.localParticipant!;
       final pub = await lp.publishAudioTrack(mic);
@@ -778,7 +778,7 @@ void main() {
         TrackSource.microphone,
         FakeMediaStream([m], id: 'mic-stream'),
         m,
-        const AudioCaptureOptions(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       final lp = r.localParticipant!;
       await lp.publishAudioTrack(mic);

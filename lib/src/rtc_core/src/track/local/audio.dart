@@ -101,13 +101,17 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
   @override
   Future<bool> mute({bool stopOnMute = true}) async {
     if (muted) return false;
+    // GRAVIX (0.12.1): a track whose mute releases the mic (stopAudioCaptureOnMute, the room
+    // service's default) never takes a mute that keeps the capture: a stopOnMute: false caller
+    // (a publish under way, a mic swap) gets a plain disable, and the capture closes once published
+    final keepCapture = !stopOnMute && !currentOptions.stopAudioCaptureOnMute;
     // Room music playing (gravix_rtc 0.4.10): a voice-only mute, whatever
     // stopOnMute says. The module zeroes the voice, the mixer keeps adding the
     // music, and the publication stays live on the wire (the SFU stops
     // forwarding a track signalled muted, which would cut the music): no
     // uplink cap, no mute signal. GravixRoomMusic turns it into a normal mute
     // when the music ends.
-    if (GravixEngineMicMute.supported && GravixMusicVoiceMute.appliesTo(this)) {
+    if (keepCapture && GravixEngineMicMute.supported && GravixMusicVoiceMute.appliesTo(this)) {
       final previous = _engineMuteOwner;
       if (previous != null && !identical(previous, this)) await previous._leaveEngineMute();
       _engineMuteOwner = this; // before the wait: no other track may release it meanwhile
@@ -120,7 +124,7 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
       }
       if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
     }
-    if (!stopOnMute && GravixEngineMicMute.supported) {
+    if (keepCapture && GravixEngineMicMute.supported) {
       final previous = _engineMuteOwner;
       if (previous != null && !identical(previous, this)) await previous._leaveEngineMute();
       _engineMuteOwner = this; // before the wait: no other track may release it meanwhile

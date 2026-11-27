@@ -64,7 +64,12 @@ void main() {
 
   Future<(LocalAudioTrack, _FakeTrack, List<InternalTrackMuteUpdatedEvent>)> startedTrack() async {
     final media = _FakeTrack();
-    final t = LocalAudioTrack(TrackSource.microphone, _FakeStream(), media, const AudioCaptureOptions());
+    final t = LocalAudioTrack(
+      TrackSource.microphone,
+      _FakeStream(),
+      media,
+      const AudioCaptureOptions(stopAudioCaptureOnMute: false),
+    );
     final signals = <InternalTrackMuteUpdatedEvent>[];
     t.events.on<InternalTrackMuteUpdatedEvent>(signals.add);
     await t.start();

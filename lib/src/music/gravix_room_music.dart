@@ -804,7 +804,9 @@ class GravixRoomMusic {
     if (identical(_sessionTrack, track)) return;
     if (_sessionTrack != null) await _endSession();
     _sessionTrack = track;
-    if (options.continueWhileMicMuted && _android) {
+    // GRAVIX (0.12.1): a mic whose mute releases the capture (the room service's default) has no
+    // capture to carry music while muted: a mute silences voice and music
+    if (options.continueWhileMicMuted && _android && !track.currentOptions.stopAudioCaptureOnMute) {
       // Any local microphone track while the session runs: the app (or a
       // republish) may replace the track object in the middle of a session.
       bool p(Object t) => _sessionTrack != null && t is LocalAudioTrack && t.source == TrackSource.microphone;

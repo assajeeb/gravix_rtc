@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.12.1 — 2026-11-27
+
+Mute now turns the microphone off.
+
+### Changed
+- **A mute releases the mic.** `GravixRoomService` mutes with `stopAudioCaptureOnMute: true`:
+  the recorder stops, the OS mic indicator goes off and nothing reaches the room. Unmute
+  reopens the capture (about 10–40 ms measured on Android phones). Before, the capture kept
+  running and the PCM was zeroed in the audio device module, and on some Android phones the
+  voice still got through while muted.
+- **Music under mute.** With the mic released, a mute silences the room music too.
+  `GravixMusicOptions.continueWhileMicMuted` (voice-only mute) only applies to a track that
+  keeps its capture on mute.
+- Rollback: `GravixRoomService(muteReleasesMic: false)` restores the 0.12.0 behaviour.
+
+### Fixed
+- Starting or stopping room music while muted swapped in a new mic that kept the capture
+  open, so the music reached the room under mute. The new mic now closes its capture once
+  it is published muted.
+
 ## 0.12.0 — 2026-11-27
 
 Karaoke for audio rooms: lyrics in sync for the singer and the listeners, the voice effect

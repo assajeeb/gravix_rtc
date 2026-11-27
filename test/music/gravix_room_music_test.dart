@@ -784,13 +784,25 @@ void main() {
         TrackSource.microphone,
         _FakeStream(),
         _FakeTrack(),
-        const AudioCaptureOptions(stopAudioCaptureOnMute: true),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: false),
       );
       await other.start();
-      expect(await other.mute(stopOnMute: true), isTrue);
+      expect(await other.mute(stopOnMute: false), isTrue);
       expect(other.voiceOnlyMuted, isTrue);
       expect(other.wireMuted, isFalse);
-      await other.unmute(stopOnMute: true);
+      await other.unmute(stopOnMute: false);
+      // 0.12.1: a mute that releases the mic is a normal mute, music or not
+      final releasing = LocalAudioTrack(
+        TrackSource.microphone,
+        _FakeStream(),
+        _FakeTrack(),
+        const AudioCaptureOptions(stopAudioCaptureOnMute: true),
+      );
+      await releasing.start();
+      expect(await releasing.mute(stopOnMute: true), isTrue);
+      expect(releasing.voiceOnlyMuted, isFalse);
+      expect(releasing.wireMuted, isTrue);
+      expect(releasing.isActive, isFalse, reason: 'the capture is released');
       await m.stop();
       final after = LocalAudioTrack(TrackSource.microphone, _FakeStream(), _FakeTrack(), const AudioCaptureOptions());
       await after.start();
@@ -798,20 +810,19 @@ void main() {
       expect(after.voiceOnlyMuted, isFalse, reason: 'no music: a normal mute');
     });
 
-    test('voice-only mute is taken even with stopAudioCaptureOnMute (the old apps\' setting)', () async {
+    test('0.12.1: with stopAudioCaptureOnMute a mute releases the mic, music playing or not', () async {
       final (room, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
       final m = music(room);
       await m.start(const GravixMusicSource.file('/a.mp3'));
       await lp.setMicrophoneEnabled(false, audioCaptureOptions: const AudioCaptureOptions());
       await _settle();
-      expect(track.voiceOnlyMuted, isTrue);
-      expect(media.enabled, isTrue, reason: 'a stopped capture would stop the music');
-      expect(muteSignals(), isEmpty);
-      await lp.setMicrophoneEnabled(true, audioCaptureOptions: const AudioCaptureOptions());
-      await _settle();
-      expect(track.muted, isFalse);
-      expect(engineMutes, [true, false]);
-      expect(muteSignals(), isEmpty, reason: 'the wire never saw the mute');
+      expect(track.muted, isTrue);
+      expect(track.voiceOnlyMuted, isFalse, reason: 'no capture is kept for the music');
+      expect(track.isActive, isFalse, reason: 'the capture is released');
+      expect(media.enabled, isFalse);
+      expect(engineMutes, isEmpty, reason: 'nothing to zero: there is no capture');
+      expect(muteSignals(), [('TR_mic', true)]);
+      // (the unmute reopens the capture: test/room, with the getUserMedia fakes)
       await m.dispose();
     });
 

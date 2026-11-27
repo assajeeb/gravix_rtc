@@ -112,6 +112,7 @@ class GravixRoomService implements GravixAudioHost {
     this.recovery = const GravixRecoveryOptions(),
     this.regionWait = kGravixJoinMeasureWait,
     this.noiseSuppression = const GravixNoiseSuppressionOptions(),
+    this.muteReleasesMic = true,
     GravixRegionProber? regionProber,
     GravixRegionDecisionCache? regionDecisionCache,
     @visibleForTesting Future<void> Function(Room room, String url, String token)? connectRoom,
@@ -439,6 +440,19 @@ class GravixRoomService implements GravixAudioHost {
   /// (off when never configured). Runtime changes:
   /// `GravixNoiseSuppression.instance.setMode`.
   final GravixNoiseSuppressionOptions? noiseSuppression;
+
+  /// Whether a microphone mute stops the capture (0.12.1, default true).
+  ///
+  /// True: the recorder is released on mute (the OS microphone indicator goes
+  /// off) and reopened on unmute, about 100-300 ms. Nothing can reach the room
+  /// while muted. While room music plays, a mute silences the voice and the
+  /// music.
+  ///
+  /// False is the 0.12.0 behaviour and the rollback: the capture keeps running
+  /// and the audio device module zeroes the voice (Android), so unmute is
+  /// instant and room music continues under a mute
+  /// ([GravixMusicOptions.continueWhileMicMuted]).
+  final bool muteReleasesMic;
 
   /// The core's connect options for every join of this service: timeouts and
   /// the join retry (`ConnectOptions.joinRetries`, default 2 retries;
@@ -2892,13 +2906,13 @@ class GravixRoomService implements GravixAudioHost {
   // ═══════════════════════════════════════════════════════════════════════════
   //  RED (redundant audio)  — gravix_red_mode.dart
   // ═══════════════════════════════════════════════════════════════════════════
-  static const AudioCaptureOptions _audioCaptureOptions = AudioCaptureOptions(
+  AudioCaptureOptions get _audioCaptureOptions => AudioCaptureOptions(
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
     highPassFilter: true, // cuts low-frequency room rumble
     typingNoiseDetection: false,
-    stopAudioCaptureOnMute: false,
+    stopAudioCaptureOnMute: muteReleasesMic,
   );
 
   /// The mic track created during the join (connect's earlyMicTrack), until the

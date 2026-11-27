@@ -240,14 +240,18 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
 
   /// GRAVIX (0.8.4): the track of a publish the app asked for, after a wait or a capture: the
   /// newest call decides, so a later off is not overruled. It goes out muted, or mutes on landing.
-  Future<void> _gravixMuteIfTurnedOff(LocalTrack track) async {
+  Future<void> _gravixMuteIfTurnedOff(LocalTrack track, {bool landed = false}) async {
     final source = track.source;
     if (!_gravixHonorOffCalls || (source != TrackSource.microphone && source != TrackSource.camera)) return;
     if (_gravixWanted(source)) return;
+    // GRAVIX (0.12.1): once published, a mic turned off with the room's stop-on-mute keeps no
+    // capture (before the publish it needs one)
+    final release = landed && source == TrackSource.microphone && _gravixDefaultStopOnMute(source);
     if (!track.muted) {
-      await track.mute(stopOnMute: false);
+      await track.mute(stopOnMute: release);
     } else {
       await track.disable(); // muted before it was started: a start leaves it enabled
+      if (release && !track.gravixMuteKeepsCapture) await track.stop();
     }
   }
 
@@ -265,7 +269,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
           if (asked) await _gravixMuteIfTurnedOff(track);
           return _publishAudioTrack(track, publishOptions: publishOptions);
         });
-        if (asked) await _gravixMuteIfTurnedOff(track);
+        if (asked) await _gravixMuteIfTurnedOff(track, landed: true);
         return result! as LocalTrackPublication<LocalAudioTrack>;
       } on GravixSessionReplacedException {
         if (tries < _gravixPublishRetries && await room.gravixAfterSessionReplaced() && (!isMic || gravixMicWanted)) {
