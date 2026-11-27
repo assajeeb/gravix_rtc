@@ -131,6 +131,8 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
         @Volatile var completedFired = false
         @Volatile var baseUs: Long = 0
         @Volatile var playedSamples: Long = 0
+        /** System.nanoTime() of the last read that advanced [playedSamples] (0 = none yet). */
+        @Volatile var lastReadNs: Long = 0
 
         /** The router's view of this session (record thread). */
         val track = object : MusicCaptureRouter.Track {
@@ -138,6 +140,7 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
             override fun read(dst: ShortArray, n: Int): Int {
                 val got = ring.read(dst, n)
                 playedSamples += got
+                if (got > 0) lastReadNs = System.nanoTime()
                 return got
             }
             override fun onShort(got: Int) {
@@ -190,6 +193,7 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
         decoder.onSeekApplied = { us ->
             s.baseUs = us
             s.playedSamples = 0
+            s.lastReadNs = 0
         }
         decoder.onFailed = { msg -> listener?.onError("DECODE_FAILED", msg) }
         kernel.rampSamples = (rate * ch / 50).coerceAtLeast(1) // 20 ms
@@ -229,6 +233,7 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
 
     private fun resumeInternal(s: Session) {
         s.pauseRequested = false
+        s.lastReadNs = 0 // the age restarts at the first read after the pause
         s.paused = false
         kernel.envTarget = 1f
     }
@@ -246,6 +251,28 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
         val dur = durationMs()
         if (dur > 0) posMs = if (s.decoder.loop) posMs % dur else posMs.coerceAtMost(dur)
         return posMs
+    }
+
+    /**
+     * Age in microseconds of [positionMs]: the time since the capture thread last
+     * consumed music samples (0 while paused, held or before the first read), so
+     * a caller can extrapolate the position to "now" without polling faster.
+     */
+    fun positionAgeUs(): Long {
+        val s = session ?: return 0
+        val t = s.lastReadNs
+        if (t == 0L || s.paused) return 0
+        return ((System.nanoTime() - t) / 1000).coerceIn(0, 1_000_000)
+    }
+
+    /**
+     * Music delay between consumption ([positionMs]) and the outgoing stream:
+     * the POST route's delay line (NS + effect latency), 0 on PRE.
+     */
+    fun outputDelayMs(): Long {
+        val rate = captureSampleRate
+        if (router.route != MusicCaptureRouter.Route.POST || rate <= 0) return 0
+        return router.delaySamples * 1000L / rate
     }
 
     /** Track duration in ms, or -1 when unknown / no session. */

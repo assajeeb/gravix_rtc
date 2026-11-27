@@ -233,8 +233,10 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   /// GRAVIX (0.8.4): the room music / RED swap's publish: no request of the app's, so it says
   /// nothing of what the app wants; `gravixRepublishMic` applies that itself.
   @internal
-  Future<LocalTrackPublication<LocalAudioTrack>> gravixPublishSwappedMic(LocalAudioTrack track, AudioPublishOptions options) =>
-      _gravixPublishAudio(track, options, asked: false);
+  Future<LocalTrackPublication<LocalAudioTrack>> gravixPublishSwappedMic(
+    LocalAudioTrack track,
+    AudioPublishOptions options,
+  ) => _gravixPublishAudio(track, options, asked: false);
 
   /// GRAVIX (0.8.4): the track of a publish the app asked for, after a wait or a capture: the
   /// newest call decides, so a later off is not overruled. It goes out muted, or mutes on landing.
@@ -1328,7 +1330,9 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         if (run.dropped) return null;
         // queued behind another publish while a newer rejoin began: that one republishes this track
         if (room.engine.gravixRestartGen != restartGen) {
-          throw GravixSessionReplacedException('republish of ${track.source.name}: its session was replaced in the queue');
+          throw GravixSessionReplacedException(
+            'republish of ${track.source.name}: its session was replaced in the queue',
+          );
         }
         final muting = _gravixPendingMutes[track];
         if (muting != null) await muting;
@@ -1810,7 +1814,11 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     if (enabled && source == TrackSource.microphone && _gravixHonorOffCalls && swap != null) await swap;
     // GRAVIX (0.8.4): a track between two sessions: its publication isn't there to be found
     final unpublishing = _gravixRepublishing;
-    if (enabled && _gravixHonorOffCalls && unpublishing != null && unpublishing.dropped && unpublishing.pub.source == source) {
+    if (enabled &&
+        _gravixHonorOffCalls &&
+        unpublishing != null &&
+        unpublishing.dropped &&
+        unpublishing.pub.source == source) {
       await unpublishing.done.future; // its removal comes first: this call's camera is a new one
     }
     if (_gravixHonorOffCalls && _gravixPendingFor(source) != null) {
@@ -1824,7 +1832,10 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         return null;
       }
     }
-    if (enabled && _gravixHonorOffCalls && (source == TrackSource.microphone || source == TrackSource.camera) && !_gravixWanted(source)) {
+    if (enabled &&
+        _gravixHonorOffCalls &&
+        (source == TrackSource.microphone || source == TrackSource.camera) &&
+        !_gravixWanted(source)) {
       return null; // turned off again while it waited: that call has the last word
     }
     // GRAVIX (0.8.4): stopping a share doesn't wait for another track's publish, while it goes on
@@ -1889,7 +1900,9 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
           if (isVideo) _gravixVideoEnableOk(source, started);
           return publication;
         }
-        if (_gravixHonorOffCalls) _gravixInterrupted.remove(source); // this call reports a failure: nothing may follow it
+        if (_gravixHonorOffCalls) {
+          _gravixInterrupted.remove(source); // this call reports a failure: nothing may follow it
+        }
         if (source == TrackSource.camera) gravixCameraEnableFailed();
         rethrow;
       }
@@ -1925,163 +1938,171 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   }) {
     final leaves = _gravixLeaves;
     var held = false;
-    return _publishRunners.forSource(source).run(() async {
-      if (TrackSource.screenShareVideo == source && lkPlatformIsWebMobile()) {
-        throw TrackCreateException('Screen sharing is not supported on mobile devices');
-      }
-
-      logger.fine('setSourceEnabled(source: $source, enabled: $enabled)');
-
-      // GRAVIX (0.8.4): queued meanwhile, so look again: the newest call decides, and a reconnect
-      // may have taken the publication. On a track between two sessions an on opens nothing beside it.
-      if (_gravixHonorOffCalls) {
-        final pending = _gravixPendingFor(source);
-        if (pending != null) {
-          if (enabled) {
-            held = true;
-          } else {
-            await _gravixOffForPending(source, pending, audioCaptureOptions, cameraCaptureOptions);
-          }
-          return null;
-        }
-        final tracked = source == TrackSource.microphone || source == TrackSource.camera || source == TrackSource.screenShareVideo;
-        if (tracked && _gravixWanted(source) != enabled) return getTrackPublicationBySource(source);
-      }
-
-      final publication = getTrackPublicationBySource(source);
-      if (publication != null) {
-        final stopOnMute = switch (publication.source) {
-          TrackSource.camera => cameraCaptureOptions?.stopCameraCaptureOnMute ?? true,
-          TrackSource.microphone => audioCaptureOptions?.stopAudioCaptureOnMute ?? true,
-          _ => true,
-        };
-        if (enabled) {
-          final unmuting = publication.unmute(stopOnMute: stopOnMute);
-          final track = publication.track;
-          if (track != null) _gravixUnmuting[track] = unmuting;
-          try {
-            await unmuting;
-          } finally {
-            if (track != null) _gravixUnmuting.remove(track);
-          }
-        } else {
-          if (source == TrackSource.screenShareVideo) {
-            await removePublishedTrack(publication.sid);
-            final screenAudio = getTrackPublicationBySource(TrackSource.screenShareAudio);
-            if (screenAudio != null) {
-              await removePublishedTrack(screenAudio.sid);
-            }
-          } else {
-            await publication.mute(stopOnMute: stopOnMute);
-          }
-        }
-        return publication;
-      } else if (enabled) {
-        if (source == TrackSource.camera) {
-          CameraCaptureOptions captureOptions = cameraCaptureOptions ?? room.roomOptions.defaultCameraCaptureOptions;
-          // Capture no bigger than the plan allows: encoding pixels the SFU
-          // won't forward wastes CPU/battery. The publish-time clamp still
-          // covers tracks created outside this path.
-          final cap = _videoCapFor(TrackSource.camera);
-          if (cap != null) {
-            captureOptions = captureOptions.copyWith(
-              params: GravixVideoCap.clampParameters(captureOptions.params, cap),
-            );
-          }
-          final track = await LocalVideoTrack.createCameraTrack(captureOptions);
-          if (await _gravixCaptureUnwanted(track, leaves)) return null;
-          return await _gravixPublishCapture(track);
-        } else if (source == TrackSource.microphone) {
-          final AudioCaptureOptions captureOptions = audioCaptureOptions ?? room.roomOptions.defaultAudioCaptureOptions;
-          final track = await LocalAudioTrack.create(captureOptions);
-          if (await _gravixCaptureUnwanted(track, leaves)) return null;
-          try {
-            return await _publishAudioTrack(track);
-          } catch (_) {
-            // this call's capture closes with its publish, as the camera's does: the new session's
-            // publish opens its own
-            try {
-              await track.stop();
-              await track.dispose();
-            } catch (e) {
-              logger.warning('closing a capture after a failed publish: ${e.runtimeType}');
-            }
-            rethrow;
-          }
-        } else if (source == TrackSource.screenShareVideo) {
-          ScreenShareCaptureOptions captureOptions =
-              screenShareCaptureOptions ?? room.roomOptions.defaultScreenShareCaptureOptions;
-          final screenCap = _videoCapFor(TrackSource.screenShareVideo);
-          if (screenCap != null) {
-            captureOptions = captureOptions.copyWith(
-              params: GravixVideoCap.clampParameters(captureOptions.params, screenCap),
-            );
+    return _publishRunners
+        .forSource(source)
+        .run(() async {
+          if (TrackSource.screenShareVideo == source && lkPlatformIsWebMobile()) {
+            throw TrackCreateException('Screen sharing is not supported on mobile devices');
           }
 
-          if (lkPlatformIs(PlatformType.iOS) && !BroadcastManager().isBroadcasting) {
-            // Wait until broadcasting to publish track
-            await BroadcastManager().requestActivation();
-            return null;
-          }
-          if (lkPlatformIs(PlatformType.iOS) && BroadcastManager().isBroadcasting) {
-            // The broadcast runs in the app's Broadcast Upload Extension, so the
-            // frames arrive over its socket, not from in-app ReplayKit capture.
-            captureOptions = captureOptions.copyWith(useiOSBroadcastExtension: true);
-          }
+          logger.fine('setSourceEnabled(source: $source, enabled: $enabled)');
 
-          // Android: consent + mediaProjection foreground service BEFORE
-          // getDisplayMedia (required on API 34+). Released on unpublish, or
-          // right here if creating/publishing the track fails.
-          final androidCapture = lkPlatformIs(PlatformType.android);
-          if (androidCapture) {
-            await AndroidScreenCapture.prepare();
-          }
-          try {
-            /// When capturing chrome table audio, we can't capture audio/video
-            /// track separately, it has to be returned once in getDisplayMedia,
-            /// so we publish it twice here, but only return videoTrack to user.
-            if (captureScreenAudio ?? false) {
-              captureOptions = captureOptions.copyWith(captureScreenAudio: true);
-              final tracks = await LocalVideoTrack.createScreenShareTracksWithAudio(captureOptions);
-              LocalTrackPublication<LocalVideoTrack>? publication;
-              for (final track in tracks) {
-                if (track is LocalVideoTrack) {
-                  publication = await _publishVideoTrack(track);
-                } else if (track is LocalAudioTrack) {
-                  await _publishAudioTrack(track);
-                }
+          // GRAVIX (0.8.4): queued meanwhile, so look again: the newest call decides, and a reconnect
+          // may have taken the publication. On a track between two sessions an on opens nothing beside it.
+          if (_gravixHonorOffCalls) {
+            final pending = _gravixPendingFor(source);
+            if (pending != null) {
+              if (enabled) {
+                held = true;
+              } else {
+                await _gravixOffForPending(source, pending, audioCaptureOptions, cameraCaptureOptions);
               }
-
-              /// just return the video track publication
-              return publication;
-            }
-            final track = await LocalVideoTrack.createScreenShareTrack(captureOptions);
-            if (await _gravixCaptureUnwanted(track, leaves)) {
-              if (androidCapture) await AndroidScreenCapture.release();
               return null;
             }
-            return await _gravixPublishCapture(track);
-          } catch (_) {
-            if (androidCapture) await AndroidScreenCapture.release();
-            rethrow;
+            final tracked =
+                source == TrackSource.microphone ||
+                source == TrackSource.camera ||
+                source == TrackSource.screenShareVideo;
+            if (tracked && _gravixWanted(source) != enabled) return getTrackPublicationBySource(source);
           }
-        }
-      }
-      return null;
-    }).then((publication) async {
-      if (!held) return publication;
-      // after the queue: the reconnect's republish needs it
-      if (!await gravixAfterHeldTrack(source)) return null;
-      if (!_gravixWanted(source)) return null;
-      return _gravixSetSourceEnabledNow(
-        source,
-        enabled,
-        captureScreenAudio: captureScreenAudio,
-        audioCaptureOptions: audioCaptureOptions,
-        cameraCaptureOptions: cameraCaptureOptions,
-        screenShareCaptureOptions: screenShareCaptureOptions,
-      );
-    });
+
+          final publication = getTrackPublicationBySource(source);
+          if (publication != null) {
+            final stopOnMute = switch (publication.source) {
+              TrackSource.camera => cameraCaptureOptions?.stopCameraCaptureOnMute ?? true,
+              TrackSource.microphone => audioCaptureOptions?.stopAudioCaptureOnMute ?? true,
+              _ => true,
+            };
+            if (enabled) {
+              final unmuting = publication.unmute(stopOnMute: stopOnMute);
+              final track = publication.track;
+              if (track != null) _gravixUnmuting[track] = unmuting;
+              try {
+                await unmuting;
+              } finally {
+                if (track != null) _gravixUnmuting.remove(track);
+              }
+            } else {
+              if (source == TrackSource.screenShareVideo) {
+                await removePublishedTrack(publication.sid);
+                final screenAudio = getTrackPublicationBySource(TrackSource.screenShareAudio);
+                if (screenAudio != null) {
+                  await removePublishedTrack(screenAudio.sid);
+                }
+              } else {
+                await publication.mute(stopOnMute: stopOnMute);
+              }
+            }
+            return publication;
+          } else if (enabled) {
+            if (source == TrackSource.camera) {
+              CameraCaptureOptions captureOptions =
+                  cameraCaptureOptions ?? room.roomOptions.defaultCameraCaptureOptions;
+              // Capture no bigger than the plan allows: encoding pixels the SFU
+              // won't forward wastes CPU/battery. The publish-time clamp still
+              // covers tracks created outside this path.
+              final cap = _videoCapFor(TrackSource.camera);
+              if (cap != null) {
+                captureOptions = captureOptions.copyWith(
+                  params: GravixVideoCap.clampParameters(captureOptions.params, cap),
+                );
+              }
+              final track = await LocalVideoTrack.createCameraTrack(captureOptions);
+              if (await _gravixCaptureUnwanted(track, leaves)) return null;
+              return await _gravixPublishCapture(track);
+            } else if (source == TrackSource.microphone) {
+              final AudioCaptureOptions captureOptions =
+                  audioCaptureOptions ?? room.roomOptions.defaultAudioCaptureOptions;
+              final track = await LocalAudioTrack.create(captureOptions);
+              if (await _gravixCaptureUnwanted(track, leaves)) return null;
+              try {
+                return await _publishAudioTrack(track);
+              } catch (_) {
+                // this call's capture closes with its publish, as the camera's does: the new session's
+                // publish opens its own
+                try {
+                  await track.stop();
+                  await track.dispose();
+                } catch (e) {
+                  logger.warning('closing a capture after a failed publish: ${e.runtimeType}');
+                }
+                rethrow;
+              }
+            } else if (source == TrackSource.screenShareVideo) {
+              ScreenShareCaptureOptions captureOptions =
+                  screenShareCaptureOptions ?? room.roomOptions.defaultScreenShareCaptureOptions;
+              final screenCap = _videoCapFor(TrackSource.screenShareVideo);
+              if (screenCap != null) {
+                captureOptions = captureOptions.copyWith(
+                  params: GravixVideoCap.clampParameters(captureOptions.params, screenCap),
+                );
+              }
+
+              if (lkPlatformIs(PlatformType.iOS) && !BroadcastManager().isBroadcasting) {
+                // Wait until broadcasting to publish track
+                await BroadcastManager().requestActivation();
+                return null;
+              }
+              if (lkPlatformIs(PlatformType.iOS) && BroadcastManager().isBroadcasting) {
+                // The broadcast runs in the app's Broadcast Upload Extension, so the
+                // frames arrive over its socket, not from in-app ReplayKit capture.
+                captureOptions = captureOptions.copyWith(useiOSBroadcastExtension: true);
+              }
+
+              // Android: consent + mediaProjection foreground service BEFORE
+              // getDisplayMedia (required on API 34+). Released on unpublish, or
+              // right here if creating/publishing the track fails.
+              final androidCapture = lkPlatformIs(PlatformType.android);
+              if (androidCapture) {
+                await AndroidScreenCapture.prepare();
+              }
+              try {
+                /// When capturing chrome table audio, we can't capture audio/video
+                /// track separately, it has to be returned once in getDisplayMedia,
+                /// so we publish it twice here, but only return videoTrack to user.
+                if (captureScreenAudio ?? false) {
+                  captureOptions = captureOptions.copyWith(captureScreenAudio: true);
+                  final tracks = await LocalVideoTrack.createScreenShareTracksWithAudio(captureOptions);
+                  LocalTrackPublication<LocalVideoTrack>? publication;
+                  for (final track in tracks) {
+                    if (track is LocalVideoTrack) {
+                      publication = await _publishVideoTrack(track);
+                    } else if (track is LocalAudioTrack) {
+                      await _publishAudioTrack(track);
+                    }
+                  }
+
+                  /// just return the video track publication
+                  return publication;
+                }
+                final track = await LocalVideoTrack.createScreenShareTrack(captureOptions);
+                if (await _gravixCaptureUnwanted(track, leaves)) {
+                  if (androidCapture) await AndroidScreenCapture.release();
+                  return null;
+                }
+                return await _gravixPublishCapture(track);
+              } catch (_) {
+                if (androidCapture) await AndroidScreenCapture.release();
+                rethrow;
+              }
+            }
+          }
+          return null;
+        })
+        .then((publication) async {
+          if (!held) return publication;
+          // after the queue: the reconnect's republish needs it
+          if (!await gravixAfterHeldTrack(source)) return null;
+          if (!_gravixWanted(source)) return null;
+          return _gravixSetSourceEnabledNow(
+            source,
+            enabled,
+            captureScreenAudio: captureScreenAudio,
+            audioCaptureOptions: audioCaptureOptions,
+            cameraCaptureOptions: cameraCaptureOptions,
+            screenShareCaptureOptions: screenShareCaptureOptions,
+          );
+        });
   }
 
   /// An off for a track between two sessions: a share goes, a mic or camera goes out muted.

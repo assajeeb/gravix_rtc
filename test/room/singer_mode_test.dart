@@ -355,7 +355,15 @@ void main() {
       expect(o.captureSource, GravixSingerCaptureSource.unprocessed);
       expect(o.maxBitrate, 96000);
       expect(o, isNot(d));
-      expect(o.copyWith(levelTargetDbfs: -16, levelMaxGainDb: 24, levelOnBluetooth: true, captureSource: GravixSingerCaptureSource.mic), d);
+      expect(
+        o.copyWith(
+          levelTargetDbfs: -16,
+          levelMaxGainDb: 24,
+          levelOnBluetooth: true,
+          captureSource: GravixSingerCaptureSource.mic,
+        ),
+        d,
+      );
     });
 
     test('native args carry the level settings', () {

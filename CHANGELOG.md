@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.12.0 — 2026-11-27
+
+Karaoke for audio rooms: lyrics in sync for the singer and the listeners, the voice effect
+kept on while a song plays on iOS, and mic volume / ducking on iOS.
+
+### Added
+- **Singer position stream.** `GravixRoomMusic.positions`, `lastPosition`, `positionNow()`
+  and `clock`. Each reading is stamped natively where the capture thread consumes the music:
+  `getState.positionAgeUs` on Android and iOS. `positionNow()` extrapolates between the
+  250 ms polls, so lyrics can be drawn every frame.
+  - It holds instead of running ahead when the native reading is stale (over 200 ms: an
+    underrun, music held on mute, capture stopped).
+  - It wraps when looping and stops at the end otherwise.
+  - On Android, the effect route's delay line (`outputDelayMs`) is subtracted.
+- **Listener lyric sync.** While a track plays, the singer sends its position as lossy
+  room data on topic `gx.music`, versioned, about every 500 ms and at once on a seek, pause
+  or resume.
+  - Listeners read `remotePositionNow(participantId)`. That is the singer's reading, moved
+    forward by the time since it arrived (the listener's own clock, never the singer's),
+    minus this phone's playout delay for the singer's microphone.
+  - The playout delay is the jitter-buffer delay from that track's receiver stats, as
+    deltas between readings each second and smoothed. A fixed 40 ms is added for the
+    encoder frame and the output buffer (`GravixMusicSync.extraDelay`, calibrated on phones).
+  - Also: `remotePositions` (stream), `remoteSingers`, `remotePlayoutDelay()`.
+  - Late readings are dropped. A singer that stops, leaves, or is silent for 3 s gets one
+    `stopped` event.
+  - `start(..., trackId:, title:)` sends the track's id and title with each reading, so
+    listeners know which lyrics to show.
+  - `GravixMusicOptions.syncPosition` (default true) turns the sender off. The token needs
+    the data-publish grant.
+- **`GravixRoomMusic.prepare(source)`**: gets the next song ready. An asset is copied out of
+  the bundle, a file is checked, and the next `start` of it goes straight to the mixer.
+  Missing files fail here.
+- `AudioReceiverStats.jitterBufferEmittedCount`.
+
+### Changed
+- **iOS: room music is mixed after noise suppression and the voice effect**
+  (`GravixMusicOptions.postEffectMix`, default true). Before, the music joined WebRTC's
+  input mixer ahead of the APM, so the effect (ktv, hall, a pitch change...) was bypassed
+  for as long as a song played.
+  - Now, as on Android's POST route, a decoder thread fills a lock-free ring
+    (`gx_music_post`, C). The capture post-processing adds the music to the processed
+    voice, with mic gain, ducking (30 ms attack / 400 ms release, Android's constants),
+    20 ms fades and a delay line of the NS + effect latency, so voice and music stay
+    aligned.
+  - The host monitor is a source node reading the same ring: one decoder, no drift.
+  - `GravixVoiceEffectState.musicBypass` stays false on iOS while music plays.
+  - `postEffectMix: false` is the 0.11 path, kept as the rollback.
+- **iOS: `setMicVolume` and `setDucking` work** on the post-effect mix. On the 0.11 path
+  they still answer `unsupported`.
+- Already in 0.11.x and now documented for karaoke: the `completed` stream (song end) and
+  `GravixAudioDevice.onAudioRouteChanged` / `getAudioRoutes()` (speaker, earpiece, wired,
+  Bluetooth, USB).
+- `GravixVoiceEffects.refresh()` reads the native effect state again. After a `set`, the
+  state is now re-read at 200 / 400 / 900 / 1500 ms until the effect shows as active. Before
+  this, `state.active` could stay `none` while the effect was in fact on.
+
+### Fixed
+- **A listener could stay deaf to a singer who republished their mic.** When music starts,
+  the singer's mic is republished about 150 ms later. The SFU moves the new track onto the
+  same receiver, so the listener gets no new onTrack.
+  - When the update order was: published A, unpublished A, published B, then A's media,
+    Android listeners failed with `notTrackMetadataFound` and stayed silent for the whole
+    song. A's media now goes to B.
+  - When A was already playing, iOS listeners kept B without media: no sound, and no
+    jitter stats for the lyric sync. After 1.5 s without its own track, B now takes A's
+    released receiver.
+  - Both happen only when exactly one publication of that kind is waiting, within 15 s of
+    the unpublish.
+- Room data whose top-level sender identity is empty falls back to the packet's
+  participant identity.
+- The listener sync reads jitter stats from the singer's live microphone track (the last
+  one with media), not from the first one.
+
+### Tests
+- Dart: position (age, stall hold, loop wrap, delay line); sync (wire format, delay deltas,
+  ordering, timeout, leave, restart seq, sender cadence); room integration (singer readings,
+  listener via room data); prepare; iOS post-mix controls.
+- C: `ios/tests/run.sh`, the `gx_music_post` host tests (mix, gains, delay, ducking, pause
+  hold, flush, eof, ring space, monitor, clipping), plus a producer / capture / monitor
+  stress run under ThreadSanitizer.
+- Device: `example/integration_test/karaoke_sync_test.dart`, a two-phone click-track run
+  (listener sync error, effect state while music plays, the singer's speaking level).
+
 ## 0.11.5 — 2026-11-23
 
 ### Changed

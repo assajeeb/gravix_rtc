@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:logging/logging.dart' show Level;
 import 'package:meta/meta.dart';
@@ -160,13 +163,16 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
     logger.fine('addSubscribedMediaTrack()');
 
     // If publication doesn't exist yet...
-    RemoteTrackPublication? pub = getTrackPublicationBySid(trackSid);
+    RemoteTrackPublication? pub = getTrackPublicationBySid(trackSid) ?? gravixReplacementFor(trackSid, mediaTrack.kind);
     if (pub == null) {
       logger.fine('addSubscribedMediaTrack() pub is null, will wait...');
       logger.fine('addSubscribedMediaTrack() tracks: $trackPublications');
-      // Wait for the metadata to arrive
-      final event = await events.waitFor<TrackPublishedEvent>(
-        filter: (event) => event.participant == this && event.publication.sid == trackSid,
+      // Wait for the metadata to arrive, or (GRAVIX 0.12.0) for this sid's
+      // unpublish: a republish the server moved onto the same receiver
+      final event = await events.waitFor<ParticipantEvent>(
+        filter: (event) =>
+            (event is TrackPublishedEvent && event.participant == this && event.publication.sid == trackSid) ||
+            (event is TrackUnpublishedEvent && event.participant == this && event.publication.sid == trackSid),
         duration: room.connectOptions.timeouts.publish,
         onTimeout: () => throw TrackSubscriptionExceptionEvent(
           participant: this,
@@ -174,7 +180,18 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
           reason: TrackSubscribeFailReason.notTrackMetadataFound,
         ),
       );
-      pub = event.publication;
+      if (event is TrackPublishedEvent) {
+        pub = event.publication;
+      } else {
+        pub = gravixReplacementFor(trackSid, mediaTrack.kind);
+        if (pub == null) {
+          throw TrackSubscriptionExceptionEvent(
+            participant: this,
+            sid: trackSid,
+            reason: TrackSubscribeFailReason.notTrackMetadataFound,
+          );
+        }
+      }
       logger.fine('addSubscribedMediaTrack() did receive pub');
     }
 
@@ -255,6 +272,7 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
       if (room.connectionState == ConnectionState.connected) {
         [events, room.events].emit(event);
       }
+      _gravixAdoptReleasedLater(pub);
     }
 
     // Remove any published track that is not in the info
@@ -265,14 +283,95 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
     }
   }
 
+  /// GRAVIX (0.12.0): sids unpublished in the last [_gravixReplacedWindow].
+  final Map<String, DateTime> _gravixUnpublishedAt = {};
+  static const Duration _gravixReplacedWindow = Duration(seconds: 15);
+
+  /// GRAVIX (0.12.0): the publication a media track for the already
+  /// unpublished [trackSid] now carries. A quick republish (the singer's mic
+  /// swap when music starts) can reach this phone as published A, unpublished
+  /// A, published B, and then A's onTrack: the server moved B onto A's
+  /// receiver (same m-line, no new onTrack), so B would stay silent here. The
+  /// receiver carries B's media; adopt it when exactly one publication of the
+  /// same kind is waiting for a track.
+  @internal
+  RemoteTrackPublication? gravixReplacementFor(String trackSid, String? kind) {
+    final now = DateTime.now();
+    _gravixUnpublishedAt.removeWhere((_, t) => now.difference(t) > _gravixReplacedWindow);
+    if (!_gravixUnpublishedAt.containsKey(trackSid)) return null;
+    final want = kind == 'video' ? TrackType.VIDEO : TrackType.AUDIO;
+    final waiting = trackPublications.values
+        .where((p) => p.kind == want && p.track == null && p.sid != trackSid)
+        .toList();
+    if (waiting.length != 1) return null;
+    logger.info(
+      '[GravixSub] track for replaced $trackSid adopted by ${waiting.single.sid} (republish on the same receiver)',
+    );
+    return waiting.single;
+  }
+
+  /// GRAVIX (0.12.0): media of recently unpublished, subscribed tracks. The
+  /// native remote track survives its wrapper's stop (flutter_webrtc only
+  /// disposes local tracks), so a republish the server moves onto the same
+  /// receiver can take it back.
+  final List<_GravixReleasedMedia> _gravixReleased = [];
+
+  /// How long a new publication waits for its own onTrack before it takes a
+  /// released receiver of its kind.
+  @visibleForTesting
+  static Duration gravixAdoptAfter = const Duration(milliseconds: 1500);
+
+  void _gravixAdoptReleasedLater(RemoteTrackPublication pub) {
+    if (!room.connectOptions.autoSubscribe) return;
+    unawaited(() async {
+      await Future<void>.delayed(gravixAdoptAfter);
+      if (trackPublications[pub.sid] != pub || pub.track != null) return;
+      final now = DateTime.now();
+      _gravixReleased.removeWhere((r) => now.difference(r.at) > _gravixReplacedWindow);
+      final want = pub.kind == TrackType.VIDEO ? 'video' : 'audio';
+      final candidates = _gravixReleased.where((r) => r.kind == want).toList();
+      if (candidates.length != 1) return;
+      final r = candidates.single;
+      _gravixReleased.remove(r);
+      logger.info('[GravixSub] ${pub.sid} took the receiver of replaced ${r.sid} (republish on the same receiver)');
+      try {
+        await addSubscribedMediaTrack(
+          r.track,
+          r.stream,
+          pub.sid,
+          receiver: r.receiver,
+          audioOutputOptions: room.roomOptions.defaultAudioOutputOptions,
+        );
+      } on TrackSubscriptionExceptionEvent catch (e) {
+        room.events.emit(e);
+      } catch (e) {
+        logger.warning('[GravixSub] adopt ${pub.sid} failed: $e');
+      }
+    }());
+  }
+
   Future<void> removePublishedTrack(String trackSid, {bool notify = true}) async {
     logger.finer('removePublishedTrack track sid: $trackSid, notify: $notify');
+    _gravixUnpublishedAt[trackSid] = DateTime.now();
     final pub = trackPublications.remove(trackSid);
     if (pub == null) {
       logger.warning('Publication not found $trackSid');
       return;
     }
     final track = pub.track;
+    // not on a teardown (notify: false: a rejoin, a disconnect): that session's receivers are gone
+    if (track != null && notify && !kIsWeb) {
+      _gravixReleased.add(
+        _GravixReleasedMedia(
+          sid: trackSid,
+          kind: track.kind == TrackType.VIDEO ? 'video' : 'audio',
+          track: track.mediaStreamTrack,
+          stream: track.mediaStream,
+          receiver: track.receiver,
+          at: DateTime.now(),
+        ),
+      );
+    }
     // if has track
     if (track != null) {
       await track.stop();
@@ -296,4 +395,22 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
   @internal
   lk_models.ParticipantTracks participantTracks() =>
       lk_models.ParticipantTracks(participantSid: sid, trackSids: trackPublications.values.map((e) => e.sid));
+}
+
+/// GRAVIX (0.12.0): see [RemoteParticipant._gravixReleased].
+class _GravixReleasedMedia {
+  _GravixReleasedMedia({
+    required this.sid,
+    required this.kind,
+    required this.track,
+    required this.stream,
+    required this.receiver,
+    required this.at,
+  });
+  final String sid;
+  final String kind;
+  final rtc.MediaStreamTrack track;
+  final rtc.MediaStream stream;
+  final rtc.RTCRtpReceiver? receiver;
+  final DateTime at;
 }

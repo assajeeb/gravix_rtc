@@ -153,7 +153,9 @@ void main() {
     final offenders = <String>[];
     // Raw libwebrtc calls only: Transport.setRemoteDescription is gated inside.
     final raw = RegExp(r'(\bpc[!?]?\.setRemoteDescription\(|mediaDevices\.(getUserMedia|getDisplayMedia)\()');
-    for (final f in Directory('lib').listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
+    for (final f in Directory(
+      'lib',
+    ).listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
       if (f.path.endsWith('gravix_native_gate.dart')) continue;
       final lines = f.readAsLinesSync();
       for (var i = 0; i < lines.length; i++) {

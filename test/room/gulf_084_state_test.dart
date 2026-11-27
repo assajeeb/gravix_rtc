@@ -57,7 +57,13 @@ void answerAdd(FakeWs ws, lk_rtc.AddTrackRequest a) => ws.deliver(
   lk_rtc.SignalResponse(
     trackPublished: lk_rtc.TrackPublishedResponse(
       cid: a.cid,
-      track: lk_models.TrackInfo(sid: 'TR_late_${a.cid.hashCode}', type: a.type, source: a.source, name: a.name, muted: a.muted),
+      track: lk_models.TrackInfo(
+        sid: 'TR_late_${a.cid.hashCode}',
+        type: a.type,
+        source: a.source,
+        name: a.name,
+        muted: a.muted,
+      ),
     ),
   ),
 );
@@ -81,8 +87,16 @@ class Cap {
           if (g != null) await g.future;
           return <String, dynamic>{
             'streamId': 'st-$id',
-            'audioTracks': isVideo ? <dynamic>[] : <dynamic>[<String, dynamic>{'id': id, 'label': 'mic', 'kind': 'audio', 'enabled': true}],
-            'videoTracks': isVideo ? <dynamic>[<String, dynamic>{'id': id, 'label': 'camera', 'kind': 'video', 'enabled': true}] : <dynamic>[],
+            'audioTracks': isVideo
+                ? <dynamic>[]
+                : <dynamic>[
+                    <String, dynamic>{'id': id, 'label': 'mic', 'kind': 'audio', 'enabled': true},
+                  ],
+            'videoTracks': isVideo
+                ? <dynamic>[
+                    <String, dynamic>{'id': id, 'label': 'camera', 'kind': 'video', 'enabled': true},
+                  ]
+                : <dynamic>[],
           };
         case 'getDisplayMedia':
           final id = 'd-${++n}';
@@ -90,7 +104,9 @@ class Cap {
           return <String, dynamic>{
             'streamId': 'st-$id',
             'audioTracks': <dynamic>[],
-            'videoTracks': <dynamic>[<String, dynamic>{'id': id, 'label': 'screen', 'kind': 'video', 'enabled': true}],
+            'videoTracks': <dynamic>[
+              <String, dynamic>{'id': id, 'label': 'screen', 'kind': 'video', 'enabled': true},
+            ],
           };
         case 'trackDispose':
           final g2 = closeGate;
@@ -100,7 +116,11 @@ class Cap {
         case 'getSources':
           return <String, dynamic>{'sources': <dynamic>[]};
         case 'getRtpReceiverCapabilities':
-          return <String, dynamic>{'codecs': <dynamic>[], 'headerExtensions': <dynamic>[], 'fecMechanisms': <dynamic>[]};
+          return <String, dynamic>{
+            'codecs': <dynamic>[],
+            'headerExtensions': <dynamic>[],
+            'fecMechanisms': <dynamic>[],
+          };
       }
       return null;
     });
@@ -154,7 +174,11 @@ class GPc extends FakeCamPeerConnection {
   GPc(super.index);
   Future<void>? gateAdd;
   @override
-  Future<rtc.RTCRtpTransceiver> addTransceiver({rtc.MediaStreamTrack? track, rtc.RTCRtpMediaType? kind, rtc.RTCRtpTransceiverInit? init}) async {
+  Future<rtc.RTCRtpTransceiver> addTransceiver({
+    rtc.MediaStreamTrack? track,
+    rtc.RTCRtpMediaType? kind,
+    rtc.RTCRtpTransceiverInit? init,
+  }) async {
     final g = gateAdd;
     if (g != null) await g;
     return super.addTransceiver(track: track, kind: kind, init: init);
@@ -192,7 +216,11 @@ void main() {
     room = null;
   });
 
-  Future<(Room, FakeSignalServer, FakeCamPcFactory)> make({String url = 'wss://x.example', bool audioOnly = false, RoomOptions? options}) async {
+  Future<(Room, FakeSignalServer, FakeCamPcFactory)> make({
+    String url = 'wss://x.example',
+    bool audioOnly = false,
+    RoomOptions? options,
+  }) async {
     final server = FakeSignalServer()
       ..joinResponse = ((_) => fakeJoinResponse())
       ..answerOffers = true;
@@ -200,11 +228,18 @@ void main() {
     autoConnectPcs(pcs);
     final opts = options ?? RoomOptions(reconnectPolicy: FastPolicy());
     final r = room = Room(
-      engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: opts, signalClient: SignalClient(server.connect), peerConnectionCreate: pcs.create),
+      engine: Engine(
+        connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+        roomOptions: opts,
+        signalClient: SignalClient(server.connect),
+        peerConnectionCreate: pcs.create,
+      ),
       roomOptions: opts,
     );
     if (audioOnly) {
-      r.gravixRegionHints = [GravixRegionUrl(region: 'doh1', url: url, media: const ['audio'])];
+      r.gravixRegionHints = [
+        GravixRegionUrl(region: 'doh1', url: url, media: const ['audio']),
+      ];
       r.gravixJoinMedia = GravixRoomMedia.audio;
       r.engine.setRegionUrlProvider(_list());
     }
@@ -232,24 +267,41 @@ void main() {
       videoEffect: effect,
       createRoom: (options) {
         final r = Room(
-          engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: options, signalClient: SignalClient(server.connect), peerConnectionCreate: pcs.create),
+          engine: Engine(
+            connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+            roomOptions: options,
+            signalClient: SignalClient(server.connect),
+            peerConnectionCreate: pcs.create,
+          ),
           roomOptions: options,
         );
         if (audioOnly) {
-          r.gravixRegionHints = [GravixRegionUrl(region: 'doh1', url: url, media: const ['audio'])];
+          r.gravixRegionHints = [
+            GravixRegionUrl(region: 'doh1', url: url, media: const ['audio']),
+          ];
           r.gravixJoinMedia = GravixRoomMedia.audio;
           r.engine.setRegionUrlProvider(_list());
         }
         return r;
       },
-      connectRoom: (room, u, token) => room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
+      connectRoom: (room, u, token) =>
+          room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
     );
     addTearDown(() async {
       try {
         await s.disconnect().timeout(const Duration(seconds: 3));
       } catch (_) {}
     });
-    expect(await s.connect(url: url, token: 'tok', publishMic: publishMic, enableVideo: enableVideo, earlyMicTrack: earlyMic), isTrue);
+    expect(
+      await s.connect(
+        url: url,
+        token: 'tok',
+        publishMic: publishMic,
+        enableVideo: enableVideo,
+        earlyMicTrack: earlyMic,
+      ),
+      isTrue,
+    );
     return (s, server);
   }
 
@@ -274,19 +326,30 @@ void main() {
     test('E2 on from an audio-only region, off during the move: stays off', () async {
       final fx = Effect();
       final (s, server) = await service(effect: fx, url: 'wss://doh1.example');
-      s.room!.gravixRegionHints = [const GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio'])];
+      s.room!.gravixRegionHints = [
+        const GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
+      ];
       s.room!.gravixJoinMedia = GravixRoomMedia.audio;
       s.room!.engine.setRegionUrlProvider(_list());
       final on = s.setCameraEnabled(true);
-      await eventually(() => server.sockets.length > 1 || s.room!.gravixMediaMoveUnderWay, timeout: const Duration(seconds: 2));
+      await eventually(
+        () => server.sockets.length > 1 || s.room!.gravixMediaMoveUnderWay,
+        timeout: const Duration(seconds: 2),
+      );
       expect(s.room!.gravixMediaMoveUnderWay, isTrue, reason: 'precondition: a move runs');
       await s.setCameraEnabled(false);
       expect(s.isCameraEnabled.value, isFalse);
       await on.timeout(const Duration(seconds: 5));
       await settle(100);
       // ignore: avoid_print
-      print('E2 result: wanted=${s.localParticipant!.gravixCameraWanted} ui=${s.isCameraEnabled.value} pub=${s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)} adds=${server.sockets.map((w) => adds(w, lk_models.TrackType.VIDEO).length).toList()} opened=${fx.opened} detached=${fx.detached}');
-      expect(s.localParticipant!.getTrackPublicationBySource(TrackSource.camera), isNull, reason: 'camera published after the off call');
+      print(
+        'E2 result: wanted=${s.localParticipant!.gravixCameraWanted} ui=${s.isCameraEnabled.value} pub=${s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)} adds=${server.sockets.map((w) => adds(w, lk_models.TrackType.VIDEO).length).toList()} opened=${fx.opened} detached=${fx.detached}',
+      );
+      expect(
+        s.localParticipant!.getTrackPublicationBySource(TrackSource.camera),
+        isNull,
+        reason: 'camera published after the off call',
+      );
       expect(s.isCameraEnabled.value, isFalse, reason: 'UI: last call was off');
     });
 
@@ -302,7 +365,11 @@ void main() {
       await on.timeout(const Duration(seconds: 3));
       await settle(50);
       expect(s.isCameraEnabled.value, isFalse, reason: 'UI: last call was off');
-      expect(s.localParticipant!.getTrackPublicationBySource(TrackSource.camera), isNull, reason: 'camera published after the off call');
+      expect(
+        s.localParticipant!.getTrackPublicationBySource(TrackSource.camera),
+        isNull,
+        reason: 'camera published after the off call',
+      );
     });
 
     test('E4 leave during the slow openCamera: camera closed at once', () async {
@@ -386,7 +453,9 @@ void main() {
       await settle(50);
       final after = lp.getTrackPublicationBySource(TrackSource.microphone)!.track as LocalTrack;
       // ignore: avoid_print
-      print('S3 result: ui=${s.isMicMuted.value} wanted=${lp.gravixMicWanted} newTrackMuted=${after.muted} active=${after.isActive} enabled=${after.mediaStreamTrack.enabled} lastAddMuted=${adds(server.sockets.last, lk_models.TrackType.AUDIO).last.muted}');
+      print(
+        'S3 result: ui=${s.isMicMuted.value} wanted=${lp.gravixMicWanted} newTrackMuted=${after.muted} active=${after.isActive} enabled=${after.mediaStreamTrack.enabled} lastAddMuted=${adds(server.sockets.last, lk_models.TrackType.AUDIO).last.muted}',
+      );
       expect(s.isMicMuted.value, isTrue);
       expect(after.muted, isTrue, reason: 'UI muted, the new track is live');
       expect(adds(server.sockets.last, lk_models.TrackType.AUDIO).last.muted, isTrue);
@@ -429,10 +498,16 @@ void main() {
       final s = GravixRoomService(
         reconnectPolicy: FastPolicy(),
         createRoom: (options) => Room(
-          engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: options, signalClient: SignalClient(server.connect), peerConnectionCreate: pcs.create),
+          engine: Engine(
+            connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+            roomOptions: options,
+            signalClient: SignalClient(server.connect),
+            peerConnectionCreate: pcs.create,
+          ),
           roomOptions: options,
         ),
-        connectRoom: (room, u, token) => room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
+        connectRoom: (room, u, token) =>
+            room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
       );
       addTearDown(() async {
         try {
@@ -440,7 +515,10 @@ void main() {
         } catch (_) {}
       });
       final join = s.connect(url: 'wss://x.example', token: 'tok', publishMic: true, earlyMicTrack: true);
-      await eventually(() => server.sockets.isNotEmpty && s.localParticipant != null, timeout: const Duration(seconds: 2));
+      await eventually(
+        () => server.sockets.isNotEmpty && s.localParticipant != null,
+        timeout: const Duration(seconds: 2),
+      );
       await settle(50);
       unawaited(s.setMicEnabled(false));
       await settle(5);
@@ -450,28 +528,39 @@ void main() {
       final ws = server.sockets.last;
       final mp = s.localParticipant!.getTrackPublicationBySource(TrackSource.microphone);
       // ignore: avoid_print
-      print('S4 result: ui=${s.isMicMuted.value} wanted=${s.localParticipant!.gravixMicWanted} trackMuted=${(mp?.track)?.muted} adds=${adds(ws, lk_models.TrackType.AUDIO).map((a) => a.muted).toList()} mutes=${ws.sent.where((q) => q.hasMute()).map((q) => q.mute.muted).toList()}');
-      expect(adds(ws, lk_models.TrackType.AUDIO).where((a) => !a.muted), isEmpty, reason: 'a live AddTrack after the tap');
+      print(
+        'S4 result: ui=${s.isMicMuted.value} wanted=${s.localParticipant!.gravixMicWanted} trackMuted=${(mp?.track)?.muted} adds=${adds(ws, lk_models.TrackType.AUDIO).map((a) => a.muted).toList()} mutes=${ws.sent.where((q) => q.hasMute()).map((q) => q.mute.muted).toList()}',
+      );
+      expect(
+        adds(ws, lk_models.TrackType.AUDIO).where((a) => !a.muted),
+        isEmpty,
+        reason: 'a live AddTrack after the tap',
+      );
       expect(s.isMicMuted.value, isTrue);
     });
   });
 
   group('hang', () {
-    test('F1 on interrupted, the reconnect attempts run out: the call ends, nothing hangs, a later call works', () async {
-      final (r, server, _) = await make();
-      final lp = r.localParticipant!;
-      final first = server.sockets.last;
-      server.holdAddTrack = (ws) => identical(ws, first);
-      final on = lp.setMicrophoneEnabled(true).then<Object?>((v) => v, onError: (Object e) => e);
-      await eventually(() => adds(first).length == 1);
-      server.onDial = (_) async => throw Exception('no network');
-      fullReconnect(r);
-      final v = await on.timeout(const Duration(seconds: 12), onTimeout: () => 'HUNG');
-      // ignore: avoid_print
-      print('F1 result: on ended with $v, state=${r.connectionState}, open=${cap.open}, wanted=${lp.gravixMicWanted}');
-      expect(v, isNot('HUNG'));
-      expect(cap.open, isEmpty);
-    });
+    test(
+      'F1 on interrupted, the reconnect attempts run out: the call ends, nothing hangs, a later call works',
+      () async {
+        final (r, server, _) = await make();
+        final lp = r.localParticipant!;
+        final first = server.sockets.last;
+        server.holdAddTrack = (ws) => identical(ws, first);
+        final on = lp.setMicrophoneEnabled(true).then<Object?>((v) => v, onError: (Object e) => e);
+        await eventually(() => adds(first).length == 1);
+        server.onDial = (_) async => throw Exception('no network');
+        fullReconnect(r);
+        final v = await on.timeout(const Duration(seconds: 12), onTimeout: () => 'HUNG');
+        // ignore: avoid_print
+        print(
+          'F1 result: on ended with $v, state=${r.connectionState}, open=${cap.open}, wanted=${lp.gravixMicWanted}',
+        );
+        expect(v, isNot('HUNG'));
+        expect(cap.open, isEmpty);
+      },
+    );
 
     test('F1b on while held, the attempts run out', () async {
       final (r, server, _) = await make();
@@ -482,7 +571,10 @@ void main() {
       var dial = 0;
       server.holdAddTrack = (ws) => !identical(ws, first);
       fullReconnect(r);
-      await eventually(() => server.sockets.last != first && lp.gravixRepublishPending(TrackSource.microphone), timeout: const Duration(seconds: 3));
+      await eventually(
+        () => server.sockets.last != first && lp.gravixRepublishPending(TrackSource.microphone),
+        timeout: const Duration(seconds: 3),
+      );
       final on = lp.setMicrophoneEnabled(true).then<Object?>((v) => v, onError: (Object e) => e);
       await settle(10);
       server.onDial = (_) async {
@@ -510,7 +602,10 @@ void main() {
         return identical(ws, second);
       };
       fullReconnect(r);
-      await eventually(() => server.sockets.last != first && adds(server.sockets.last).length == 1, timeout: const Duration(seconds: 3));
+      await eventually(
+        () => server.sockets.last != first && adds(server.sockets.last).length == 1,
+        timeout: const Duration(seconds: 3),
+      );
       final on = lp.setMicrophoneEnabled(true).then<Object?>((v) => v, onError: (Object e) => e);
       await settle(10);
       await second!.serverClose();
@@ -518,7 +613,9 @@ void main() {
       await settle(200);
       final p = lp.getTrackPublicationBySource(TrackSource.microphone);
       // ignore: avoid_print
-      print('F2 result: on ended with $v sockets=${server.sockets.length} pub=$p muted=${(p?.track)?.muted} active=${p?.track?.isActive} pending=${lp.gravixRepublishPending(TrackSource.microphone)} n=${lp.audioTrackPublications.length} state=${r.connectionState} open=${cap.open}');
+      print(
+        'F2 result: on ended with $v sockets=${server.sockets.length} pub=$p muted=${(p?.track)?.muted} active=${p?.track?.isActive} pending=${lp.gravixRepublishPending(TrackSource.microphone)} n=${lp.audioTrackPublications.length} state=${r.connectionState} open=${cap.open}',
+      );
       expect(v, isNot('HUNG'));
       expect((p?.track)?.muted, isFalse, reason: 'last call on');
     });
@@ -542,17 +639,24 @@ void main() {
             server.holdAddTrack = (ws) => !identical(ws, first);
           }
           fullReconnect(s.room!);
-          await eventually(() => server.sockets.last != first && adds(server.sockets.last).isNotEmpty, timeout: const Duration(seconds: 3));
+          await eventually(
+            () => server.sockets.last != first && adds(server.sockets.last).isNotEmpty,
+            timeout: const Duration(seconds: 3),
+          );
           await settle(20);
           final w = Stopwatch()..start();
           await s.disconnect().timeout(const Duration(seconds: 12));
           // ignore: avoid_print
-          print('L1 result ($variant, engine=$engine): disconnect took ${w.elapsedMilliseconds} ms, right after open=${cap.open} pubs=${lp.trackPublications.length}');
+          print(
+            'L1 result ($variant, engine=$engine): disconnect took ${w.elapsedMilliseconds} ms, right after open=${cap.open} pubs=${lp.trackPublications.length}',
+          );
           await settle(200);
           final at200 = cap.open.toSet();
           await settle(5500);
           // ignore: avoid_print
-          print('L1 result ($variant, engine=$engine): +200 ms open=$at200, +5.7 s open=${cap.open} engaged=${GravixEngineMicMute.engaged}');
+          print(
+            'L1 result ($variant, engine=$engine): +200 ms open=$at200, +5.7 s open=${cap.open} engaged=${GravixEngineMicMute.engaged}',
+          );
           expect(cap.open, isEmpty);
         });
       }
@@ -561,85 +665,106 @@ void main() {
 
   group('leave2', () {
     for (final answerAfter in [0, 1, 2, 5, 10, 20]) {
-      test('L2 service mic live + camera, republish held, leave, AddTracks answered ${answerAfter} ms into the leave', () async {
-        final (s, server) = await service();
-        await s.setMicEnabled(true);
-        await s.setCameraEnabled(true);
-        final first = server.sockets.last;
-        final mic = s.localParticipant!.getTrackPublicationBySource(TrackSource.microphone)!.track as LocalTrack;
-        final lp = s.localParticipant!;
-        server.holdAddTrack = (ws) => !identical(ws, first);
-        fullReconnect(s.room!);
-        await eventually(() => server.sockets.last != first && adds(server.sockets.last).isNotEmpty, timeout: const Duration(seconds: 3));
-        await settle(20);
-        final second = server.sockets.last;
-        final leave = s.disconnect();
-        server.holdAddTrack = null;
-        if (answerAfter > 0) await settle(answerAfter);
-        try {
-          for (final a in adds(second)) {
-            answerAdd(second, a);
-          }
-        } catch (_) {}
-        await leave.timeout(const Duration(seconds: 12));
-        await settle(300);
-        // ignore: avoid_print
-        print('L2 result +$answerAfter: open=${cap.open} micActive=${mic.isActive} micMuted=${mic.muted} disposed=${mic.isDisposed} pubs=${lp.trackPublications.length}');
-        final at = cap.open.toSet();
-        await settle(5200);
-        // ignore: avoid_print
-        print('L2 result +$answerAfter: later open=${cap.open}');
-        expect(at, isEmpty);
-        expect(cap.open, isEmpty);
-      });
+      test(
+        'L2 service mic live + camera, republish held, leave, AddTracks answered ${answerAfter} ms into the leave',
+        () async {
+          final (s, server) = await service();
+          await s.setMicEnabled(true);
+          await s.setCameraEnabled(true);
+          final first = server.sockets.last;
+          final mic = s.localParticipant!.getTrackPublicationBySource(TrackSource.microphone)!.track as LocalTrack;
+          final lp = s.localParticipant!;
+          server.holdAddTrack = (ws) => !identical(ws, first);
+          fullReconnect(s.room!);
+          await eventually(
+            () => server.sockets.last != first && adds(server.sockets.last).isNotEmpty,
+            timeout: const Duration(seconds: 3),
+          );
+          await settle(20);
+          final second = server.sockets.last;
+          final leave = s.disconnect();
+          server.holdAddTrack = null;
+          if (answerAfter > 0) await settle(answerAfter);
+          try {
+            for (final a in adds(second)) {
+              answerAdd(second, a);
+            }
+          } catch (_) {}
+          await leave.timeout(const Duration(seconds: 12));
+          await settle(300);
+          // ignore: avoid_print
+          print(
+            'L2 result +$answerAfter: open=${cap.open} micActive=${mic.isActive} micMuted=${mic.muted} disposed=${mic.isDisposed} pubs=${lp.trackPublications.length}',
+          );
+          final at = cap.open.toSet();
+          await settle(5200);
+          // ignore: avoid_print
+          print('L2 result +$answerAfter: later open=${cap.open}');
+          expect(at, isEmpty);
+          expect(cap.open, isEmpty);
+        },
+      );
     }
   });
 
   group('leave3', () {
-    test('L3 leave during the republish, the old track engine-muted, rejoin and mute: the old track closing does not lift the new mute', () async {
-      GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
-      final (s, server) = await service();
-      await s.setMicEnabled(true);
-      await s.setCameraEnabled(true);
-      final first = server.sockets.last;
-      server.holdAddTrack = (ws) => !identical(ws, first);
-      fullReconnect(s.room!);
-      await eventually(() => server.sockets.last != first && adds(server.sockets.last).isNotEmpty, timeout: const Duration(seconds: 3));
-      await settle(20);
-      await s.disconnect().timeout(const Duration(seconds: 12));
-      server.holdAddTrack = null;
-      expect(await s.connect(url: 'wss://x.example', token: 'tok', publishMic: false), isTrue);
-      await s.setMicEnabled(true);
-      await s.setMicEnabled(false);
-      expect(GravixEngineMicMute.engaged, isTrue, reason: 'precondition: muted in the module');
-      await settle(5500);
-      // ignore: avoid_print
-      print('L3 result: engaged=${GravixEngineMicMute.engaged} ui=${s.isMicMuted.value} open=${cap.open}');
-      expect(GravixEngineMicMute.engaged, isTrue, reason: 'the old track closing lifted the new mute: PCM flows while the UI says muted');
-    });
+    test(
+      'L3 leave during the republish, the old track engine-muted, rejoin and mute: the old track closing does not lift the new mute',
+      () async {
+        GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
+        final (s, server) = await service();
+        await s.setMicEnabled(true);
+        await s.setCameraEnabled(true);
+        final first = server.sockets.last;
+        server.holdAddTrack = (ws) => !identical(ws, first);
+        fullReconnect(s.room!);
+        await eventually(
+          () => server.sockets.last != first && adds(server.sockets.last).isNotEmpty,
+          timeout: const Duration(seconds: 3),
+        );
+        await settle(20);
+        await s.disconnect().timeout(const Duration(seconds: 12));
+        server.holdAddTrack = null;
+        expect(await s.connect(url: 'wss://x.example', token: 'tok', publishMic: false), isTrue);
+        await s.setMicEnabled(true);
+        await s.setMicEnabled(false);
+        expect(GravixEngineMicMute.engaged, isTrue, reason: 'precondition: muted in the module');
+        await settle(5500);
+        // ignore: avoid_print
+        print('L3 result: engaged=${GravixEngineMicMute.engaged} ui=${s.isMicMuted.value} open=${cap.open}');
+        expect(
+          GravixEngineMicMute.engaged,
+          isTrue,
+          reason: 'the old track closing lifted the new mute: PCM flows while the UI says muted',
+        );
+      },
+    );
   });
 
   group('restart', () {
     for (final cam in [false, true]) {
-      test('R1 ${cam ? 'camera' : 'mic'} muted, on (its capture restarting), the app leaves: nothing stays open', () async {
-        final (r, _, _) = await make();
-        final lp = r.localParticipant!;
-        Future<Object?> call(bool on) => cam ? lp.setCameraEnabled(on) : lp.setMicrophoneEnabled(on);
-        await call(true);
-        await call(false);
-        expect(cap.open, isEmpty, reason: 'precondition: stopped by the mute');
-        cap.gate = Completer<void>();
-        final on = call(true).then<Object?>((v) => v, onError: (Object e) => e);
-        await settle(10);
-        await r.disconnect().timeout(const Duration(seconds: 5));
-        cap.gate!.complete();
-        cap.gate = null;
-        await on.timeout(const Duration(seconds: 3));
-        await settle(200);
-        // ignore: avoid_print
-        print('R1 result cam=$cam: open=${cap.open} pubs=${lp.trackPublications.length}');
-        expect(cap.open, isEmpty, reason: 'capture open after the leave, owned by nothing');
-      });
+      test(
+        'R1 ${cam ? 'camera' : 'mic'} muted, on (its capture restarting), the app leaves: nothing stays open',
+        () async {
+          final (r, _, _) = await make();
+          final lp = r.localParticipant!;
+          Future<Object?> call(bool on) => cam ? lp.setCameraEnabled(on) : lp.setMicrophoneEnabled(on);
+          await call(true);
+          await call(false);
+          expect(cap.open, isEmpty, reason: 'precondition: stopped by the mute');
+          cap.gate = Completer<void>();
+          final on = call(true).then<Object?>((v) => v, onError: (Object e) => e);
+          await settle(10);
+          await r.disconnect().timeout(const Duration(seconds: 5));
+          cap.gate!.complete();
+          cap.gate = null;
+          await on.timeout(const Duration(seconds: 3));
+          await settle(200);
+          // ignore: avoid_print
+          print('R1 result cam=$cam: open=${cap.open} pubs=${lp.trackPublications.length}');
+          expect(cap.open, isEmpty, reason: 'capture open after the leave, owned by nothing');
+        },
+      );
 
       test('R2 ${cam ? 'camera' : 'mic'} on (restarting), unpublished: nothing stays open', () async {
         final (r, _, _) = await make();
@@ -678,7 +803,9 @@ void main() {
         await settle(30);
         final t = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!.track as LocalTrack;
         // ignore: avoid_print
-        print('O1 result last=${!first}: muted=${t.muted} ui=${s.isCameraEnabled.value} wanted=${s.localParticipant!.gravixCameraWanted}');
+        print(
+          'O1 result last=${!first}: muted=${t.muted} ui=${s.isCameraEnabled.value} wanted=${s.localParticipant!.gravixCameraWanted}',
+        );
         expect(t.muted, first, reason: 'last call lost');
         expect(s.isCameraEnabled.value, !first);
       });
@@ -698,66 +825,86 @@ void main() {
         expect(t.muted, first, reason: 'last call lost');
       });
 
-      test('O3 camera ${first ? 'on,off' : 'off,on'} one burst, then the reconnect: mic republish in the queue', () async {
-        final (s, server) = await service();
-        await s.setMicEnabled(true);
-        await s.setCameraEnabled(true);
-        if (!first) await s.setCameraEnabled(false);
-        final ws1 = server.sockets.last;
-        server.holdAddTrack = (ws) => !identical(ws, ws1);
-        fullReconnect(s.room!);
-        await eventually(() => server.sockets.last != ws1 && adds(server.sockets.last).isNotEmpty, timeout: const Duration(seconds: 3));
-        final ws2 = server.sockets.last;
-        final a = s.setCameraEnabled(first);
-        final b = s.setCameraEnabled(!first);
-        await settle(5);
-        server.holdAddTrack = null;
-        for (final q in adds(ws2)) {
-          answerAdd(ws2, q);
-        }
-        await Future.wait([a, b]).timeout(const Duration(seconds: 7));
-        await settle(50);
-        final t = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!.track as LocalTrack;
-        // ignore: avoid_print
-        print('O3 result last=${!first}: muted=${t.muted} ui=${s.isCameraEnabled.value}');
-        expect(t.muted, first, reason: 'last call lost');
-      });
+      test(
+        'O3 camera ${first ? 'on,off' : 'off,on'} one burst, then the reconnect: mic republish in the queue',
+        () async {
+          final (s, server) = await service();
+          await s.setMicEnabled(true);
+          await s.setCameraEnabled(true);
+          if (!first) await s.setCameraEnabled(false);
+          final ws1 = server.sockets.last;
+          server.holdAddTrack = (ws) => !identical(ws, ws1);
+          fullReconnect(s.room!);
+          await eventually(
+            () => server.sockets.last != ws1 && adds(server.sockets.last).isNotEmpty,
+            timeout: const Duration(seconds: 3),
+          );
+          final ws2 = server.sockets.last;
+          final a = s.setCameraEnabled(first);
+          final b = s.setCameraEnabled(!first);
+          await settle(5);
+          server.holdAddTrack = null;
+          for (final q in adds(ws2)) {
+            answerAdd(ws2, q);
+          }
+          await Future.wait([a, b]).timeout(const Duration(seconds: 7));
+          await settle(50);
+          final t = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!.track as LocalTrack;
+          // ignore: avoid_print
+          print('O3 result last=${!first}: muted=${t.muted} ui=${s.isCameraEnabled.value}');
+          expect(t.muted, first, reason: 'last call lost');
+        },
+      );
     }
   });
 
   group('two', () {
-    test('O4 service: camera off; reconnect; mic on (capture slow) then camera on queued behind it; the republish starts: one camera, and off turns it off', () async {
-      final (s, server) = await service();
-      await s.setCameraEnabled(true);
-      await s.setCameraEnabled(false);
-      final lp = s.localParticipant!;
-      final ws1 = server.sockets.last;
-      final hold = Completer<void>();
-      server.onDial = (_) => hold.future; // the new session's dial takes a moment
-      fullReconnect(s.room!);
-      await settle(10);
-      expect(lp.gravixRepublishPending(TrackSource.camera), isFalse);
-      cap.gate = Completer<void>();
-      final mic = s.setMicEnabled(true);
-      await settle(5);
-      final on = s.setCameraEnabled(true); // the queue is busy with the mic's capture
-      await settle(5);
-      hold.complete();
-      await eventually(() => server.sockets.last != ws1 && lp.gravixRepublishPending(TrackSource.camera), timeout: const Duration(seconds: 3));
-      cap.gate!.complete();
-      cap.gate = null;
-      await Future.wait([mic, on]).timeout(const Duration(seconds: 7));
-      await settle(100);
-      final cams = lp.videoTrackPublications;
-      // ignore: avoid_print
-      print('O4 result: cameras=${cams.length} muted=${cams.map((c) => c.track!.muted).toList()} ui=${s.isCameraEnabled.value} adds=${adds(server.sockets.last, lk_models.TrackType.VIDEO).map((a) => a.muted).toList()} open=${cap.open}');
-      await s.setCameraEnabled(false);
-      await settle(50);
-      // ignore: avoid_print
-      print('O4 result: after off muted=${lp.videoTrackPublications.map((c) => c.track!.muted).toList()} ui=${s.isCameraEnabled.value}');
-      expect(cams, hasLength(1), reason: 'two cameras');
-      expect(lp.videoTrackPublications.every((c) => c.track!.muted), isTrue, reason: 'a camera stays live after the off');
-    });
+    test(
+      'O4 service: camera off; reconnect; mic on (capture slow) then camera on queued behind it; the republish starts: one camera, and off turns it off',
+      () async {
+        final (s, server) = await service();
+        await s.setCameraEnabled(true);
+        await s.setCameraEnabled(false);
+        final lp = s.localParticipant!;
+        final ws1 = server.sockets.last;
+        final hold = Completer<void>();
+        server.onDial = (_) => hold.future; // the new session's dial takes a moment
+        fullReconnect(s.room!);
+        await settle(10);
+        expect(lp.gravixRepublishPending(TrackSource.camera), isFalse);
+        cap.gate = Completer<void>();
+        final mic = s.setMicEnabled(true);
+        await settle(5);
+        final on = s.setCameraEnabled(true); // the queue is busy with the mic's capture
+        await settle(5);
+        hold.complete();
+        await eventually(
+          () => server.sockets.last != ws1 && lp.gravixRepublishPending(TrackSource.camera),
+          timeout: const Duration(seconds: 3),
+        );
+        cap.gate!.complete();
+        cap.gate = null;
+        await Future.wait([mic, on]).timeout(const Duration(seconds: 7));
+        await settle(100);
+        final cams = lp.videoTrackPublications;
+        // ignore: avoid_print
+        print(
+          'O4 result: cameras=${cams.length} muted=${cams.map((c) => c.track!.muted).toList()} ui=${s.isCameraEnabled.value} adds=${adds(server.sockets.last, lk_models.TrackType.VIDEO).map((a) => a.muted).toList()} open=${cap.open}',
+        );
+        await s.setCameraEnabled(false);
+        await settle(50);
+        // ignore: avoid_print
+        print(
+          'O4 result: after off muted=${lp.videoTrackPublications.map((c) => c.track!.muted).toList()} ui=${s.isCameraEnabled.value}',
+        );
+        expect(cams, hasLength(1), reason: 'two cameras');
+        expect(
+          lp.videoTrackPublications.every((c) => c.track!.muted),
+          isTrue,
+          reason: 'a camera stays live after the off',
+        );
+      },
+    );
   });
 
   group('hang2', () {
@@ -772,19 +919,29 @@ void main() {
         return identical(ws, second);
       };
       fullReconnect(s.room!);
-      await eventually(() => server.sockets.last != first && adds(server.sockets.last).length == 1, timeout: const Duration(seconds: 3));
+      await eventually(
+        () => server.sockets.last != first && adds(server.sockets.last).length == 1,
+        timeout: const Duration(seconds: 3),
+      );
       await second!.serverClose();
       final w = Stopwatch()..start();
-      await eventually(() => s.localParticipant!.getTrackPublicationBySource(TrackSource.microphone) != null || s.isMicMuted.value, timeout: const Duration(seconds: 12));
+      await eventually(
+        () => s.localParticipant!.getTrackPublicationBySource(TrackSource.microphone) != null || s.isMicMuted.value,
+        timeout: const Duration(seconds: 12),
+      );
       final lp = s.localParticipant!;
       final p = lp.getTrackPublicationBySource(TrackSource.microphone);
       // ignore: avoid_print
-      print('F2b result: after ${w.elapsedMilliseconds} ms ui=${s.isMicMuted.value} pub=$p muted=${(p?.track)?.muted} open=${cap.open}');
+      print(
+        'F2b result: after ${w.elapsedMilliseconds} ms ui=${s.isMicMuted.value} pub=$p muted=${(p?.track)?.muted} open=${cap.open}',
+      );
       await s.setMicEnabled(true).timeout(const Duration(seconds: 7));
       await settle(50);
       final q = lp.getTrackPublicationBySource(TrackSource.microphone);
       // ignore: avoid_print
-      print('F2b result: tap on: ui=${s.isMicMuted.value} pub=$q muted=${(q?.track)?.muted} active=${q?.track?.isActive}');
+      print(
+        'F2b result: tap on: ui=${s.isMicMuted.value} pub=$q muted=${(q?.track)?.muted} active=${q?.track?.isActive}',
+      );
       expect((q?.track)?.muted, isFalse);
     });
   });
@@ -803,7 +960,10 @@ void main() {
       final c = lp.setMicrophoneEnabled(true); // a second on, queued behind it
       await settle(5);
       fullReconnect(r);
-      await eventually(() => server.sockets.last != first && lp.gravixRepublishPending(TrackSource.microphone), timeout: const Duration(seconds: 3));
+      await eventually(
+        () => server.sockets.last != first && lp.gravixRepublishPending(TrackSource.microphone),
+        timeout: const Duration(seconds: 3),
+      );
       cap.gate!.complete();
       cap.gate = null;
       await settle(50);
@@ -835,7 +995,10 @@ void main() {
       await a;
       await settle(5);
       fullReconnect(r);
-      await eventually(() => server.sockets.last != first && lp.gravixRepublishPending(TrackSource.microphone), timeout: const Duration(seconds: 3));
+      await eventually(
+        () => server.sockets.last != first && lp.gravixRepublishPending(TrackSource.microphone),
+        timeout: const Duration(seconds: 3),
+      );
       cap.gate!.complete();
       cap.gate = null;
       await Future.wait([b, c]).timeout(const Duration(seconds: 3));
@@ -859,14 +1022,20 @@ void main() {
       final first = server.sockets.last;
       server.holdAddTrack = (ws) => !identical(ws, first) && adds(ws).length == 1;
       fullReconnect(r);
-      await eventually(() => server.sockets.last != first && adds(server.sockets.last).length == 1, timeout: const Duration(seconds: 3));
+      await eventually(
+        () => server.sockets.last != first && adds(server.sockets.last).length == 1,
+        timeout: const Duration(seconds: 3),
+      );
       final second = server.sockets.last;
       await lp.setMicrophoneEnabled(false);
       answerAdd(second, adds(second).first);
       await settle(100);
       final pub = lp.getTrackPublicationBySource(TrackSource.microphone)!;
       expect(pub.track!.isActive, isFalse, reason: 'precondition: closed when it landed');
-      await lp.setMicrophoneEnabled(true, audioCaptureOptions: const AudioCaptureOptions(stopAudioCaptureOnMute: false));
+      await lp.setMicrophoneEnabled(
+        true,
+        audioCaptureOptions: const AudioCaptureOptions(stopAudioCaptureOnMute: false),
+      );
       await settle(30);
       expect(pub.track!.muted, isFalse);
       expect(pub.track!.isActive, isTrue, reason: 'on, but no capture: silent');
@@ -880,7 +1049,11 @@ void main() {
       await lp.setScreenShareEnabled(false);
       await on.timeout(const Duration(seconds: 5));
       await settle(100);
-      expect(lp.getTrackPublicationBySource(TrackSource.screenShareVideo), isNull, reason: 'screen published after the stop');
+      expect(
+        lp.getTrackPublicationBySource(TrackSource.screenShareVideo),
+        isNull,
+        reason: 'screen published after the stop',
+      );
       expect(server.sockets.last.sent.where((q) => q.hasAddTrack()), isEmpty);
       expect(cap.open, isEmpty);
     });
@@ -889,14 +1062,23 @@ void main() {
       final (r, server, _) = await make(url: 'wss://doh1.example', audioOnly: true);
       final lp = r.localParticipant!;
       final m = FakeMediaTrack('own-1', kind: 'video');
-      final own = LocalVideoTrack(TrackSource.camera, FakeMediaStream([m], id: 'own-st'), m, const CameraCaptureOptions(params: VideoParametersPresets.h540_169));
+      final own = LocalVideoTrack(
+        TrackSource.camera,
+        FakeMediaStream([m], id: 'own-st'),
+        m,
+        const CameraCaptureOptions(params: VideoParametersPresets.h540_169),
+      );
       final on = lp.publishVideoTrack(own);
       await eventually(() => r.gravixMediaMoveUnderWay, timeout: const Duration(seconds: 2));
       await lp.setCameraEnabled(false);
       await on.timeout(const Duration(seconds: 5)).then<void>((_) {}, onError: (Object _) {});
       await settle(100);
       final p = lp.getTrackPublicationBySource(TrackSource.camera);
-      expect(p == null || (p.track as LocalTrack).muted, isTrue, reason: 'own camera LIVE after setCameraEnabled(false)');
+      expect(
+        p == null || (p.track as LocalTrack).muted,
+        isTrue,
+        reason: 'own camera LIVE after setCameraEnabled(false)',
+      );
       expect(server.sockets.isNotEmpty, isTrue);
     });
 
@@ -961,7 +1143,13 @@ void main() {
           sid: 'PA_host',
           identity: 'host',
           state: lk_models.ParticipantInfo_State.ACTIVE,
-          tracks: [lk_models.TrackInfo(sid: 'TR_undelivered', type: lk_models.TrackType.AUDIO, source: lk_models.TrackSource.MICROPHONE)],
+          tracks: [
+            lk_models.TrackInfo(
+              sid: 'TR_undelivered',
+              type: lk_models.TrackType.AUDIO,
+              source: lk_models.TrackSource.MICROPHONE,
+            ),
+          ],
         ),
       ];
       final server = FakeSignalServer()
@@ -971,12 +1159,27 @@ void main() {
       autoConnectPcs(pcs);
       final opts = RoomOptions(reconnectPolicy: FastPolicy());
       final r = room = Room(
-        engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: opts, signalClient: SignalClient(server.connect), peerConnectionCreate: pcs.create),
+        engine: Engine(
+          connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+          roomOptions: opts,
+          signalClient: SignalClient(server.connect),
+          peerConnectionCreate: pcs.create,
+        ),
         roomOptions: opts,
       );
-      await r.connect('wss://x.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0));
+      await r.connect(
+        'wss://x.example',
+        'tok',
+        connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0),
+      );
       await r.engine.handleReconnect(ClientDisconnectReason.signal);
-      expect(await eventually(() => server.sockets.last.sent.any((q) => q.hasSyncState()), timeout: const Duration(seconds: 4)), isTrue);
+      expect(
+        await eventually(
+          () => server.sockets.last.sent.any((q) => q.hasSyncState()),
+          timeout: const Duration(seconds: 4),
+        ),
+        isTrue,
+      );
       final sync = server.sockets.last.sent.firstWhere((q) => q.hasSyncState()).syncState;
       expect(sync.subscription.trackSids, isEmpty);
     });
@@ -987,7 +1190,9 @@ void main() {
           sid: 'PA_host',
           identity: 'host',
           state: lk_models.ParticipantInfo_State.ACTIVE,
-          tracks: [lk_models.TrackInfo(sid: 'TR_m', type: lk_models.TrackType.AUDIO, source: lk_models.TrackSource.MICROPHONE)],
+          tracks: [
+            lk_models.TrackInfo(sid: 'TR_m', type: lk_models.TrackType.AUDIO, source: lk_models.TrackSource.MICROPHONE),
+          ],
         ),
       ];
       final server = FakeSignalServer()
@@ -997,10 +1202,19 @@ void main() {
       autoConnectPcs(pcs);
       final opts = RoomOptions(reconnectPolicy: FastPolicy());
       final r = room = Room(
-        engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: opts, signalClient: SignalClient(server.connect), peerConnectionCreate: pcs.create),
+        engine: Engine(
+          connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+          roomOptions: opts,
+          signalClient: SignalClient(server.connect),
+          peerConnectionCreate: pcs.create,
+        ),
         roomOptions: opts,
       );
-      await r.connect('wss://x.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0));
+      await r.connect(
+        'wss://x.example',
+        'tok',
+        connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0),
+      );
       final pub = r.remoteParticipants['host']!.trackPublications['TR_m']!;
       await pub.unsubscribe();
       final t = FakeMediaTrack('TR_m', kind: 'audio');
@@ -1063,10 +1277,16 @@ void main() {
       final s = GravixRoomService(
         reconnectPolicy: FastPolicy(),
         createRoom: (options) => Room(
-          engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: options, signalClient: SignalClient(server.connect), peerConnectionCreate: pcs.create),
+          engine: Engine(
+            connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+            roomOptions: options,
+            signalClient: SignalClient(server.connect),
+            peerConnectionCreate: pcs.create,
+          ),
           roomOptions: options,
         ),
-        connectRoom: (room, u, token) => room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
+        connectRoom: (room, u, token) =>
+            room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
       );
       addTearDown(() async {
         try {
@@ -1074,7 +1294,10 @@ void main() {
         } catch (_) {}
       });
       final join = s.connect(url: 'wss://x.example', token: 'tok', publishMic: true, earlyMicTrack: true);
-      await eventually(() => server.sockets.isNotEmpty && s.localParticipant != null, timeout: const Duration(seconds: 2));
+      await eventually(
+        () => server.sockets.isNotEmpty && s.localParticipant != null,
+        timeout: const Duration(seconds: 2),
+      );
       await settle(50);
       unawaited(s.setMicEnabled(false));
       await settle(5);
@@ -1164,15 +1387,18 @@ void main() {
       return (fresh, m);
     }
 
-    test('mic swap with a voice-only mute (room music, mute held): the new capture stays enabled, so the music goes out', () async {
-      GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
-      addTearDown(GravixEngineMicMute.debugReset);
-      GravixMusicVoiceMute.predicate = (_) => true;
-      addTearDown(() => GravixMusicVoiceMute.predicate = null);
-      final (fresh, m) = await swapMuted();
-      expect(fresh!.voiceOnlyMuted, isTrue);
-      expect(m.enabled, isTrue, reason: 'disabled: the music is zeroed with the voice');
-    });
+    test(
+      'mic swap with a voice-only mute (room music, mute held): the new capture stays enabled, so the music goes out',
+      () async {
+        GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
+        addTearDown(GravixEngineMicMute.debugReset);
+        GravixMusicVoiceMute.predicate = (_) => true;
+        addTearDown(() => GravixMusicVoiceMute.predicate = null);
+        final (fresh, m) = await swapMuted();
+        expect(fresh!.voiceOnlyMuted, isTrue);
+        expect(m.enabled, isTrue, reason: 'disabled: the music is zeroed with the voice');
+      },
+    );
 
     test('mic swap with an engine mute: the new capture stays enabled, and a later music start carries', () async {
       GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);

@@ -17,12 +17,17 @@ import 'package:gravix_rtc/gravix_rtc.dart'
         GravixMusicErrorCode,
         GravixMusicException,
         GravixMusicOptions,
+        GravixMusicPosition,
         GravixMusicSource,
         GravixMusicState,
         GravixMusicStatus,
+        GravixRemoteMusicPosition,
         GravixRoomMusic,
-        kGravixMusicChannel;
+        kGravixMusicChannel,
+        kGravixMusicSyncTopic;
 import 'package:gravix_rtc/src/music/gravix_music_channel.dart';
+import 'package:gravix_rtc/src/music/gravix_music_sync.dart' show GravixMusicSyncMessage;
+import 'package:gravix_rtc/src/rtc_core/src/participant/remote.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/engine.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/room.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/signal_client.dart';
@@ -107,6 +112,8 @@ class _Native {
   bool active = false;
   bool paused = false;
   int positionMs = 0;
+  int? positionAgeUs; // null: an older plugin without the field
+  int? outputDelayMs;
 
   Future<Object?> handle(MethodCall call) async {
     calls.add(call);
@@ -119,6 +126,8 @@ class _Native {
           'paused': paused,
           'interrupted': null,
           'positionMs': active ? positionMs : -1,
+          if (positionAgeUs != null) 'positionAgeUs': positionAgeUs,
+          if (outputDelayMs != null) 'outputDelayMs': outputDelayMs,
           'durationMs': active ? 180000 : -1,
           'captureReady': captureLive,
           'captureLive': captureLive,
@@ -279,6 +288,192 @@ void main() {
         }
       }
       expect(hits, isEmpty);
+    });
+  });
+
+  group('lyric sync (0.12.0)', () {
+    test('singer: readings on start, at once on seek / pause, one stop; trackId travels', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final sent = <GravixMusicSyncMessage>[];
+      final m = GravixRoomMusic(
+        room,
+        pollInterval: const Duration(milliseconds: 10),
+        captureTimeout: const Duration(milliseconds: 150),
+        fileExists: (_) async => true,
+        syncSend: (d) async => sent.add(GravixMusicSyncMessage.decode(d)!),
+      );
+      addTearDown(m.dispose);
+      native.positionMs = 3000;
+      await m.start(const GravixMusicSource.file('/a.mp3'), trackId: 'song-9', title: 'Nine');
+      expect(m.trackId, 'song-9');
+      expect(sent, isNotEmpty);
+      expect(sent.first.playing, isTrue);
+      expect(sent.first.trackId, 'song-9');
+      expect(sent.first.title, 'Nine');
+      final n = sent.length;
+      await m.seek(const Duration(seconds: 42));
+      expect(sent.length, greaterThan(n));
+      expect(sent.last.positionMs, greaterThanOrEqualTo(42000));
+      await m.pause();
+      expect(sent.last.playing, isFalse);
+      await m.stop();
+      expect(sent.last.stopped, isTrue);
+    });
+
+    test('syncPosition: false sends nothing', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final sent = <List<int>>[];
+      final m = GravixRoomMusic(
+        room,
+        options: const GravixMusicOptions(syncPosition: false),
+        pollInterval: const Duration(milliseconds: 10),
+        captureTimeout: const Duration(milliseconds: 150),
+        fileExists: (_) async => true,
+        syncSend: (d) async => sent.add(d),
+      );
+      addTearDown(m.dispose);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await m.stop();
+      expect(sent, isEmpty);
+    });
+
+    test('listener: room data from a remote singer -> remotePositionNow; leave -> null', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = music(room);
+      final singer = (await RemoteParticipant.createFromInfo(
+        room: room,
+        info: lk_models.ParticipantInfo(sid: 'PA_s', identity: 'singer'),
+      )).participant;
+      final events = <GravixRemoteMusicPosition>[];
+      m.remotePositions.listen(events.add);
+      room.events.emit(
+        DataReceivedEvent(
+          participant: singer,
+          topic: kGravixMusicSyncTopic,
+          data: const GravixMusicSyncMessage(seq: 1, positionMs: 20000, playing: true, trackId: 'x').encode(),
+        ),
+      );
+      // another topic is not ours
+      room.events.emit(DataReceivedEvent(participant: singer, topic: 'chat', data: 'hi'.codeUnits));
+      await _settle(3);
+      expect(m.remoteSingers, ['singer']);
+      expect(events.single.trackId, 'x');
+      final p = m.remotePositionNow('singer')!;
+      expect(p, lessThanOrEqualTo(const Duration(milliseconds: 20000)));
+      expect(p, greaterThan(const Duration(milliseconds: 19000)));
+      room.events.emit(ParticipantDisconnectedEvent(participant: singer));
+      await _settle(3);
+      expect(m.remotePositionNow('singer'), isNull);
+      expect(events.last.stopped, isTrue);
+    });
+  });
+
+  group('prepare (0.12.0)', () {
+    test('an asset is resolved once: prepare copies it, start uses that path', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      var resolved = 0;
+      final m = GravixRoomMusic(
+        room,
+        pollInterval: const Duration(milliseconds: 10),
+        captureTimeout: const Duration(milliseconds: 150),
+        fileExists: (_) async => true,
+        assetResolver: (s) async {
+          resolved++;
+          return '/cache/${s.value}';
+        },
+      );
+      addTearDown(m.dispose);
+      await m.prepare(const GravixMusicSource.asset('songs/next.mp3'));
+      expect(resolved, 1);
+      expect(native.methods, isNot(contains('start')), reason: 'prepare does not start anything');
+      await m.start(const GravixMusicSource.asset('songs/next.mp3'));
+      expect(resolved, 1);
+      expect((native.last('start').arguments as Map)['source'], '/cache/songs/next.mp3');
+      await m.stop();
+      // used once: a second start resolves again
+      await m.start(const GravixMusicSource.asset('songs/next.mp3'));
+      expect(resolved, 2);
+    });
+
+    test('a missing file fails in prepare, not later', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = GravixRoomMusic(room, fileExists: (_) async => false);
+      addTearDown(m.dispose);
+      await expectLater(
+        m.prepare(const GravixMusicSource.file('/nope.mp3')),
+        throwsA(isA<GravixMusicException>().having((e) => e.code, 'code', GravixMusicErrorCode.openFailed)),
+      );
+      expect(m.state.value.status, GravixMusicStatus.idle);
+    });
+  });
+
+  group('position (0.12.0)', () {
+    test('a poll re-anchors at the native age; positionNow extrapolates while playing', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = music(room);
+      native.positionMs = 10000;
+      native.positionAgeUs = 40000; // read 40 ms before the reply
+      final got = <GravixMusicPosition>[];
+      m.positions.listen(got.add);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(got, isNotEmpty);
+      final p = m.lastPosition;
+      expect(p.playing, isTrue);
+      expect(p.position, const Duration(seconds: 10));
+      // the reading is stamped 40 ms in the past, so "now" is at least 10.04 s
+      expect(m.positionNow(), greaterThanOrEqualTo(const Duration(milliseconds: 10040)));
+      expect(m.positionNow(), lessThan(const Duration(milliseconds: 10000) + GravixRoomMusic.maxExtrapolation));
+    });
+
+    test('paused: positionNow holds; an old plugin without the age still anchors', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = music(room);
+      native.positionMs = 5000;
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await m.pause();
+      native.paused = true;
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(m.lastPosition.playing, isFalse);
+      final a = m.positionNow();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(m.positionNow(), a);
+      expect(a, const Duration(seconds: 5));
+    });
+
+    test('a stale native reading (stall, hold on mute) holds instead of running ahead', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = music(room);
+      native.positionMs = 1000;
+      native.positionAgeUs = 1000000; // nothing consumed for a second
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(m.positionNow(), const Duration(milliseconds: 1000));
+    });
+
+    test('Android effect route: the delay line is subtracted (what listeners hear)', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = music(room);
+      native.positionMs = 8000;
+      native.outputDelayMs = 45;
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(m.lastPosition.position, const Duration(milliseconds: 7955));
+    });
+
+    test('looping: positionNow wraps at the duration; not looping: holds at the end', () async {
+      final (room, _, _, _, _) = await roomWithMic();
+      final m = music(room);
+      native.positionMs = 179900; // duration 180000
+      native.positionAgeUs = 150000;
+      await m.start(const GravixMusicSource.file('/a.mp3'), loop: true);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      final p = m.positionNow();
+      expect(p, lessThan(const Duration(seconds: 1)), reason: 'wrapped: $p');
+      await m.setLoop(false);
+      // setLoop does not re-anchor; the next poll does
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(m.positionNow(), const Duration(milliseconds: 180000));
     });
   });
 
@@ -447,19 +642,38 @@ void main() {
       await m.dispose();
     });
 
-    test('iOS: mic volume / ducking are unsupported and leave the state alone', () async {
+    test('iOS post-effect mix (0.12.0 default): mic volume / ducking reach native; postMix sent', () async {
       GravixRoomMusic.debugPlatform = PlatformType.iOS;
       final (room, _, _, _, _) = await roomWithMic();
       final m = music(room);
       await m.start(const GravixMusicSource.file('/a.mp3'));
-      expect(native.methods, isNot(contains('getState')), reason: 'iOS starts once the engine runs');
-      await expectLater(
-        m.setMicVolume(0.5),
-        throwsA(isA<GravixMusicException>().having((e) => e.code, 'code', GravixMusicErrorCode.unsupported)),
-      );
-      expect(m.state.value.status, GravixMusicStatus.playing);
+      expect((native.last('start').arguments as Map)['postMix'], true);
+      await m.setMicVolume(0.5);
+      await m.setDucking(true);
+      expect(native.last('setMicVolume').arguments, {'volume': 0.5});
+      expect((native.last('setDucking').arguments as Map)['on'], true);
+      expect(m.state.value.micVolume, 0.5);
+      expect(m.state.value.ducking, true);
       await m.dispose();
     });
+
+    test(
+      'iOS 0.11 path (postEffectMix: false): mic volume / ducking are unsupported and leave the state alone',
+      () async {
+        GravixRoomMusic.debugPlatform = PlatformType.iOS;
+        final (room, _, _, _, _) = await roomWithMic();
+        final m = music(room, options: const GravixMusicOptions(postEffectMix: false));
+        await m.start(const GravixMusicSource.file('/a.mp3'));
+        expect((native.last('start').arguments as Map)['postMix'], false);
+        expect(native.methods, isNot(contains('getState')), reason: 'iOS starts once the engine runs');
+        await expectLater(
+          m.setMicVolume(0.5),
+          throwsA(isA<GravixMusicException>().having((e) => e.code, 'code', GravixMusicErrorCode.unsupported)),
+        );
+        expect(m.state.value.status, GravixMusicStatus.playing);
+        await m.dispose();
+      },
+    );
   });
 
   group('native events', () {

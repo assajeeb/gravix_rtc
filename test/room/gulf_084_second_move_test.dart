@@ -142,7 +142,9 @@ void main() {
       roomOptions: recovery == null ? null : RoomOptions(recovery: recovery),
       peerConnection: peerConnection,
     );
-    r.gravixRegionHints = const [GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio'])];
+    r.gravixRegionHints = const [
+      GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
+    ];
     r.gravixJoinMedia = GravixRoomMedia.audio;
     r.engine.setRegionUrlProvider(_list(names));
     autoConnectPcs(pcs);
@@ -166,7 +168,9 @@ void main() {
       peerConnectionCreate: pcs.create,
     );
     final r = room = Room(engine: engine, roomOptions: options);
-    r.gravixRegionHints = const [GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio'])];
+    r.gravixRegionHints = const [
+      GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
+    ];
     r.gravixJoinMedia = GravixRoomMedia.audio;
     r.engine.setRegionUrlProvider(_list(const ['doh', 'sgp']));
     await r.connect('wss://doh1.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts()));
@@ -239,7 +243,11 @@ void main() {
       final (r, server) = await onDoh(const ['doh', 'sgp', 'blr']);
       failDials(server, {blrHost}, 1);
       server.sockets.last.deliver(_hostWithVideo());
-      expect(await eventually(() => moves() == 1 && settled(r), timeout: const Duration(seconds: 8)), isTrue, reason: log());
+      expect(
+        await eventually(() => moves() == 1 && settled(r), timeout: const Duration(seconds: 8)),
+        isTrue,
+        reason: log(),
+      );
       expect(server.dials.last.host, sgpHost, reason: '${server.dials}\n${log()}');
     });
 
@@ -269,7 +277,11 @@ void main() {
       final (r, server) = await onDoh(const ['doh', 'sgp'], peerConnection: ice);
       iceDead(server, {sgpHost: null});
       server.sockets.last.deliver(_hostWithVideo());
-      expect(await eventually(() => moves() == 1 && settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 15)), isTrue, reason: log());
+      expect(
+        await eventually(() => moves() == 1 && settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 15)),
+        isTrue,
+        reason: log(),
+      );
       final disconnected = <RoomDisconnectedEvent>[];
       final listener = r.createListener()..on<RoomDisconnectedEvent>(disconnected.add);
       await Future<void>.delayed(const Duration(seconds: 6));
@@ -278,7 +290,11 @@ void main() {
       expect(r.connectionState, ConnectionState.connected);
       expect(r.engine.url, doh, reason: '${server.dials}\n${log()}');
       expect(moves(), 1, reason: log());
-      expect(r.engine.gravixRegionUrlProvider!.attemptedRegions, isEmpty, reason: 'the next failover needs the whole list');
+      expect(
+        r.engine.gravixRegionUrlProvider!.attemptedRegions,
+        isEmpty,
+        reason: 'the next failover needs the whole list',
+      );
     });
 
     test('two moves at most: all video regions keep failing, the session ends on doh1, up', () async {
@@ -286,12 +302,20 @@ void main() {
       iceDead(server, {sgpHost: null, blrHost: null});
       server.sockets.last.deliver(_hostWithVideo());
       expect(await eventually(() => moves() == 2, timeout: const Duration(seconds: 20)), isTrue, reason: log());
-      expect(await eventually(() => settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 20)), isTrue, reason: log());
+      expect(
+        await eventually(() => settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 20)),
+        isTrue,
+        reason: log(),
+      );
       await Future<void>.delayed(const Duration(seconds: 3));
       expect(moves(), 2, reason: log());
       expect(r.connectionState, ConnectionState.connected);
       expect(lines.any((l) => l.contains('stay reason=moved-twice')), isTrue, reason: log());
-      expect(await r.gravixFailoverForMediaRefusal('media_not_allowed'), isFalse, reason: 'the cap holds for a refusal too');
+      expect(
+        await r.gravixFailoverForMediaRefusal('media_not_allowed'),
+        isFalse,
+        reason: 'the cap holds for a refusal too',
+      );
       expect(moves(), 2, reason: log());
     });
 
@@ -300,7 +324,11 @@ void main() {
       final (r, server) = await onDoh(const ['doh', 'sgp', 'blr'], peerConnection: ice);
       iceDead(server, {sgpHost: 1, blrHost: 1});
       server.sockets.last.deliver(_hostWithVideo());
-      expect(await eventually(() => moves() == 1 && settled(r), timeout: const Duration(seconds: 20)), isTrue, reason: log());
+      expect(
+        await eventually(() => moves() == 1 && settled(r), timeout: const Duration(seconds: 20)),
+        isTrue,
+        reason: log(),
+      );
       await Future<void>.delayed(const Duration(seconds: 3));
       expect(moves(), 1, reason: log());
       expect(lines.any((l) => l.contains('stay reason=window-over')), isTrue, reason: log());
@@ -325,40 +353,63 @@ void main() {
       expect(lines.any((l) => l.contains('stay reason=window-over')), isTrue, reason: log());
     });
 
-    test('a reconnect landing on video during the list wait: the move is dropped, and the claim held till then', () async {
-      final (r, server) = await onDoh(const ['doh', 'sgp']);
-      r.engine.setRegionUrlProvider(_SlowList(const Duration(milliseconds: 800)));
-      r.gravixRegionHints = const [
-        GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
-        GravixRegionUrl(region: 'blr1', url: blr),
-      ];
-      final first = r.gravixFailoverForMediaRefusal('media_not_allowed');
-      expect(r.engine.gravixRestartTo(doh), isTrue, reason: 'a network reconnect, to a region without video');
-      await eventually(() => settled(r) && r.engine.url == doh);
-      expect(await r.gravixFailoverForMediaRefusal('media_not_allowed'), isFalse, reason: 'the landing left the claim alone');
-      expect(lines.any((l) => l.contains('reason=already-moved-once')), isTrue, reason: log());
-      expect(await first, isFalse);
-      expect(lines.any((l) => l.contains('stay reason=session-moved')), isTrue, reason: log());
-      expect(moves(), 0, reason: log());
-      expect(server.dials.any((u) => u.host == sgpHost), isFalse, reason: '${server.dials}');
-    });
+    test(
+      'a reconnect landing on video during the list wait: the move is dropped, and the claim held till then',
+      () async {
+        final (r, server) = await onDoh(const ['doh', 'sgp']);
+        r.engine.setRegionUrlProvider(_SlowList(const Duration(milliseconds: 800)));
+        r.gravixRegionHints = const [
+          GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
+          GravixRegionUrl(region: 'blr1', url: blr),
+        ];
+        final first = r.gravixFailoverForMediaRefusal('media_not_allowed');
+        expect(r.engine.gravixRestartTo(doh), isTrue, reason: 'a network reconnect, to a region without video');
+        await eventually(() => settled(r) && r.engine.url == doh);
+        expect(
+          await r.gravixFailoverForMediaRefusal('media_not_allowed'),
+          isFalse,
+          reason: 'the landing left the claim alone',
+        );
+        expect(lines.any((l) => l.contains('reason=already-moved-once')), isTrue, reason: log());
+        expect(await first, isFalse);
+        expect(lines.any((l) => l.contains('stay reason=session-moved')), isTrue, reason: log());
+        expect(moves(), 0, reason: log());
+        expect(server.dials.any((u) => u.host == sgpHost), isFalse, reason: '${server.dials}');
+      },
+    );
 
     test('a camera or a refusal may ask for the second move, later than the window too', () async {
       Room.gravixRoomVideoMoveWindow = const Duration(milliseconds: 200);
       final (r, server) = await onDoh(const ['doh', 'sgp', 'blr'], peerConnection: ice);
       iceDead(server, {sgpHost: 1, blrHost: 1});
       server.sockets.last.deliver(_hostWithVideo());
-      expect(await eventually(() => moves() == 1 && settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 20)), isTrue, reason: log());
+      expect(
+        await eventually(() => moves() == 1 && settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 20)),
+        isTrue,
+        reason: log(),
+      );
       expect(await r.gravixFailoverForMediaRefusal('media_not_allowed'), isTrue, reason: log());
-      expect(await eventually(() => moves() == 2 && settled(r), timeout: const Duration(seconds: 10)), isTrue, reason: log());
+      expect(
+        await eventually(() => moves() == 2 && settled(r), timeout: const Duration(seconds: 10)),
+        isTrue,
+        reason: log(),
+      );
       expect(r.engine.url, blr, reason: 'sgp was the move that failed');
     });
 
     test('secondMediaMove off: one move', () async {
-      final (r, server) = await onDoh(const ['doh', 'sgp', 'blr'], recovery: const GravixRecoveryOptions(secondMediaMove: false), peerConnection: ice);
+      final (r, server) = await onDoh(
+        const ['doh', 'sgp', 'blr'],
+        recovery: const GravixRecoveryOptions(secondMediaMove: false),
+        peerConnection: ice,
+      );
       iceDead(server, {sgpHost: 1, blrHost: 1});
       server.sockets.last.deliver(_hostWithVideo());
-      expect(await eventually(() => moves() == 1 && settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 20)), isTrue, reason: log());
+      expect(
+        await eventually(() => moves() == 1 && settled(r) && r.engine.url == doh, timeout: const Duration(seconds: 20)),
+        isTrue,
+        reason: log(),
+      );
       await Future<void>.delayed(const Duration(seconds: 3));
       expect(moves(), 1, reason: log());
     });
@@ -370,7 +421,9 @@ void main() {
         ..answerOffers = true;
       final camPcs = FakeCamPcFactory();
       final r = room = await connectedFakeRoom(server, camPcs, url: 'wss://doh1.example', peerConnection: ice);
-      r.gravixRegionHints = const [GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio'])];
+      r.gravixRegionHints = const [
+        GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
+      ];
       r.gravixJoinMedia = GravixRoomMedia.audio;
       r.engine.setRegionUrlProvider(_list(const ['doh', 'sgp', 'blr']));
       pcs = camPcs;
@@ -405,8 +458,14 @@ void main() {
       server.sockets.last.deliver(_hostWithVideo());
       await eventually(() => lines.any((l) => l.contains('reconnect-busy')), timeout: const Duration(seconds: 2));
       await r.disconnect();
-      await r.connect('wss://doh1.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0));
-      r.gravixRegionHints = const [GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio'])];
+      await r.connect(
+        'wss://doh1.example',
+        'tok',
+        connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0),
+      );
+      r.gravixRegionHints = const [
+        GravixRegionUrl(region: 'doh1', url: 'wss://doh1.example', media: ['audio']),
+      ];
       await Future<void>.delayed(const Duration(milliseconds: 1600));
       expect(moves(), 0, reason: log());
     });
@@ -415,7 +474,11 @@ void main() {
   test('a move that landed with video stays the only one', () async {
     final (r, server) = await onDoh(const ['doh', 'sgp']);
     server.sockets.last.deliver(_hostWithVideo());
-    expect(await eventually(() => moves() == 1 && settled(r), timeout: const Duration(seconds: 5)), isTrue, reason: log());
+    expect(
+      await eventually(() => moves() == 1 && settled(r), timeout: const Duration(seconds: 5)),
+      isTrue,
+      reason: log(),
+    );
     await Future<void>.delayed(const Duration(seconds: 2));
     expect(moves(), 1, reason: log());
     expect(await r.gravixFailoverForMediaRefusal('media_not_allowed'), isFalse);

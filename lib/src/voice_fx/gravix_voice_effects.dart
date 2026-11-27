@@ -97,7 +97,9 @@ class GravixVoiceEffectState {
   /// it (the music is never pitch shifted). Android adds the music after the
   /// effect while one is on, so this is only true there for a moment around a
   /// switch, or when that path is unavailable (APM rate differs from the
-  /// capture rate, stereo capture). iOS: true whenever music plays.
+  /// capture rate, stereo capture). iOS: false with the post-effect mix
+  /// (0.12.0 default, GravixMusicOptions.postEffectMix); true whenever music
+  /// plays on the 0.11 path (postEffectMix: false).
   final bool musicBypass;
 
   /// Delay the effect adds to the microphone (0 unless the effect changes pitch, about 40 when it does).
@@ -180,7 +182,38 @@ class GravixVoiceEffects {
     final ok = reply['ok'] == true;
     _state.value = _parse(reply, effect);
     debugPrint('[GravixFX] step=set effect=${effect.name} ok=$ok reply=$reply');
+    if (ok && _state.value.active != effect) _scheduleRefresh(effect);
     return ok;
+  }
+
+  /// Reads what the audio path runs now (0.12.0). The native chain switches
+  /// on the audio thread at the next capture buffer, after [set] returned, so
+  /// [set] refreshes on its own a few times until [GravixVoiceEffectState.active]
+  /// matches; call this to read it at any other moment.
+  Future<GravixVoiceEffectState> refresh() async {
+    if (!_platformSupported) return _state.value;
+    try {
+      final m = await Native.nsCall('fxStats', <String, dynamic>{});
+      if (m != null) _state.value = _parse(m, _state.value.effect);
+    } catch (e) {
+      debugPrint('[GravixFX] step=refresh failed error=$e');
+    }
+    return _state.value;
+  }
+
+  int _refreshGen = 0;
+
+  /// 0.2, 0.6, 1.5 and 3 s after a [set]: no capture yet means no switch yet.
+  void _scheduleRefresh(GravixVoiceEffect wanted) {
+    final gen = ++_refreshGen;
+    () async {
+      for (final ms in const [200, 400, 900, 1500]) {
+        await Future<void>.delayed(Duration(milliseconds: ms));
+        if (gen != _refreshGen) return;
+        final st = await refresh();
+        if (st.active == wanted || st.effect != wanted) return;
+      }
+    }();
   }
 
   /// Times [effect] on this device for [seconds], off the audio path. Null when unavailable.

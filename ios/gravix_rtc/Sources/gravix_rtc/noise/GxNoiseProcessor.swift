@@ -126,6 +126,17 @@ final class GxNoiseProcessor: NSObject, ExternalAudioProcessingDelegate {
     func audioProcessingProcess(_ audioBuffer: RTCAudioBuffer) {
         processNoise(audioBuffer)
         GxVoiceFx.shared.process(audioBuffer)
+        // 0.12.0: room music joins here, after the effect (GxMusicPost)
+        if #available(iOS 13.0, *) { GxMusicPost.shared.process(audioBuffer) }
+    }
+
+    /// The noise suppressor's algorithmic delay at [rate] (0 when off). Any
+    /// thread but the audio thread.
+    func latencySamples(atRate rate: Int) -> Int {
+        queue.sync {
+            guard gxns_flag_get(enabled) != 0, let ns else { return 0 }
+            return Int(gx_ns_latency_samples(ns, Int32(rate)))
+        }
     }
 
     private func processNoise(_ audioBuffer: RTCAudioBuffer) {

@@ -129,6 +129,12 @@ class AudioReceiverStats extends ReceiverStats {
   /// [concealedSamples] it gives the share of audio that had to be invented.
   num? totalSamplesReceived;
 
+  /// Samples the jitter buffer has emitted (0.12.0): with
+  /// [ReceiverStats.jitterBufferDelay] (seconds, summed over emitted samples)
+  /// it gives the playout delay; take deltas between two readings for the
+  /// current value (both are lifetime totals).
+  num? jitterBufferEmittedCount;
+
   AudioSourceStats? audioSourceStats;
 }
 

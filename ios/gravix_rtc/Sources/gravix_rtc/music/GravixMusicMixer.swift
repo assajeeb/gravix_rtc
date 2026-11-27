@@ -40,13 +40,19 @@ import WebRTC
 ///  - Verified to compile only. Mixing into the WebRTC input path needs a real
 ///    device to confirm; see ios/README.md.
 ///
-/// Not on iOS (UNSUPPORTED error): setMicVolume, setDucking. A mic mute on iOS
-/// also silences the music for listeners.
+/// ## 0.12.0: post-effect mix (the default)
+///
+/// `start {postMix: true}` (default) mixes the music AFTER noise suppression
+/// and the voice effect instead (GxMusicPost): the effect stays on the voice
+/// while a song plays, and setMicVolume / setDucking work. `postMix: false`
+/// is the 0.11 input-mixer path above (rollback), where setMicVolume and
+/// setDucking answer UNSUPPORTED. A mic mute on iOS silences the music for
+/// listeners on both paths (iOS has no voice-only mute).
 ///
 /// Methods: install -> Bool, start {source|path, musicVolume|gain, monitor, loop}
 /// -> {durationMs} (Bool for the legacy `path` form), setLoop {on}, configure,
 /// pause / resume / stop -> nil, setVolume {gain}, seekTo {positionMs},
-/// isActive -> Bool, getState -> {active,paused,positionMs,durationMs};
+/// isActive -> Bool, getState -> {active,paused,positionMs,positionAgeUs,durationMs};
 /// native -> Dart: onCompleted.
 @available(iOS 13.0, *)
 final class GravixMusicMixer: NSObject {
@@ -72,6 +78,11 @@ final class GravixMusicMixer: NSObject {
         }
     }
     private var pendingStartTimer: DispatchSourceTimer?
+
+    // 0.12.0 post-effect path (GxMusicPost); `post` = its session is live.
+    private var post = false
+    private var monitorNode: AVAudioSourceNode?
+    private var monitorNodeRate = 0
 
     private final class Session {
         let file: AVAudioFile
@@ -129,6 +140,19 @@ final class GravixMusicMixer: NSObject {
             let gain = ((args["musicVolume"] as? NSNumber) ?? (args["gain"] as? NSNumber))?.floatValue ?? 1.0
             let monitor = (args["monitor"] as? Bool) ?? true
             let loop = (args["loop"] as? Bool) ?? false
+            if !legacy, (args["postMix"] as? Bool) ?? true {
+                do {
+                    let dur = try startPost(path: path, gain: gain, monitor: monitor, loop: loop,
+                                            micGain: (args["micVolume"] as? NSNumber)?.floatValue ?? 1.0,
+                                            ducking: (args["ducking"] as? Bool) ?? false,
+                                            duckLevel: (args["duckLevel"] as? NSNumber)?.floatValue ?? 0.35)
+                    result(["durationMs": dur, "mixRoute": "post"])
+                } catch {
+                    result(FlutterError(code: "OPEN_FAILED", message: error.localizedDescription, details: nil))
+                }
+                return
+            }
+            stopPost()
             do {
                 try start(path: path, gain: gain, monitor: monitor, loop: loop)
                 lock.lock(); let dur = session?.durationMs ?? -1; lock.unlock()
@@ -139,24 +163,44 @@ final class GravixMusicMixer: NSObject {
         case "configure":
             result(nil)
         case "setLoop":
-            lock.lock(); session?.loop = (args["on"] as? Bool) ?? false; lock.unlock()
+            let on = (args["on"] as? Bool) ?? false
+            if isPost { GxMusicPost.shared.setLoop(on) }
+            lock.lock(); session?.loop = on; lock.unlock()
             result(nil)
-        case "setMicVolume", "setDucking":
-            result(FlutterError(code: "UNSUPPORTED", message: "\(call.method) is Android-only", details: nil))
+        case "setMicVolume":
+            guard isPost else {
+                result(FlutterError(code: "UNSUPPORTED", message: "setMicVolume needs the post-effect mix (postMix)", details: nil))
+                return
+            }
+            GxMusicPost.shared.setMicGain((args["volume"] as? NSNumber)?.floatValue ?? 1.0); result(nil)
+        case "setDucking":
+            guard isPost else {
+                result(FlutterError(code: "UNSUPPORTED", message: "setDucking needs the post-effect mix (postMix)", details: nil))
+                return
+            }
+            GxMusicPost.shared.setDucking((args["on"] as? Bool) ?? false,
+                                          level: (args["level"] as? NSNumber)?.floatValue ?? 0.35)
+            result(nil)
         case "pause":
-            pause(); result(nil)
+            if isPost { GxMusicPost.shared.pause() } else { pause() }
+            result(nil)
         case "resume":
-            resume(); result(nil)
+            if isPost { GxMusicPost.shared.resume() } else { resume() }
+            result(nil)
         case "stop":
-            stop(); result(nil)
+            stopPost(); stop(); result(nil)
         case "setVolume", "setMusicVolume":
-            setGain(((args["volume"] as? NSNumber) ?? (args["gain"] as? NSNumber))?.floatValue ?? 1.0); result(nil)
+            let g = ((args["volume"] as? NSNumber) ?? (args["gain"] as? NSNumber))?.floatValue ?? 1.0
+            if isPost { GxMusicPost.shared.setMusicGain(g) } else { setGain(g) }
+            result(nil)
         case "seekTo", "seek":
-            seek(toMs: (args["positionMs"] as? NSNumber)?.intValue ?? 0); result(nil)
+            let ms = (args["positionMs"] as? NSNumber)?.intValue ?? 0
+            if isPost { GxMusicPost.shared.seek(toMs: ms) } else { seek(toMs: ms) }
+            result(nil)
         case "isActive":
-            result(isActive)
+            result(isPost || isActive)
         case "getState":
-            result(state())
+            result(isPost ? GxMusicPost.shared.state() : state())
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -174,6 +218,7 @@ final class GravixMusicMixer: NSObject {
         if let session, session.attached {
             detachLocked(session, from: engine)
         }
+        detachMonitorLocked()
         self.engine = nil
         inputMixer = nil
         outputDestination = nil
@@ -196,10 +241,83 @@ final class GravixMusicMixer: NSObject {
         self.engine = engine
         outputDestination = destination as? AVAudioMixerNode
         outputFormat = format
+        if post, GxMusicPost.shared.monitorWanted {
+            detachMonitorLocked()
+            connectMonitorLocked(rate: GxMusicPost.shared.rate)
+        }
         if let session, session.monitor {
             session.connected = false
             connectLocked(session)
         }
+    }
+
+    // MARK: - Post-effect path (platform thread)
+
+    private var isPost: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return post
+    }
+
+    private func startPost(path: String, gain: Float, monitor: Bool, loop: Bool,
+                           micGain: Float, ducking: Bool, duckLevel: Float) throws -> Int
+    {
+        lock.lock()
+        stopLocked() // a 0.11-path session, if any
+        lock.unlock()
+        let url = path.hasPrefix("file://") ? URL(string: path)! : URL(fileURLWithPath: path)
+        let p = GxMusicPost.shared
+        p.onCompleted = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let was = self.post
+            self.post = false
+            self.detachMonitorLocked()
+            self.lock.unlock()
+            if was { GxChannelHub.music.invoke("onCompleted", nil) }
+        }
+        p.onMonitorRateChanged = { [weak self] rate in
+            guard let self else { return }
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard self.post else { return }
+            self.connectMonitorLocked(rate: rate)
+        }
+        let dur = try p.start(url: url, musicGain: min(max(gain, 0), 2), micGain: min(max(micGain, 0), 2),
+                              ducking: ducking, duckLevel: duckLevel, monitor: monitor, loop: loop)
+        lock.lock()
+        post = true
+        if monitor { connectMonitorLocked(rate: p.rate) }
+        lock.unlock()
+        return dur
+    }
+
+    private func stopPost() {
+        lock.lock()
+        let was = post
+        post = false
+        detachMonitorLocked()
+        lock.unlock()
+        if was { GxMusicPost.shared.stop() }
+    }
+
+    /// The host's monitor: a source node reading the post ring, on the playout
+    /// destination (the voice-processing unit then cancels it from the mic).
+    private func connectMonitorLocked(rate: Int) {
+        guard rate > 0, let engine, let destination = outputDestination, destination.engine === engine else { return }
+        if let node = monitorNode, monitorNodeRate == rate, node.engine === engine { return }
+        detachMonitorLocked()
+        guard let node = GxMusicPost.shared.makeMonitorNode(rate: rate) else { return }
+        engine.attach(node)
+        engine.connect(node, to: destination, format: node.outputFormat(forBus: 0))
+        monitorNode = node
+        monitorNodeRate = rate
+        NSLog("[GravixMusic] step=post_monitor rate=\(rate)")
+    }
+
+    private func detachMonitorLocked() {
+        guard let node = monitorNode else { return }
+        if let e = node.engine { e.detach(node) }
+        monitorNode = nil
+        monitorNodeRate = 0
     }
 
     // MARK: - Control (platform thread)
@@ -276,6 +394,7 @@ final class GravixMusicMixer: NSObject {
             "active": true,
             "paused": session.paused,
             "positionMs": Int(Double(frames) / session.sampleRate * 1000),
+            "positionAgeUs": positionAgeUsLocked(session),
             "durationMs": session.durationMs,
             "captureReady": inputMixer != nil,
             "captureLive": inputMixer != nil,
@@ -408,6 +527,19 @@ final class GravixMusicMixer: NSObject {
         session.player.play()
         session.playing = true
         return true
+    }
+
+    /// Age in microseconds of the position: time since the render that
+    /// `currentFrameLocked` reads (0 while paused or before the first render),
+    /// so Dart can extrapolate to "now" without polling faster.
+    private func positionAgeUsLocked(_ session: Session) -> Int {
+        guard !session.paused, session.attached, session.playing,
+              let nodeTime = session.player.lastRenderTime, nodeTime.isHostTimeValid
+        else { return 0 }
+        let now = mach_absolute_time()
+        guard now > nodeTime.hostTime else { return 0 }
+        let ageSec = AVAudioTime.seconds(forHostTime: now - nodeTime.hostTime)
+        return min(1_000_000, max(0, Int(ageSec * 1_000_000)))
     }
 
     private func currentFrameLocked(_ session: Session) -> AVAudioFramePosition {

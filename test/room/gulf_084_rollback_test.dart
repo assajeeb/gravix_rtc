@@ -39,15 +39,25 @@ lk_models.ParticipantInfo host({bool video = true, bool audio = true}) => lk_mod
   identity: 'host',
   state: lk_models.ParticipantInfo_State.ACTIVE,
   tracks: [
-    if (video) lk_models.TrackInfo(sid: 'TR_host_cam', type: lk_models.TrackType.VIDEO, source: lk_models.TrackSource.CAMERA),
-    if (audio) lk_models.TrackInfo(sid: 'TR_host_mic', type: lk_models.TrackType.AUDIO, source: lk_models.TrackSource.MICROPHONE),
+    if (video)
+      lk_models.TrackInfo(sid: 'TR_host_cam', type: lk_models.TrackType.VIDEO, source: lk_models.TrackSource.CAMERA),
+    if (audio)
+      lk_models.TrackInfo(
+        sid: 'TR_host_mic',
+        type: lk_models.TrackType.AUDIO,
+        source: lk_models.TrackSource.MICROPHONE,
+      ),
   ],
 );
 
 void deliverTrack(Room r, String sid, String kind) {
   final t = FakeMediaTrack(sid, kind: kind);
   r.engine.events.emit(
-    EngineTrackAddedEvent(track: t, stream: FakeMediaStream([t], id: 'PA_host|$sid'), receiver: FakeReceiver()),
+    EngineTrackAddedEvent(
+      track: t,
+      stream: FakeMediaStream([t], id: 'PA_host|$sid'),
+      receiver: FakeReceiver(),
+    ),
   );
 }
 
@@ -57,8 +67,12 @@ void fullReconnect(Room r) {
 }
 
 Iterable<lk_rtc.SignalRequest> sent(FakeWs ws) => ws.sent;
-List<lk_rtc.UpdateSubscription> subs(FakeWs ws) => [for (final q in ws.sent.where((q) => q.hasSubscription())) q.subscription];
-List<lk_rtc.UpdateTrackSettings> settingsOn(FakeWs ws) => [for (final q in ws.sent.where((q) => q.hasTrackSetting())) q.trackSetting];
+List<lk_rtc.UpdateSubscription> subs(FakeWs ws) => [
+  for (final q in ws.sent.where((q) => q.hasSubscription())) q.subscription,
+];
+List<lk_rtc.UpdateTrackSettings> settingsOn(FakeWs ws) => [
+  for (final q in ws.sent.where((q) => q.hasTrackSetting())) q.trackSetting,
+];
 List<lk_rtc.AddTrackRequest> adds(FakeWs ws, [lk_models.TrackType? type]) => [
   for (final q in ws.sent.where((q) => q.hasAddTrack() && (type == null || q.addTrack.type == type))) q.addTrack,
 ];
@@ -67,7 +81,13 @@ void answerAdd(FakeWs ws, lk_rtc.AddTrackRequest a) => ws.deliver(
   lk_rtc.SignalResponse(
     trackPublished: lk_rtc.TrackPublishedResponse(
       cid: a.cid,
-      track: lk_models.TrackInfo(sid: 'TR_late_${a.cid.hashCode}', type: a.type, source: a.source, name: a.name, muted: a.muted),
+      track: lk_models.TrackInfo(
+        sid: 'TR_late_${a.cid.hashCode}',
+        type: a.type,
+        source: a.source,
+        name: a.name,
+        muted: a.muted,
+      ),
     ),
   ),
 );
@@ -77,18 +97,24 @@ void failCamera(bool fail) {
   if (!fail) return;
   final m = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   m.setMockMethodCallHandler(const MethodChannel('FlutterWebRTC.Method'), (call) async {
-    if (call.method == 'getUserMedia' && (call.arguments as Map)['constraints']?['video'] != null && (call.arguments as Map)['constraints']?['video'] != false) {
+    if (call.method == 'getUserMedia' &&
+        (call.arguments as Map)['constraints']?['video'] != null &&
+        (call.arguments as Map)['constraints']?['video'] != false) {
       throw PlatformException(code: 'getUserMediaFailed', message: 'camera busy');
     }
     if (call.method == 'getUserMedia') {
       return <String, dynamic>{
         'streamId': 'mic-stream',
-        'audioTracks': <dynamic>[<String, dynamic>{'id': 'mic', 'label': 'mic', 'kind': 'audio', 'enabled': true}],
+        'audioTracks': <dynamic>[
+          <String, dynamic>{'id': 'mic', 'label': 'mic', 'kind': 'audio', 'enabled': true},
+        ],
         'videoTracks': <dynamic>[],
       };
     }
     if (call.method == 'getSources') return <String, dynamic>{'sources': <dynamic>[]};
-    if (call.method == 'getRtpReceiverCapabilities') return <String, dynamic>{'codecs': <dynamic>[], 'headerExtensions': <dynamic>[], 'fecMechanisms': <dynamic>[]};
+    if (call.method == 'getRtpReceiverCapabilities') {
+      return <String, dynamic>{'codecs': <dynamic>[], 'headerExtensions': <dynamic>[], 'fecMechanisms': <dynamic>[]};
+    }
     return null;
   });
 }
@@ -141,11 +167,17 @@ void main() {
       roomOptions: opts,
     );
     if (audioOnly) {
-      r.gravixRegionHints = [GravixRegionUrl(region: 'doh1', url: url, media: const ['audio'])];
+      r.gravixRegionHints = [
+        GravixRegionUrl(region: 'doh1', url: url, media: const ['audio']),
+      ];
       r.gravixJoinMedia = GravixRoomMedia.audio;
       r.engine.setRegionUrlProvider(_list());
     }
-    await r.connect(url, 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0, autoSubscribe: autoSubscribe));
+    await r.connect(
+      url,
+      'tok',
+      connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0, autoSubscribe: autoSubscribe),
+    );
     return (r, server, pcs);
   }
 
@@ -169,7 +201,13 @@ void main() {
       final first = server.sockets.last;
       server.holdAddTrack = (ws) => !identical(ws, first) && server.sockets.indexOf(ws) == 1;
       fullReconnect(r);
-      expect(await eventually(() => server.sockets.last != first && adds(server.sockets.last).length == 1, timeout: const Duration(seconds: 4)), isTrue);
+      expect(
+        await eventually(
+          () => server.sockets.last != first && adds(server.sockets.last).length == 1,
+          timeout: const Duration(seconds: 4),
+        ),
+        isTrue,
+      );
       final second = server.sockets.last;
       final dial = Completer<void>();
       server.onDial = (_) => dial.future;
@@ -177,14 +215,25 @@ void main() {
       await settle(50);
       await lp.setMicrophoneEnabled(false).timeout(const Duration(seconds: 1));
       dial.complete();
-      expect(await eventually(() => !identical(server.sockets.last, second) && adds(server.sockets.last, lk_models.TrackType.AUDIO).isNotEmpty, timeout: const Duration(seconds: 5)), isTrue);
+      expect(
+        await eventually(
+          () =>
+              !identical(server.sockets.last, second) &&
+              adds(server.sockets.last, lk_models.TrackType.AUDIO).isNotEmpty,
+          timeout: const Duration(seconds: 5),
+        ),
+        isTrue,
+      );
       await settle(100);
       expect(adds(server.sockets.last, lk_models.TrackType.AUDIO).single.muted, isFalse);
       expect(lp.gravixMicWanted, isTrue);
     });
 
     test('restoreSubscriptionsOnRejoin off: the new session hears nothing, a delivered track plays', () async {
-      final (r, server, _) = await make(recovery: const GravixRecoveryOptions(restoreSubscriptionsOnRejoin: false), others: [host(video: false)]);
+      final (r, server, _) = await make(
+        recovery: const GravixRecoveryOptions(restoreSubscriptionsOnRejoin: false),
+        others: [host(video: false)],
+      );
       final mic = r.remoteParticipants['host']!.trackPublications['TR_host_mic']!;
       deliverTrack(r, 'TR_host_mic', 'audio');
       expect(await eventually(() => mic.subscribed), isTrue);
@@ -196,7 +245,10 @@ void main() {
     });
 
     test('resendTrackSettingsOnRejoin off: nothing sent', () async {
-      final (r, server, _) = await make(recovery: const GravixRecoveryOptions(resendTrackSettingsOnRejoin: false), others: [host(audio: false)]);
+      final (r, server, _) = await make(
+        recovery: const GravixRecoveryOptions(resendTrackSettingsOnRejoin: false),
+        others: [host(audio: false)],
+      );
       final cam = r.remoteParticipants['host']!.trackPublications['TR_host_cam']!;
       deliverTrack(r, 'TR_host_cam', 'video');
       expect(await eventually(() => cam.subscribed), isTrue);
@@ -227,11 +279,24 @@ void main() {
 
     test('the legacy preset turns all three off; the default has them on', () {
       const l = GravixRecoveryOptions.legacy;
-      expect([l.republishHonorsOffCalls, l.restoreSubscriptionsOnRejoin, l.resendTrackSettingsOnRejoin], [false, false, false]);
+      expect(
+        [l.republishHonorsOffCalls, l.restoreSubscriptionsOnRejoin, l.resendTrackSettingsOnRejoin],
+        [false, false, false],
+      );
       const d = GravixRecoveryOptions();
-      expect([d.republishHonorsOffCalls, d.restoreSubscriptionsOnRejoin, d.resendTrackSettingsOnRejoin], [true, true, true]);
-      final c = d.copyWith(republishHonorsOffCalls: false, restoreSubscriptionsOnRejoin: false, resendTrackSettingsOnRejoin: false);
-      expect([c.republishHonorsOffCalls, c.restoreSubscriptionsOnRejoin, c.resendTrackSettingsOnRejoin], [false, false, false]);
+      expect(
+        [d.republishHonorsOffCalls, d.restoreSubscriptionsOnRejoin, d.resendTrackSettingsOnRejoin],
+        [true, true, true],
+      );
+      final c = d.copyWith(
+        republishHonorsOffCalls: false,
+        restoreSubscriptionsOnRejoin: false,
+        resendTrackSettingsOnRejoin: false,
+      );
+      expect(
+        [c.republishHonorsOffCalls, c.restoreSubscriptionsOnRejoin, c.resendTrackSettingsOnRejoin],
+        [false, false, false],
+      );
     });
   });
 }

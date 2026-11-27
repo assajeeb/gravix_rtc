@@ -1,5 +1,6 @@
 module gxns {
     header "gx_ns.h"
     header "gxns_ios.h"
+    header "gx_music_post.h"
     export *
 }

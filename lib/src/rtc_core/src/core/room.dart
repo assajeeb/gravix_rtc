@@ -2751,8 +2751,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   void _onDataMessageEvent(EngineDataPacketReceivedEvent dataPacketEvent) {
     // participant may be null if data is sent from Server-API
     RemoteParticipant? senderParticipant;
-    if (dataPacketEvent.identity.isNotEmpty) {
-      senderParticipant = getParticipantByIdentity(dataPacketEvent.identity) as RemoteParticipant?;
+    // GRAVIX (0.12.0): a server that forwards the packet as sent leaves the
+    // top-level identity empty; the sender's own UserPacket field names it.
+    final identity = dataPacketEvent.identity.isNotEmpty
+        ? dataPacketEvent.identity
+        : dataPacketEvent.packet.participantIdentity;
+    if (identity.isNotEmpty) {
+      senderParticipant = getParticipantByIdentity(identity) as RemoteParticipant?;
     }
 
     final event = DataReceivedEvent(

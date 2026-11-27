@@ -77,6 +77,16 @@ final class GxVoiceFx {
         return true
     }
 
+    /// The active effect's delay in ms (0 when none). Any thread but the audio thread.
+    func latencyMs() -> Int {
+        queue.sync {
+            guard let fx, gxns_flag_get(used) != 0 else { return 0 }
+            var s = gx_fx_status()
+            gx_fx_get_status(fx, &s)
+            return Int(s.latency_ms)
+        }
+    }
+
     func setMusicActive(_ on: Bool) {
         queue.async {
             guard self.musicActive != on else { return }

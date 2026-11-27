@@ -12,6 +12,9 @@ import '../rtc_core/src/track/local/mic_uplink_pause.dart' show MicUplinkPause;
 import '../rtc_core/src/track/local/mic_republish.dart';
 import '../rtc_core/src/track/local/music_voice_mute.dart';
 import 'gravix_music_channel.dart';
+import 'gravix_music_sync.dart';
+
+export 'gravix_music_sync.dart' show GravixRemoteMusicPosition, kGravixMusicSyncTopic;
 
 /// Where a room-music session is.
 enum GravixMusicStatus { idle, loading, playing, paused, error }
@@ -110,15 +113,17 @@ class GravixMusicOptions {
     this.pauseOnInterruption = true,
     this.disableDtxWhileMusic = true,
     this.relaxVoiceProcessing = true,
+    this.postEffectMix = true,
+    this.syncPosition = true,
   });
 
   /// Music level, 0..1, in the mix and in the host's monitor.
   final double musicVolume;
 
-  /// Voice level in the mix, 0..1 (Android).
+  /// Voice level in the mix, 0..1 (Android; iOS with [postEffectMix]).
   final double micVolume;
 
-  /// Lower the music while the host talks (Android).
+  /// Lower the music while the host talks (Android; iOS with [postEffectMix]).
   final bool ducking;
 
   /// The music gain while ducked (0..1).
@@ -152,6 +157,20 @@ class GravixMusicOptions {
   /// (they run after the mixer and flatten / pump the music); restored after.
   /// Echo cancellation stays on.
   final bool relaxVoiceProcessing;
+
+  /// iOS (0.12.0): mix the music after noise suppression and the voice effect
+  /// (the default), as Android does while an effect is on. The effect stays on
+  /// the voice while a song plays and [micVolume] / [ducking] work. False is
+  /// the 0.11 path (the music joins before the APM; the effect is bypassed
+  /// while music plays; mic volume and ducking unsupported), kept as the
+  /// rollback. Android ignores it.
+  final bool postEffectMix;
+
+  /// 0.12.0: while a track plays, send its position to the room (lossy room
+  /// data on [kGravixMusicSyncTopic], every 500 ms and at once on a seek,
+  /// pause or resume) so listeners can show synced lyrics through
+  /// [GravixRoomMusic.remotePositionNow]. Needs the token's data-publish grant.
+  final bool syncPosition;
 }
 
 /// A snapshot of the room music.
@@ -227,6 +246,41 @@ class GravixMusicState {
       '${interrupted ? ', interrupted' : ''}${error == null ? '' : ', $error'})';
 }
 
+/// One reading of the local track position (0.12.0).
+///
+/// [position] is where the outgoing stream is in the track at [sampledAt]
+/// (what listeners hear, before their network and jitter-buffer delay).
+/// [sampledAt] is on the same clock as [GravixRoomMusic.clock]; use
+/// [GravixRoomMusic.positionNow] to read the position at any moment.
+@immutable
+class GravixMusicPosition {
+  const GravixMusicPosition({required this.position, required this.sampledAt, required this.playing, this.duration});
+
+  final Duration position;
+
+  /// Monotonic time of the reading ([GravixRoomMusic.clock]).
+  final Duration sampledAt;
+
+  /// The track advances (false while paused, loading or idle).
+  final bool playing;
+  final Duration? duration;
+
+  @override
+  bool operator ==(Object other) =>
+      other is GravixMusicPosition &&
+      other.position == position &&
+      other.sampledAt == sampledAt &&
+      other.playing == playing &&
+      other.duration == duration;
+
+  @override
+  int get hashCode => Object.hash(position, sampledAt, playing, duration);
+
+  @override
+  String toString() =>
+      'GravixMusicPosition(${position.inMilliseconds} ms @${sampledAt.inMilliseconds}, playing=$playing)';
+}
+
 /// Room music: a local file mixed into the published microphone on the phone.
 ///
 /// One published audio stream (the host's mic carries voice + music), no
@@ -264,6 +318,7 @@ class GravixRoomMusic {
     @visibleForTesting Future<void> Function(LocalAudioTrack track, AudioPublishOptions options)? publishMicTrack,
     @visibleForTesting Future<void> Function(String sid)? unpublishMicTrack,
     @visibleForTesting Duration republishRetryDelay = const Duration(milliseconds: 400),
+    @visibleForTesting Future<void> Function(List<int> data)? syncSend,
   }) : _fileExists = fileExists ?? ((p) => File(p).exists()),
        _createMicTrack = createMicTrack,
        _publishMicTrack = publishMicTrack,
@@ -273,6 +328,17 @@ class GravixRoomMusic {
        _pollInterval = pollInterval,
        _captureTimeout = captureTimeout,
        _assetResolver = assetResolver {
+    _sync = GravixMusicSync(
+      clock: () => clock,
+      send:
+          syncSend ??
+          (data) async {
+            final lp = _room?.localParticipant;
+            if (lp == null) return;
+            await lp.publishData(data, reliable: false, topic: kGravixMusicSyncTopic);
+          },
+      jitterStats: _jitterStatsOf,
+    );
     _state = ValueNotifier(
       GravixMusicState(
         musicVolume: options.musicVolume.clamp(0.0, 1.0),
@@ -294,9 +360,18 @@ class GravixRoomMusic {
   final Future<String> Function(GravixMusicSource source)? _assetResolver;
   final Future<bool> Function(String path) _fileExists;
   late final GravixMusicEventHub _hub;
+  late final GravixMusicSync _sync;
+  String? _trackId;
+  String? _title;
   late final ValueNotifier<GravixMusicState> _state;
   final _states = StreamController<GravixMusicState>.broadcast();
   final _completed = StreamController<void>.broadcast();
+  final _positions = StreamController<GravixMusicPosition>.broadcast();
+  GravixMusicPosition _anchor = const GravixMusicPosition(
+    position: Duration.zero,
+    sampledAt: Duration.zero,
+    playing: false,
+  );
   final _errors = StreamController<GravixMusicException>.broadcast();
 
   Room? _room;
@@ -342,6 +417,98 @@ class GravixRoomMusic {
   /// Every state change, as a stream.
   Stream<GravixMusicState> get states => _states.stream;
 
+  /// The monotonic clock [GravixMusicPosition.sampledAt] and [positionNow] use.
+  static final Stopwatch _clock = Stopwatch()..start();
+  static Duration get clock => _clock.elapsed;
+
+  /// How far [positionNow] extrapolates past the last native reading before it
+  /// holds (a decoder stall must not run the lyrics ahead of the song).
+  static const Duration maxExtrapolation = Duration(milliseconds: 750);
+
+  /// A native reading older than this means the track is not advancing (a
+  /// decoder underrun, music held on mute, capture stopped): [positionNow]
+  /// holds at the reading instead of running ahead.
+  static const Duration staleReading = Duration(milliseconds: 200);
+
+  /// Position readings: every poll while a track plays, and on start, seek,
+  /// pause, resume and stop. Readings are stamped natively where the capture
+  /// thread consumes the music, so [positionNow] is accurate between polls.
+  Stream<GravixMusicPosition> get positions => _positions.stream;
+
+  /// The last reading.
+  GravixMusicPosition get lastPosition => _anchor;
+
+  /// The track position now: the last reading moved forward by the time since,
+  /// while playing (at most [maxExtrapolation]), and never past the duration.
+  /// For lyrics, call it once per frame.
+  Duration positionNow() {
+    final a = _anchor;
+    if (!a.playing || _anchorStale) return a.position;
+    var ahead = clock - a.sampledAt;
+    if (ahead < Duration.zero) ahead = Duration.zero;
+    if (ahead > maxExtrapolation) ahead = maxExtrapolation;
+    final p = a.position + ahead;
+    final d = a.duration;
+    if (d == null || d <= Duration.zero || p <= d) return p;
+    return _state.value.loop ? Duration(microseconds: p.inMicroseconds % d.inMicroseconds) : d;
+  }
+
+  bool _anchorStale = false;
+
+  // ------------------------------------------------- listener lyric sync
+
+  /// Remote singers' positions (0.12.0): one event per reading a singer sends
+  /// (about every 500 ms and on seek / pause / resume) and one with `stopped`
+  /// when a singer stops, leaves or goes silent for 3 s. For lyrics, call
+  /// [remotePositionNow] once per frame.
+  Stream<GravixRemoteMusicPosition> get remotePositions => _sync.positions;
+
+  /// The participants singing in the room right now (their identities).
+  Iterable<String> get remoteSingers => _sync.singers;
+
+  /// [participantId]'s song position in the audio this phone plays right now:
+  /// the singer's last reading moved forward by the time since it arrived,
+  /// minus this listener's playout delay for the singer's microphone (jitter
+  /// buffer from the receiver stats, refreshed every second, plus a fixed
+  /// encoder / output part). Null when that participant is not singing.
+  Duration? remotePositionNow(String participantId) => _sync.positionNow(participantId);
+
+  /// The playout delay [remotePositionNow] subtracts for [participantId].
+  Duration? remotePlayoutDelay(String participantId) => _sync.playoutDelay(participantId);
+
+  /// The [start] `trackId` / `title` of the current track (sent to listeners).
+  String? get trackId => _trackId;
+  String? get title => _title;
+
+  GravixMusicSyncMessage _syncReading() {
+    final s = _state.value;
+    return GravixMusicSyncMessage(
+      seq: 0,
+      positionMs: positionNow().inMilliseconds,
+      playing: s.status == GravixMusicStatus.playing,
+      durationMs: s.duration?.inMilliseconds,
+      trackId: _trackId,
+      title: _title,
+    );
+  }
+
+  Future<({num jitterBufferDelay, num emitted})?> _jitterStatsOf(String participantId) async {
+    final p = _room?.remoteParticipants.values.where((p) => p.identity == participantId).firstOrNull;
+    // a republish (RED auto, DTX swap) briefly leaves two microphone
+    // publications: take the one with a live subscribed track
+    final track = p?.trackPublications.values
+        .where((e) => e.source == TrackSource.microphone)
+        .map((e) => e.track)
+        .whereType<RemoteAudioTrack>()
+        .lastOrNull;
+    if (track == null) return null;
+    final st = await track.getReceiverStats();
+    final d = st?.jitterBufferDelay;
+    final e = st?.jitterBufferEmittedCount;
+    if (d == null || e == null) return null;
+    return (jitterBufferDelay: d, emitted: e);
+  }
+
   /// A track ended on its own (not emitted while looping, nor on [stop]).
   Stream<void> get completed => _completed.stream;
 
@@ -366,6 +533,14 @@ class GravixRoomMusic {
       unawaited(_channel.invokeMethod<bool>('install').then<void>((_) {}, onError: (Object _) {}));
     }
     _roomListener = room.createListener()
+      ..on<DataReceivedEvent>((e) {
+        final from = e.participant?.identity;
+        if (!identical(_room, room) || e.topic != kGravixMusicSyncTopic || from == null) return;
+        _sync.onData(from, e.data);
+      })
+      ..on<ParticipantDisconnectedEvent>((e) {
+        if (identical(_room, room)) _sync.onParticipantLeft(e.participant.identity);
+      })
       ..on<RoomDisconnectedEvent>((_) {
         if (!identical(_room, room)) return;
         unawaited(_serial(() => _teardown(roomGone: true)));
@@ -384,8 +559,15 @@ class GravixRoomMusic {
   // ---------------------------------------------------------------- control
 
   /// Starts [source], replacing a running track. Throws [GravixMusicException].
-  Future<void> start(GravixMusicSource source, {bool? loop, double? volume}) =>
-      _serial(() => _start(source, loop: loop, volume: volume));
+  ///
+  /// [trackId] / [title] (0.12.0) travel with the position readings, so
+  /// listeners know which lyrics to show.
+  Future<void> start(GravixMusicSource source, {bool? loop, double? volume, String? trackId, String? title}) =>
+      _serial(() {
+        _trackId = trackId;
+        _title = title;
+        return _start(source, loop: loop, volume: volume);
+      });
 
   /// Pauses (the session and the publish settings stay).
   Future<void> pause() => _serial(() async {
@@ -430,17 +612,17 @@ class GravixRoomMusic {
     _set(_state.value.copyWith(musicVolume: v));
   });
 
-  /// Voice level in the mix, 0..1 (Android).
+  /// Voice level in the mix, 0..1 (Android; iOS with GravixMusicOptions.postEffectMix).
   Future<void> setMicVolume(double volume) => _serial(() async {
-    _requireAndroid('setMicVolume');
+    _requireMixControls('setMicVolume');
     final v = volume.clamp(0.0, 1.0).toDouble();
     if (_state.value.isActive) await _invoke<void>('setMicVolume', {'volume': v});
     _set(_state.value.copyWith(micVolume: v));
   });
 
-  /// Music dips while the host talks (Android).
+  /// Music dips while the host talks (Android; iOS with GravixMusicOptions.postEffectMix).
   Future<void> setDucking(bool on) => _serial(() async {
-    _requireAndroid('setDucking');
+    _requireMixControls('setDucking');
     if (_state.value.isActive) await _invoke<void>('setDucking', {'on': on, 'level': options.duckLevel});
     _set(_state.value.copyWith(ducking: on));
   });
@@ -468,6 +650,8 @@ class GravixRoomMusic {
     _room = null;
     await _states.close();
     await _completed.close();
+    await _positions.close();
+    _sync.dispose();
     await _errors.close();
     _state.dispose();
   }
@@ -506,7 +690,7 @@ class GravixRoomMusic {
       ),
     );
     try {
-      final path = await _resolve(source);
+      final path = _prepared.remove(_preparedKey(source)) ?? await _resolve(source);
       // a missing file fails here, before the microphone is touched (a DTX
       // swap would otherwise republish it twice for nothing; phone 2026-10-06)
       if (source.isFile && !await _fileExists(path)) {
@@ -532,6 +716,7 @@ class GravixRoomMusic {
         'duckLevel': options.duckLevel,
         'holdOnMute': !options.continueWhileMicMuted,
         'pauseOnInterruption': options.pauseOnInterruption,
+        'postMix': options.postEffectMix,
       });
       final durMs = res is Map ? (res['durationMs'] as num?)?.toInt() : null;
       _set(
@@ -559,6 +744,25 @@ class GravixRoomMusic {
     } catch (_) {}
     await _endSession();
   }
+
+  /// Gets [source] ready for a later [start] (0.12.0), e.g. the next singer's
+  /// song while the current one plays: an asset is copied out of the bundle
+  /// now and a file is checked, so that [start] goes straight to the mixer.
+  /// Throws [GravixMusicException] (`openFailed`) for a missing or unreadable
+  /// source. Does not touch the microphone or the current track. A later
+  /// [start] of the same source uses the prepared path once.
+  Future<void> prepare(GravixMusicSource source) async {
+    _checkUsable();
+    final path = await _resolve(source);
+    if (source.isFile && !await _fileExists(path)) {
+      throw GravixMusicException(GravixMusicErrorCode.openFailed, 'no such file: $path');
+    }
+    if (_prepared.length >= 8) _prepared.remove(_prepared.keys.first);
+    _prepared[_preparedKey(source)] = path;
+  }
+
+  final _prepared = <String, String>{};
+  static String _preparedKey(GravixMusicSource s) => '${s.isAsset}|${s.isContentUri}|${s.package}|${s.value}';
 
   Future<String> _resolve(GravixMusicSource source) async {
     if (!source.isAsset) return source.value;
@@ -951,17 +1155,26 @@ class GravixRoomMusic {
       if (st == null || _disposed || !_state.value.isActive) return;
       if (st['active'] != true) return; // the completion event handles the end
       final pos = (st['positionMs'] as num?)?.toInt() ?? -1;
+      // 0.12.0: the reading's age at the native side (older plugins: 0)
+      final ageUs = (st['positionAgeUs'] as num?)?.toInt() ?? 0;
+      final sampledAt = clock - Duration(microseconds: ageUs.clamp(0, 1000000));
+      // Android effect route: the music leaves through a delay line after it
+      // is consumed (older plugins / iOS: 0)
+      final outDelayMs = (st['outputDelayMs'] as num?)?.toInt() ?? 0;
+      _anchorStale = Duration(microseconds: ageUs) > staleReading;
+      final heard = pos >= 0 ? (pos - outDelayMs).clamp(0, 1 << 40) : pos;
       final dur = (st['durationMs'] as num?)?.toInt() ?? -1;
       final paused = st['paused'] == true;
       final interrupted = st['interrupted'] != null;
       final cur = _state.value;
       _set(
         cur.copyWith(
-          position: pos >= 0 ? Duration(milliseconds: pos) : cur.position,
+          position: heard >= 0 ? Duration(milliseconds: heard) : cur.position,
           duration: dur > 0 ? Duration(milliseconds: dur) : cur.duration,
           status: paused ? GravixMusicStatus.paused : GravixMusicStatus.playing,
           interrupted: interrupted,
         ),
+        sampledAt: pos >= 0 ? sampledAt : null,
       );
     } catch (_) {
       // a failed poll is not a failed track
@@ -994,10 +1207,16 @@ class GravixRoomMusic {
     return GravixMusicException(c, message);
   }
 
-  void _requireAndroid(String what) {
+  /// Mic volume / ducking: Android, and iOS on the post-effect mix (0.12.0).
+  void _requireMixControls(String what) {
     _checkUsable();
     // not a failed track: the state is left alone
-    if (!_android) throw GravixMusicException(GravixMusicErrorCode.unsupported, '$what is Android-only');
+    if (_android) return;
+    if (_platform == PlatformType.iOS && options.postEffectMix) return;
+    throw GravixMusicException(
+      GravixMusicErrorCode.unsupported,
+      '$what needs Android, or iOS with GravixMusicOptions.postEffectMix',
+    );
   }
 
   GravixMusicException _raise(GravixMusicException e) {
@@ -1006,10 +1225,40 @@ class GravixRoomMusic {
     return e;
   }
 
-  void _set(GravixMusicState s) {
+  void _set(GravixMusicState s, {Duration? sampledAt}) {
     if (_disposed) return;
+    final prev = _state.value;
     _state.value = s;
     if (!_states.isClosed) _states.add(s);
+    final playing = s.status == GravixMusicStatus.playing;
+    // a poll always re-anchors; other changes only when the reading moved
+    final moved =
+        sampledAt != null || s.position != prev.position || playing != _anchor.playing || s.duration != prev.duration;
+    if (moved) {
+      if (sampledAt == null) _anchorStale = false;
+      _anchor = GravixMusicPosition(
+        position: s.position,
+        sampledAt: sampledAt ?? clock,
+        playing: playing,
+        duration: s.duration,
+      );
+      if (!_positions.isClosed) _positions.add(_anchor);
+    }
+    // after the anchor: a reading sent now carries the new position
+    _syncOnChange(prev, s, poll: sampledAt != null);
+  }
+
+  /// The singer side of lyric sync: start / stop sending with the session,
+  /// send at once when the reading jumps (seek, pause, resume).
+  void _syncOnChange(GravixMusicState prev, GravixMusicState s, {required bool poll}) {
+    if (!options.syncPosition) return;
+    if (!prev.isActive && s.isActive) {
+      _sync.startSending(_syncReading);
+    } else if (prev.isActive && !s.isActive) {
+      _sync.stopSending();
+    } else if (s.isActive && !poll && (prev.status != s.status || prev.position != s.position)) {
+      _sync.sendNow();
+    }
   }
 
   void _checkUsable() {

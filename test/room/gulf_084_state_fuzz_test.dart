@@ -44,12 +44,24 @@ void mocks(Caps caps, Random rng, {int maxDelay = 25}) {
         if (d > 0) await Future<void>.delayed(Duration(milliseconds: d));
         return <String, dynamic>{
           'streamId': 'st-$id',
-          'audioTracks': isVideo ? <dynamic>[] : <dynamic>[<String, dynamic>{'id': id, 'label': 'mic', 'kind': 'audio', 'enabled': true}],
-          'videoTracks': isVideo ? <dynamic>[<String, dynamic>{'id': id, 'label': 'camera', 'kind': 'video', 'enabled': true}] : <dynamic>[],
+          'audioTracks': isVideo
+              ? <dynamic>[]
+              : <dynamic>[
+                  <String, dynamic>{'id': id, 'label': 'mic', 'kind': 'audio', 'enabled': true},
+                ],
+          'videoTracks': isVideo
+              ? <dynamic>[
+                  <String, dynamic>{'id': id, 'label': 'camera', 'kind': 'video', 'enabled': true},
+                ]
+              : <dynamic>[],
         };
       case 'trackDispose':
         caps.open.remove((call.arguments as Map)['trackId']);
-        if (const bool.fromEnvironment('CAPLOG')) print('CAP close ${(call.arguments as Map)['trackId']} ${StackTrace.current.toString().split('\n').where((l) => l.contains('local.dart') || l.contains('room.dart') || l.contains('room_service')).take(4).join(' <- ')}');
+        if (const bool.fromEnvironment('CAPLOG')) {
+          print(
+            'CAP close ${(call.arguments as Map)['trackId']} ${StackTrace.current.toString().split('\n').where((l) => l.contains('local.dart') || l.contains('room.dart') || l.contains('room_service')).take(4).join(' <- ')}',
+          );
+        }
         return null;
       case 'getSources':
         return <String, dynamic>{'sources': <dynamic>[]};
@@ -77,7 +89,16 @@ bool? wireMuted(FakeWs ws, String sid, String? cid) {
   return st;
 }
 
-Future<List<String>> check(LocalParticipant lp, TrackSource src, String? want, FakeWs ws, Caps caps, {required bool stopsOnMute, String ui = '', bool voiceOnly = false}) async {
+Future<List<String>> check(
+  LocalParticipant lp,
+  TrackSource src,
+  String? want,
+  FakeWs ws,
+  Caps caps, {
+  required bool stopsOnMute,
+  String ui = '',
+  bool voiceOnly = false,
+}) async {
   final out = <String>[];
   final pubs = lp.trackPublications.values.where((p) => p.source == src).toList();
   final name = src.name;
@@ -93,14 +114,23 @@ Future<List<String>> check(LocalParticipant lp, TrackSource src, String? want, F
       if (t.sender?.track == null) out.add('$name: last call on, sender has no track');
       if (wire == true) out.add('$name: last call on, server has it muted');
       final enc = t.sender?.parameters.encodings;
-      if (src == TrackSource.microphone && enc != null && enc.isNotEmpty && enc.first.maxBitrate == MicUplinkPause.mutedMaxBitrate) {
+      if (src == TrackSource.microphone &&
+          enc != null &&
+          enc.isNotEmpty &&
+          enc.first.maxBitrate == MicUplinkPause.mutedMaxBitrate) {
         out.add('$name: last call on, sender capped at the muted bitrate');
       }
     } else if (want == 'off') {
       if (!t.muted) out.add('$name: last call off, track LIVE (not muted)');
-      if (t.isActive && t.mediaStreamTrack.enabled && !GravixEngineMicMute.engaged) out.add('$name: last call off, capture enabled');
-      if (wire == false && !(voiceOnly && src == TrackSource.microphone)) out.add('$name: last call off, server has it live');
-      if (wire == true && voiceOnly && src == TrackSource.microphone) out.add('$name: voice-only mute, server has it muted (music cut)');
+      if (t.isActive && t.mediaStreamTrack.enabled && !GravixEngineMicMute.engaged) {
+        out.add('$name: last call off, capture enabled');
+      }
+      if (wire == false && !(voiceOnly && src == TrackSource.microphone)) {
+        out.add('$name: last call off, server has it live');
+      }
+      if (wire == true && voiceOnly && src == TrackSource.microphone) {
+        out.add('$name: voice-only mute, server has it muted (music cut)');
+      }
     } else if (want == 'unpub') {
       out.add('$name: last call unpublish, publication still there (muted=${t.muted})');
     }
@@ -109,7 +139,9 @@ Future<List<String>> check(LocalParticipant lp, TrackSource src, String? want, F
   final kind = src == TrackSource.microphone ? 'audio' : 'video';
   final openN = caps.open.values.where((k) => k == kind).length;
   if (want == 'on' && openN > 1) out.add('$name: $openN captures open');
-  if (want == 'off' && stopsOnMute && openN > 0 && !(src == TrackSource.microphone && GravixEngineMicMute.engaged)) out.add('$name: last call off, $openN captures open');
+  if (want == 'off' && stopsOnMute && openN > 0 && !(src == TrackSource.microphone && GravixEngineMicMute.engaged)) {
+    out.add('$name: last call off, $openN captures open');
+  }
   if (want == 'off' && !stopsOnMute && openN > 1) out.add('$name: $openN captures open');
   if (want == 'unpub' && openN > 0) out.add('$name: unpublished, $openN captures open');
   return out;
@@ -135,7 +167,13 @@ class Rig {
           lk_rtc.SignalResponse(
             trackPublished: lk_rtc.TrackPublishedResponse(
               cid: q.addTrack.cid,
-              track: lk_models.TrackInfo(sid: 'TR_${ws.hashCode}_${q.addTrack.cid.hashCode}', type: q.addTrack.type, source: q.addTrack.source, name: q.addTrack.name, muted: q.addTrack.muted),
+              track: lk_models.TrackInfo(
+                sid: 'TR_${ws.hashCode}_${q.addTrack.cid.hashCode}',
+                type: q.addTrack.type,
+                source: q.addTrack.source,
+                name: q.addTrack.name,
+                muted: q.addTrack.muted,
+              ),
             ),
           ),
         );
@@ -178,7 +216,12 @@ Future<List<String>> runDirect(int seed, {bool engine = false, bool leaveVariant
   g.server.holdAddTrack = (_) => g.holding;
   final opts = RoomOptions(reconnectPolicy: FastPolicy());
   final r = Room(
-    engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: opts, signalClient: SignalClient(g.server.connect), peerConnectionCreate: g.pcs.create),
+    engine: Engine(
+      connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+      roomOptions: opts,
+      signalClient: SignalClient(g.server.connect),
+      peerConnectionCreate: g.pcs.create,
+    ),
     roomOptions: opts,
   );
   final problems = <String>[];
@@ -218,11 +261,15 @@ Future<List<String>> runDirect(int seed, {bool engine = false, bool leaveVariant
         if (left) continue;
         Future<void> call(Future<Object?> Function() f, TrackSource s, String w) {
           want[s] = w;
-          return f().then<void>((_) {}, onError: (Object e) {
-            trace.add('threw:$s:${e.runtimeType}');
-            if (want[s] == w) want[s] = 'threw';
-          });
+          return f().then<void>(
+            (_) {},
+            onError: (Object e) {
+              trace.add('threw:$s:${e.runtimeType}');
+              if (want[s] == w) want[s] = 'threw';
+            },
+          );
         }
+
         switch (o) {
           case Op.micOn:
             calls.add(call(() => lp.setMicrophoneEnabled(true), TrackSource.microphone, 'on'));
@@ -234,10 +281,14 @@ Future<List<String>> runDirect(int seed, {bool engine = false, bool leaveVariant
             calls.add(call(() => lp.setCameraEnabled(false), TrackSource.camera, 'off'));
           case Op.unpubMic:
             final p = lp.getTrackPublicationBySource(TrackSource.microphone);
-            if (p != null) calls.add(call(() => lp.removePublishedTrack(p.sid).then((_) => null), TrackSource.microphone, 'unpub'));
+            if (p != null) {
+              calls.add(call(() => lp.removePublishedTrack(p.sid).then((_) => null), TrackSource.microphone, 'unpub'));
+            }
           case Op.unpubCam:
             final p = lp.getTrackPublicationBySource(TrackSource.camera);
-            if (p != null) calls.add(call(() => lp.removePublishedTrack(p.sid).then((_) => null), TrackSource.camera, 'unpub'));
+            if (p != null) {
+              calls.add(call(() => lp.removePublishedTrack(p.sid).then((_) => null), TrackSource.camera, 'unpub'));
+            }
         }
       }
     }
@@ -261,7 +312,9 @@ Future<List<String>> runDirect(int seed, {bool engine = false, bool leaveVariant
       g.answerHeld();
       await settle(10);
     }
-    trace.add('SNAP pubs=${lp.trackPublications.values.map((p) => '${p.source.name}:${p.sid}:muted=${(p.track)?.muted}:cid=${(p.track)?.getCid()}').toList()} open=${g.caps.open.keys.toList()} want=$want micW=${lp.gravixMicWanted} camW=${lp.gravixCameraWanted}');
+    trace.add(
+      'SNAP pubs=${lp.trackPublications.values.map((p) => '${p.source.name}:${p.sid}:muted=${(p.track)?.muted}:cid=${(p.track)?.getCid()}').toList()} open=${g.caps.open.keys.toList()} want=$want micW=${lp.gravixMicWanted} camW=${lp.gravixCameraWanted}',
+    );
     if (left) {
       await settle(const int.fromEnvironment('LATE', defaultValue: 300));
       if (g.caps.open.isNotEmpty) problems.add('left: captures still open ${g.caps.open}');
@@ -292,7 +345,12 @@ Future<List<String>> runDirect(int seed, {bool engine = false, bool leaveVariant
   return [for (final p in problems) '$p | seed=$seed trace=${trace.join(',')}'];
 }
 
-Future<List<String>> runService(int seed, {required bool engine, bool leaveVariant = false, bool voiceOnly = false}) async {
+Future<List<String>> runService(
+  int seed, {
+  required bool engine,
+  bool leaveVariant = false,
+  bool voiceOnly = false,
+}) async {
   final g = Rig(seed);
   installRecoveryChannelMocks();
   mocks(g.caps, g.rng);
@@ -303,10 +361,16 @@ Future<List<String>> runService(int seed, {required bool engine, bool leaveVaria
   final s = GravixRoomService(
     reconnectPolicy: FastPolicy(),
     createRoom: (options) => Room(
-      engine: Engine(connectOptions: ConnectOptions(timeouts: fastTimeouts()), roomOptions: options, signalClient: SignalClient(g.server.connect), peerConnectionCreate: g.pcs.create),
+      engine: Engine(
+        connectOptions: ConnectOptions(timeouts: fastTimeouts()),
+        roomOptions: options,
+        signalClient: SignalClient(g.server.connect),
+        peerConnectionCreate: g.pcs.create,
+      ),
       roomOptions: options,
     ),
-    connectRoom: (room, u, token) => room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
+    connectRoom: (room, u, token) =>
+        room.connect(u, token, connectOptions: ConnectOptions(timeouts: fastTimeouts(), joinRetries: 0)),
   );
   final problems = <String>[];
   final calls = <Future<void>>[];
@@ -379,7 +443,9 @@ Future<List<String>> runService(int seed, {required bool engine, bool leaveVaria
       g.answerHeld();
       await settle(10);
     }
-    trace.add('SNAP pubs=${lp.trackPublications.values.map((p) => '${p.source.name}:${p.sid}:muted=${(p.track)?.muted}').toList()} open=${g.caps.open.keys.toList()} want=$want ui=${s.isMicMuted.value}/${s.isCameraEnabled.value} micW=${lp.gravixMicWanted} camW=${lp.gravixCameraWanted}');
+    trace.add(
+      'SNAP pubs=${lp.trackPublications.values.map((p) => '${p.source.name}:${p.sid}:muted=${(p.track)?.muted}').toList()} open=${g.caps.open.keys.toList()} want=$want ui=${s.isMicMuted.value}/${s.isCameraEnabled.value} micW=${lp.gravixMicWanted} camW=${lp.gravixCameraWanted}',
+    );
     if (left) {
       await settle(const int.fromEnvironment('LATE', defaultValue: 300));
       if (g.caps.open.isNotEmpty) problems.add('left: captures still open ${g.caps.open}');

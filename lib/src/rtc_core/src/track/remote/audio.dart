@@ -118,6 +118,7 @@ class RemoteAudioTrack extends RemoteTrack with AudioTrack, RemoteAudioManagemen
         receiverStats.jitter = getNumValFromReport(v.values, 'jitter');
         receiverStats.packetsLost = getNumValFromReport(v.values, 'packetsLost');
         receiverStats.jitterBufferDelay = getNumValFromReport(v.values, 'jitterBufferDelay');
+        receiverStats.jitterBufferEmittedCount = getNumValFromReport(v.values, 'jitterBufferEmittedCount');
         receiverStats.bytesReceived = getNumValFromReport(v.values, 'bytesReceived');
         receiverStats.packetsReceived = getNumValFromReport(v.values, 'packetsReceived');
         receiverStats.concealedSamples = getNumValFromReport(v.values, 'concealedSamples');

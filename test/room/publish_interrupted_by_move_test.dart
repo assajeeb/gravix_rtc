@@ -56,7 +56,8 @@ Iterable<lk_rtc.AddTrackRequest> _addTracksOn(FakeSignalServer server, String ho
 
 /// A microphone whose start the test holds: a recorder start, about 0.15 s on a phone.
 class _SlowStartMic extends LocalAudioTrack {
-  _SlowStartMic(this.gate, FakeMediaTrack t) : super(TrackSource.microphone, FakeMediaStream([t]), t, const AudioCaptureOptions());
+  _SlowStartMic(this.gate, FakeMediaTrack t)
+    : super(TrackSource.microphone, FakeMediaStream([t]), t, const AudioCaptureOptions());
   final Future<void> gate;
   @override
   Future<bool> start() async {
@@ -171,7 +172,11 @@ void main() {
     final pub = await publishing;
     expect(await eventually(() => r.connectedRegion == 'sgp1'), isTrue, reason: lines.join('\n'));
     await settle(500);
-    expect(_addTracksOn(server, 'sgp1.gravixcloud.run', lk_models.TrackType.AUDIO), hasLength(1), reason: lines.join('\n'));
+    expect(
+      _addTracksOn(server, 'sgp1.gravixcloud.run', lk_models.TrackType.AUDIO),
+      hasLength(1),
+      reason: lines.join('\n'),
+    );
     expect(lp.getTrackPublicationBySource(TrackSource.microphone), same(pub), reason: lines.join('\n'));
   });
 

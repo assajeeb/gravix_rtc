@@ -48,7 +48,7 @@ import java.util.concurrent.Executors
  *   setMicVolume {volume} / setDucking {on, level} / setLoop {on}
  *   configure {holdOnMute, pauseOnInterruption}
  *   isActive                                  -> Bool
- *   getState -> {active, paused, interrupted, positionMs, durationMs,
+ *   getState -> {active, paused, interrupted, positionMs, positionAgeUs, durationMs,
  *                captureReady, captureLive, captureSampleRate, captureChannels,
  *                installed}
  * Native -> Dart: onCompleted, onError {code, message},
@@ -234,6 +234,8 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
                     "paused" to e.isPaused(),
                     "interrupted" to e.interruptedReason(),
                     "positionMs" to e.positionMs(),
+                    "positionAgeUs" to e.positionAgeUs(),
+                    "outputDelayMs" to e.outputDelayMs(),
                     "durationMs" to e.durationMs(),
                     "captureReady" to e.captureSeen,
                     "captureLive" to e.captureLive(),
