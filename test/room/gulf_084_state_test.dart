@@ -16,6 +16,7 @@ import 'package:gravix_rtc/src/rtc_core/src/core/signal_client.dart';
 import 'package:gravix_rtc/src/rtc_core/src/options.dart';
 import 'package:gravix_rtc/src/rtc_core/src/proto/gravixcloud_models.pb.dart' as lk_models;
 import 'package:gravix_rtc/src/rtc_core/src/proto/gravixcloud_rtc.pb.dart' as lk_rtc;
+import 'package:gravix_rtc/src/rtc_core/src/support/native.dart';
 import 'package:gravix_rtc/src/rtc_core/src/support/region_url_provider.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/audio.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/engine_mic_mute.dart';
@@ -1436,7 +1437,14 @@ void main() {
     test(
       '0.12.1 mic swap of a mic released on mute (music start / stop): the new capture closes once published',
       () async {
-        GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
+        final native = <bool>[];
+        GravixEngineMicMute.debugReset(
+          supported: () => true,
+          setNative: (mute) async {
+            native.add(mute);
+            return true;
+          },
+        );
         addTearDown(GravixEngineMicMute.debugReset);
         GravixMusicVoiceMute.predicate = (_) => true;
         addTearDown(() => GravixMusicVoiceMute.predicate = null);
@@ -1446,6 +1454,57 @@ void main() {
         expect(GravixEngineMicMute.engaged, isFalse, reason: 'no module mute: there is no capture to zero');
         expect(fresh.isActive, isFalse, reason: 'the swap opened a capture for the publish; a muted mic keeps none');
         expect(m.enabled, isFalse);
+        // 0.12.2 (Tuki QA 2026-11-28): WebRTC closes the Android recorder only on a stream mute
+        // CHANGE; published muted, the stream is unmuted and muted again, under the module mute
+        expect(m.enabledLog.length, greaterThanOrEqualTo(2));
+        expect(m.enabledLog.sublist(m.enabledLog.length - 2), [
+          true,
+          false,
+        ], reason: 'no mute change: recorder left open');
+        expect(native, [true, false], reason: 'the toggle runs with the PCM zeroed, then the module mute is let go');
+      },
+    );
+
+    test(
+      '0.12.2 mic swap released on mute: the close waits for the engine start that comes after the publish',
+      () async {
+        GravixEngineMicMute.debugReset(supported: () => true, setNative: (_) async => true);
+        addTearDown(GravixEngineMicMute.debugReset);
+        GravixMusicVoiceMute.predicate = (_) => true;
+        addTearDown(() => GravixMusicVoiceMute.predicate = null);
+        // device 2026-11-28: WebRTC starts recording ~300 ms after the publish returned;
+        // a toggle before that start leaves the recorder open
+        FakeMediaTrack? m;
+        int? logAtStart;
+        final timer = Timer(const Duration(milliseconds: 150), () => logAtStart = m?.enabledLog.length ?? 0);
+        addTearDown(timer.cancel);
+        LocalAudioTrack.gravixRecorderState = () async {
+          final at = logAtStart;
+          final recording = at != null && (m?.enabledLog.length ?? 0) < at + 2;
+          return {'nativeStart': recording, 'clientStart': false, 'thread': recording, 'recording': recording};
+        };
+        addTearDown(() => LocalAudioTrack.gravixRecorderState = Native.recorderNativeState);
+        final (s, _) = await service(muteReleasesMic: true);
+        await s.setMicEnabled(true);
+        await s.setMicEnabled(false);
+        final lp = s.localParticipant!;
+        final track = lp.getTrackPublicationBySource(TrackSource.microphone)!.track as LocalAudioTrack;
+        m = FakeMediaTrack('swap-late');
+        final (fresh, _) = await gravixRepublishMic(
+          lp,
+          track,
+          wanted: const AudioPublishOptions(red: true),
+          fallback: const AudioPublishOptions(),
+          createTrack: (o) async {
+            final t = m!;
+            return LocalAudioTrack(TrackSource.microphone, FakeMediaStream([t], id: 'swap-late-st'), t, o);
+          },
+        ).timeout(const Duration(seconds: 5));
+        expect(fresh!.muted, isTrue);
+        expect(fresh.isActive, isFalse);
+        expect(logAtStart, isNotNull);
+        expect(m.enabledLog.length, greaterThanOrEqualTo(logAtStart! + 2), reason: 'toggled before the engine start');
+        expect((await LocalAudioTrack.gravixRecorderState())!['nativeStart'], isFalse, reason: 'recorder left open');
       },
     );
 

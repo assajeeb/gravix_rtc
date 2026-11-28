@@ -17,6 +17,7 @@
 
 package com.gravitycompile.gravix_cloud.rtc
 
+import com.gravitycompile.gravix_cloud.music.MusicMicRelease
 import com.gravitycompile.gravix_cloud.music.MusicMixerEngine
 import android.annotation.SuppressLint
 import android.content.Context
@@ -357,6 +358,8 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
 
     // before the engine's first start: a refused start must not abort the next one
     GxRecordStartGuard.installOn(audioDeviceModule)
+    // 0.12.2: a fresh capture never starts on a recorder flag left off (MusicMicRelease)
+    MusicMicRelease.restoreNow(audioDeviceModule, "capture start", orphanOnly = true)
     // room music: the mixer hook goes in before the record thread starts
     com.gravitycompile.gravix_cloud.music.MusicMixerPlugin.installIfWanted(audioDeviceModule)
     // noise suppression: on the APM capture post-processing slot, before the
@@ -463,12 +466,44 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
       if (mute) MusicMixerEngine.captureMuted = true
       // the user's mute combined with an automatic other-app mute (both off =
       // exactly the previous setMicrophoneMute(mute))
+      // safety net (0.12.2): a released recorder never outlives the module mute (Dart restores it
+      // itself, in the right order, before it unmutes; this only covers a path that did not)
+      if (!mute) MusicMicRelease.restoreNow(audioDeviceModule, "module unmute")
       captureSwitcher.setUserMute(mute)
       if (!mute) MusicMixerEngine.captureMuted = false
       result.success(true)
     } catch (error: Throwable) {
       Log.w(TAG, "setMicrophoneMute($mute) failed", error)
       result.error("setMicrophoneMute", error.message, null)
+    }
+  }
+
+  // Room music under a mute with the hardware mic closed (0.12.2, MusicMicRelease):
+  // {released: true} -> Bool (refused unless the module mute is on and the music mixer clocks
+  // the recorder); {released: false, waitOpen, timeoutMs} -> Bool (reopened / thread stopped).
+  // Off the main thread: the restore waits for the record thread.
+  private val micReleaseExecutor = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "GxMicRelease").apply { isDaemon = true }
+  }
+
+  private fun handleSetRecorderReleased(call: MethodCall, result: Result) {
+    val audioDeviceModule = flutterWebRTCPlugin?.audioDeviceModule
+    val released = call.argument<Boolean>("released") ?: false
+    val waitOpen = call.argument<Boolean>("waitOpen") ?: false
+    val timeoutMs = (call.argument<Number>("timeoutMs") ?: 1500).toLong()
+    try {
+      micReleaseExecutor.execute {
+        val ok = try {
+          if (released) MusicMicRelease.release(audioDeviceModule)
+          else MusicMicRelease.restore(audioDeviceModule, waitOpen, timeoutMs)
+        } catch (t: Throwable) {
+          Log.w(TAG, "setRecorderReleased($released) failed", t)
+          false
+        }
+        mainHandler.post { result.success(ok) }
+      }
+    } catch (_: RejectedExecutionException) {
+      result.success(false)
     }
   }
 
@@ -675,6 +710,26 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
    */
   private fun ownPlayers(): List<OtherAppAudioPolicy.Player> = listOfNotNull(ownPlayout()) + keepAlive.ownPlayers()
 
+  /**
+   * 0.12.2: WebRTC's recorder state for the muted-publish close (reflection on
+   * webrtc-sdk 150.7871.04's WebRtcAudioRecord). `nativeStart`: the engine asked for
+   * recording (AudioState::AddSendingStream, it comes AFTER the publish returns);
+   * `clientStart`: the app's start; `thread`: the record thread runs; `recording`: the
+   * AudioRecord is RECORDING. Null when unreadable (another webrtc build).
+   */
+  private fun recorderNativeState(): Map<String, Boolean>? = try {
+    val input = webRtcAudioRecord() ?: throw IllegalStateException("no recorder")
+    fun f(name: String) = input.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(input)
+    mapOf(
+      "nativeStart" to (f("nativeCalledStartRecording") as java.util.concurrent.atomic.AtomicBoolean).get(),
+      "clientStart" to (f("clientCalledStartRecording") as java.util.concurrent.atomic.AtomicBoolean).get(),
+      "thread" to (f("audioThread") != null),
+      "recording" to ((f("audioRecord") as? AudioRecord)?.recordingState == AudioRecord.RECORDSTATE_RECORDING),
+    )
+  } catch (_: Throwable) {
+    null
+  }
+
   /** Audio session id of WebRTC's AudioRecord: > 0, 0 = none, -1 = unreadable. */
   private fun recorderSessionId(): Int = try {
     val input = webRtcAudioRecord() ?: return -1
@@ -743,6 +798,18 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
 
       "setMicrophoneMute" -> {
         handleSetMicrophoneMute(call, result)
+      }
+
+      "recorderNativeState" -> {
+        result.success(recorderNativeState())
+      }
+
+      "setRecorderReleased" -> {
+        handleSetRecorderReleased(call, result)
+      }
+
+      "recorderReleaseState" -> {
+        result.success(MusicMicRelease.state(flutterWebRTCPlugin?.audioDeviceModule))
       }
 
       "fxConfigure" -> {
@@ -1016,6 +1083,7 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
     otherAppMonitor = null
     // queued before the executor shuts down: the capture goes back as built
     captureSwitcher.reset()
+    if (isMainEngine) MusicMicRelease.restoreNow(flutterWebRTCPlugin?.audioDeviceModule, "engine detach")
     audioSwitchManager?.dispose()
     audioSwitchManager = null
 

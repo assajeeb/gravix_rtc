@@ -252,8 +252,18 @@ class FakeMediaTrack implements rtc.MediaStreamTrack {
   final String? id;
   @override
   final String? kind;
+  bool _enabled = true;
   @override
-  bool enabled = true;
+  bool get enabled => _enabled;
+  @override
+  set enabled(bool v) {
+    _enabled = v;
+    // what the stream saw before the stop (the native mute toggle is what closes the recorder)
+    if (!stopped) enabledLog.add(v);
+  }
+
+  /// Every `enabled` write before [stop], in order.
+  final enabledLog = <bool>[];
   bool stopped = false;
   @override
   Function()? onEnded;

@@ -105,6 +105,45 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
     // service's default) never takes a mute that keeps the capture: a stopOnMute: false caller
     // (a publish under way, a mic swap) gets a plain disable, and the capture closes once published
     final keepCapture = !stopOnMute && !currentOptions.stopAudioCaptureOnMute;
+    // GRAVIX (0.12.2, owner 2026-11-28): room music playing on a mic whose mute releases the mic:
+    // the voice-only mute below, with the HARDWARE recorder closed. The module zeroes the PCM
+    // first, then the recorder is released while WebRTC's record thread keeps delivering frames
+    // (silence + the music, clocked by the mixer). The publication stays live, not signalled.
+    var releaseEngineAfter = false;
+    if (currentOptions.stopAudioCaptureOnMute &&
+        GravixMusicVoiceMute.releasedMic &&
+        GravixEngineMicMute.supported &&
+        GravixMusicVoiceMute.appliesTo(this)) {
+      final previous = _engineMuteOwner;
+      if (previous != null && !identical(previous, this)) await previous._leaveEngineMute();
+      _engineMuteOwner = this;
+      if (await GravixEngineMicMute.engage()) {
+        if (await GravixEngineMicMute.releaseRecorder()) {
+          _engineMuted = true;
+          _voiceOnlyMuted = true;
+          logger.info(
+            'mic mute: voice-only with the recorder released (room music playing; the publication stays live)',
+          );
+          updateMuted(true, shouldSendSignal: false);
+          return true;
+        }
+        // refused: the 0.12.1 mute (music silenced). The module mute stays on until the track is
+        // disabled below: no voice frame in between
+        logger.warning(
+          'mic mute: recorder release refused; a mute that releases the mic (the music stops for the room)',
+        );
+        releaseEngineAfter = true;
+      } else if (identical(_engineMuteOwner, this)) {
+        _engineMuteOwner = null;
+      }
+    }
+    if (releaseEngineAfter) {
+      final did = await super.mute(stopOnMute: stopOnMute);
+      if (did) await _uplinkPause.pause(sender);
+      if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
+      await GravixEngineMicMute.release();
+      return did;
+    }
     // Room music playing (gravix_rtc 0.4.10): a voice-only mute, whatever
     // stopOnMute says. The module zeroes the voice, the mixer keeps adding the
     // music, and the publication stays live on the wire (the SFU stops
@@ -153,6 +192,16 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
       _voiceOnlyMuted = false;
       _engineMuted = false;
       if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
+      // 0.12.2: a released recorder is reopened first, still under the module mute
+      if (GravixEngineMicMute.recorderReleased && !await GravixEngineMicMute.restoreRecorder(waitOpen: true)) {
+        // the record thread gave up on AudioRecord (and turned the flag off itself): a stream stop
+        // + start, still under the module mute, makes WebRTC open a fresh recorder
+        logger.severe('mic unmute: the recorder could not be reopened; restarting the recording');
+        await disable();
+        if (!await GravixEngineMicMute.reclaimRecorder()) {
+          logger.severe('mic unmute: the record thread did not stop; the microphone may stay silent');
+        }
+      }
       await GravixEngineMicMute.release();
       await enable();
       updateMuted(false, shouldSendSignal: false);
@@ -215,6 +264,63 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
     return true;
   }
 
+  /// 0.12.2: room music starts on a mic muted with its capture RELEASED (a mute that releases the
+  /// mic, no recorder): the mixer needs a running capture, so it comes back under the module mute
+  /// first (not one frame of voice), enabled. [voiceOnly]: the voice-only mute (the room gets the
+  /// music; the caller unmutes the wire and releases the hardware recorder once the music runs).
+  /// Otherwise (rollback, music silenced by the mute): an engine mute, the wire stays muted, and
+  /// [gravixEndMusicCapture] closes the capture when the music ends. False: nothing changed.
+  @internal
+  Future<bool> gravixCaptureForMusic({required bool voiceOnly}) async {
+    if (!muted || isActive || _engineMuted || _voiceOnlyMuted) return false;
+    if (!currentOptions.stopAudioCaptureOnMute || !GravixEngineMicMute.supported || sender == null) return false;
+    final previous = _engineMuteOwner;
+    if (previous != null && !identical(previous, this)) await previous._leaveEngineMute();
+    _engineMuteOwner = this;
+    if (!await GravixEngineMicMute.engage()) {
+      if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
+      return false;
+    }
+    try {
+      await restartTrack();
+      await enable();
+    } catch (e) {
+      logger.warning('mic mute: the capture for the music did not start: $e');
+      await disable();
+      if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
+      await GravixEngineMicMute.release();
+      await gravixCloseMutedCapture();
+      return false;
+    }
+    _engineMuted = true;
+    if (voiceOnly) {
+      await _uplinkPause.resume(sender);
+      _voiceOnlyMuted = true;
+    }
+    logger.info('mic mute: capture back under the module mute for room music (voiceOnly: $voiceOnly)');
+    return true;
+  }
+
+  /// 0.12.2: the music that [gravixCaptureForMusic] started a capture for (rollback, engine mute)
+  /// ended with the mic still muted: the capture closes again, as the mute that releases the mic.
+  /// Also the voice-only released mute that [leaveMusicVoiceMute] left disabled but started: its
+  /// capture closes too (the app's recording start would keep the recorder thread).
+  @internal
+  Future<void> gravixEndMusicCapture() async {
+    if (!muted || _voiceOnlyMuted || !currentOptions.stopAudioCaptureOnMute) return;
+    if (_engineMuted) {
+      if (!identical(_engineMuteOwner, this)) return;
+      await disable(); // the stream mute change: WebRTC stops its recording, still under the module mute
+      _engineMuted = false;
+      _engineMuteOwner = null;
+      await GravixEngineMicMute.release();
+    } else if (!isActive) {
+      return;
+    }
+    await gravixCloseMutedCapture();
+    logger.info('mic mute: music ended under the mute; the capture is released again');
+  }
+
   /// Room music ended while voice-only muted: becomes a normal (module) mute,
   /// uplink capped; the caller sends the mute signal. Returns whether it was
   /// voice-only muted.
@@ -222,6 +328,23 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
   Future<bool> leaveMusicVoiceMute() async {
     if (!_voiceOnlyMuted) return false;
     _voiceOnlyMuted = false;
+    if (GravixEngineMicMute.recorderReleased && identical(_engineMuteOwner, this)) {
+      // 0.12.2: the mute that releases the mic, as without music: the track disabled first (WebRTC
+      // stops its record thread on that stream mute change), then the recorder flag back once
+      // the thread is gone (no mic reopens), then the module mute off. The track stays (disabled,
+      // no recorder): the session's restore (processing, DTX) still applies to it, and the
+      // unmute restarts the capture as after any such mute
+      await disable();
+      _engineMuted = false;
+      _engineMuteOwner = null;
+      if (!await GravixEngineMicMute.restoreRecorder(waitOpen: false)) {
+        logger.warning('music end under a released mute: the record thread was still running');
+      }
+      await GravixEngineMicMute.release();
+      await _uplinkPause.pause(sender);
+      logger.info('mic mute: music ended under a released mute; a mute that releases the mic now');
+      return true;
+    }
     await _uplinkPause.pause(sender);
     return true;
   }
@@ -243,6 +366,8 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
       logger.severe('mic mute: the engine mute was refused on the new session; disabling the track');
       await disable();
       _engineMuted = false;
+      // 0.12.2: a released recorder comes back (once the disable stopped the record thread)
+      await GravixEngineMicMute.restoreRecorder(waitOpen: false);
       if (_voiceOnlyMuted) {
         _voiceOnlyMuted = false;
         // now a plain mute, which the wire has to know
@@ -294,6 +419,85 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
       await gravixReleaseExplicitRecording();
     }
     return did;
+  }
+
+  /// GRAVIX (0.12.2, Tuki QA 2026-11-28): closes the mic of a track that was PUBLISHED while
+  /// already muted (a mic swap on room music start / stop, a muted join mic).
+  ///
+  /// Stopping the track is not enough on Android: WebRTC starts the recorder when the send
+  /// stream is added, muted or not, and stops it only on a mute CHANGE of the streams
+  /// (AudioState::OnMuteStreamChanged). A plain mute is such a change; a track disabled before
+  /// its publish never makes one, and its recorder stayed open (OS mic indicator on) after
+  /// [stop]. So the stream is unmuted and muted again once, with the PCM zeroed in the audio
+  /// device module meanwhile (no voice in that window), then the track stops.
+  ///
+  /// A mute that keeps the capture (engine / voice-only) is left as it is.
+  @internal
+  Future<void> gravixCloseMutedCapture() async {
+    if (!muted || gravixMuteKeepsCapture) return;
+    if (isActive && GravixEngineMicMute.supported) {
+      final engagedHere = !GravixEngineMicMute.engaged && await GravixEngineMicMute.engage();
+      if (GravixEngineMicMute.engaged) {
+        await _closeRecorderUnderEngineMute();
+      } else {
+        logger.warning('mic mute: no engine mute for the recorder close; the recorder may stay open');
+      }
+      if (engagedHere) await GravixEngineMicMute.release();
+    }
+    await stop();
+    if (GravixEngineMicMute.supported) {
+      final gone = await _waitRecorder((s) => s['thread'] == false, const Duration(seconds: 1));
+      if (gone == false) logger.warning('mic mute: the record thread still runs after the close');
+    }
+  }
+
+  /// Reads WebRTC's recorder state (Android). Tests replace it.
+  @visibleForTesting
+  static Future<Map<String, bool>?> Function() gravixRecorderState = Native.recorderNativeState;
+
+  /// Polls [gravixRecorderState] every 20 ms until [ok] holds: true, false at the
+  /// timeout, null when the state is unreadable.
+  static Future<bool?> _waitRecorder(bool Function(Map<String, bool> s) ok, Duration timeout) async {
+    final end = DateTime.now().add(timeout);
+    while (true) {
+      final s = await gravixRecorderState();
+      if (s == null) return null;
+      if (ok(s)) return true;
+      if (!DateTime.now().isBefore(end)) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
+
+  /// The stream mute toggle that makes WebRTC stop its recording (AudioState
+  /// OnMuteStreamChanged), under the engine mute so nothing is heard.
+  ///
+  /// Device 2026-11-28 (Redmi, runs 12/13): WebRTC starts the recording of a
+  /// new send stream ~300 ms AFTER the publish returns (AddSendingStream); a
+  /// toggle before that start changed nothing and the recorder stayed open. So:
+  /// wait for the engine's start (up to 1.5 s), toggle, and check that it
+  /// stopped and stays stopped (250 ms); at most 3 rounds.
+  Future<void> _closeRecorderUnderEngineMute() async {
+    for (var round = 1; round <= 3; round++) {
+      final started = await _waitRecorder((s) => s['nativeStart'] == true, const Duration(milliseconds: 1500));
+      try {
+        await enable();
+      } finally {
+        await disable();
+      }
+      if (started == null) {
+        logger.info('mic mute: recorder of the muted publish closed (toggle; recorder state unreadable)');
+        return;
+      }
+      final stopped = await _waitRecorder((s) => s['nativeStart'] == false, const Duration(seconds: 1));
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      final still = await _waitRecorder((s) => s['nativeStart'] == false, Duration.zero);
+      if (stopped == true && still == true) {
+        logger.info('mic mute: recorder of the muted publish closed (round $round, engine start seen: $started)');
+        return;
+      }
+      logger.warning('mic mute: the engine still records after round $round; retrying');
+    }
+    logger.severe('mic mute: the engine kept the recorder after 3 rounds');
   }
 
   @override

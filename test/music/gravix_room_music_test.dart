@@ -810,9 +810,9 @@ void main() {
       expect(after.voiceOnlyMuted, isFalse, reason: 'no music: a normal mute');
     });
 
-    test('0.12.1: with stopAudioCaptureOnMute a mute releases the mic, music playing or not', () async {
+    test('0.12.1 rollback (continueWhileMicReleased: false): a mute releases the mic, music or not', () async {
       final (room, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
-      final m = music(room);
+      final m = music(room, options: const GravixMusicOptions(continueWhileMicReleased: false));
       await m.start(const GravixMusicSource.file('/a.mp3'));
       await lp.setMicrophoneEnabled(false, audioCaptureOptions: const AudioCaptureOptions());
       await _settle();
@@ -861,6 +861,262 @@ void main() {
       await _settle();
       expect(track.voiceOnlyMuted, isFalse);
       expect(muteSignals(), [('TR_mic', true)]);
+      await m.dispose();
+    });
+  });
+
+  group('music under a released mic (0.12.2)', () {
+    late List<String> order;
+    late _FakeTrack? watched;
+    late bool recorderOk;
+    late bool reopenOk;
+
+    setUp(() {
+      order = <String>[];
+      watched = null;
+      recorderOk = true;
+      reopenOk = true;
+      GravixEngineMicMute.debugReset(
+        supported: () => true,
+        setNative: (mute) async {
+          order.add('mute($mute)');
+          return true;
+        },
+        setRecorder: (released, {bool waitOpen = false}) async {
+          order.add(
+            released
+                ? 'recorder(release, enabled=${watched?.enabled})'
+                : 'recorder(restore, waitOpen=$waitOpen, enabled=${watched?.enabled})',
+          );
+          return released ? recorderOk : (!waitOpen || reopenOk);
+        },
+      );
+    });
+
+    Future<void> setMic(LocalParticipant lp, bool on) async {
+      await lp.setMicrophoneEnabled(on, audioCaptureOptions: const AudioCaptureOptions());
+      await _settle();
+    }
+
+    test('mute: PCM zeroed first, then the recorder released; live publication, no signal, no cap', () async {
+      final (room, lp, track, media, sender) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await setMic(lp, false);
+      expect(order, ['mute(true)', 'recorder(release, enabled=true)'], reason: 'never a recorder out without the mute');
+      expect(track.muted, isTrue);
+      expect(track.voiceOnlyMuted, isTrue);
+      expect(track.wireMuted, isFalse, reason: 'the SFU must keep forwarding the music');
+      expect(track.isActive, isTrue);
+      expect(media.enabled, isTrue, reason: 'WebRTC keeps recording (silence + music)');
+      expect(GravixEngineMicMute.recorderReleased, isTrue);
+      expect(muteSignals(), isEmpty);
+      expect(sender.nativeMaxBitrate, 96000);
+      expect(track.uplinkCapped, isFalse);
+      await m.dispose();
+    });
+
+    test('unmute: the recorder reopens (waited for) before the module mute lifts; no signal', () async {
+      final (room, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await setMic(lp, false);
+      order.clear();
+      await setMic(lp, true);
+      expect(order, ['recorder(restore, waitOpen=true, enabled=true)', 'mute(false)']);
+      expect(track.muted, isFalse);
+      expect(track.voiceOnlyMuted, isFalse);
+      expect(media.enabled, isTrue);
+      expect(GravixEngineMicMute.recorderReleased, isFalse);
+      expect(GravixEngineMicMute.engaged, isFalse);
+      expect(muteSignals(), isEmpty, reason: 'the wire never saw the mute');
+      // and again: each mute during the music releases again
+      order.clear();
+      await setMic(lp, false);
+      expect(order, ['mute(true)', 'recorder(release, enabled=true)']);
+      await m.dispose();
+    });
+
+    test('a failed reopen on unmute: disabled, recorder reclaimed after the thread stops, enabled again', () async {
+      final (room, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await setMic(lp, false);
+      order.clear();
+      reopenOk = false;
+      await setMic(lp, true);
+      expect(order, [
+        'recorder(restore, waitOpen=true, enabled=true)',
+        'recorder(restore, waitOpen=false, enabled=false)',
+        'mute(false)',
+      ]);
+      expect(media.enabled, isTrue, reason: 'enabled again: WebRTC starts a fresh recorder');
+      expect(track.muted, isFalse);
+      expect(GravixEngineMicMute.recorderReleased, isFalse);
+      expect(GravixEngineMicMute.engaged, isFalse);
+      expect(muteSignals(), isEmpty);
+      await m.dispose();
+    });
+
+    test(
+      'music ends under the mute: disabled first, recorder back after the thread stops, then a normal mute',
+      () async {
+        final (room, lp, track, media, sender) = await roomWithMic(stopAudioCaptureOnMute: true);
+        watched = media;
+        final m = music(room);
+        await m.start(const GravixMusicSource.file('/a.mp3'));
+        await setMic(lp, false);
+        order.clear();
+        await m.stop();
+        await _settle();
+        // then the leftover capture closes (its stream mute toggle under the module mute)
+        expect(order, ['recorder(restore, waitOpen=false, enabled=false)', 'mute(false)', 'mute(true)', 'mute(false)']);
+        expect(GravixEngineMicMute.recorderReleased, isFalse);
+        expect(GravixEngineMicMute.engaged, isFalse);
+        expect(media.enabled, isFalse);
+        expect(track.isActive, isFalse, reason: 'the started capture would keep the recorder thread');
+        expect(track.muted, isTrue);
+        expect(track.voiceOnlyMuted, isFalse);
+        expect(track.wireMuted, isTrue);
+        expect(track.gravixMuteKeepsCapture, isFalse);
+        expect(muteSignals(), [('TR_mic', true)]);
+        expect(sender.nativeMaxBitrate, 6000, reason: 'the muted cap, as for any mute');
+        await m.dispose();
+      },
+    );
+
+    test('a refused release is the 0.12.1 mute: track disabled BEFORE the module mute lifts', () async {
+      final (room, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      recorderOk = false;
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await setMic(lp, false);
+      expect(order, ['mute(true)', 'recorder(release, enabled=true)', 'mute(false)']);
+      expect(media.enabled, isFalse);
+      expect(track.isActive, isFalse, reason: 'the capture is released');
+      expect(track.voiceOnlyMuted, isFalse);
+      expect(track.wireMuted, isTrue);
+      expect(GravixEngineMicMute.recorderReleased, isFalse);
+      expect(GravixEngineMicMute.engaged, isFalse);
+      expect(muteSignals(), [('TR_mic', true)]);
+      await m.dispose();
+    });
+
+    // the capture restart of a released mic: flutter_webrtc's getUserMedia, faked
+    void micCaptureMocks() {
+      final mm = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const ch = MethodChannel('FlutterWebRTC.Method');
+      mm.setMockMethodCallHandler(ch, (call) async {
+        if (call.method == 'getUserMedia') {
+          return <String, dynamic>{
+            'streamId': 'mic-stream-2',
+            'audioTracks': <dynamic>[
+              <String, dynamic>{'id': 'mic-2', 'label': 'mic', 'kind': 'audio', 'enabled': true},
+            ],
+            'videoTracks': <dynamic>[],
+          };
+        }
+        return null;
+      });
+      addTearDown(() => mm.setMockMethodCallHandler(ch, null));
+    }
+
+    test('music started while muted: capture back under the module mute, recorder released, wire unmuted', () async {
+      micCaptureMocks();
+      final (room, lp, track, _, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      await setMic(lp, false);
+      expect(track.isActive, isFalse, reason: 'released by the mute');
+      order.clear();
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await _settle();
+      expect(order.first, 'mute(true)', reason: 'the PCM is zeroed before the capture comes back');
+      expect(order.where((o) => o.startsWith('recorder(release')), hasLength(1));
+      expect(track.muted, isTrue);
+      expect(track.voiceOnlyMuted, isTrue);
+      expect(GravixEngineMicMute.recorderReleased, isTrue);
+      expect(muteSignals().last, ('TR_mic', false), reason: 'the SFU must forward the music');
+      expect((native.last('start').arguments as Map)['holdOnMute'], false);
+      order.clear();
+      await m.stop();
+      await _settle();
+      expect(order.take(2), ['recorder(restore, waitOpen=false, enabled=null)', 'mute(false)']);
+      expect(track.muted, isTrue);
+      expect(GravixEngineMicMute.engaged, isFalse);
+      expect(GravixEngineMicMute.recorderReleased, isFalse);
+      expect(muteSignals().last.$2, isTrue);
+      final live = lp.getTrackPublicationBySource(TrackSource.microphone)?.track;
+      expect(live?.isActive, isFalse, reason: 'no capture after the music under the mute');
+      await m.dispose();
+    });
+
+    test('rollback: music started while muted is held; the wire stays muted; its end closes the capture', () async {
+      micCaptureMocks();
+      final (room, lp, track, _, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      await setMic(lp, false);
+      order.clear();
+      final signals = muteSignals().length;
+      final m = music(room, options: const GravixMusicOptions(continueWhileMicReleased: false));
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await _settle();
+      expect(order, ['mute(true)'], reason: 'voice zeroed, no recorder release');
+      expect(track.isActive, isTrue, reason: 'the mixer needs a capture');
+      expect(track.voiceOnlyMuted, isFalse);
+      expect(track.wireMuted, isTrue);
+      expect(muteSignals(), hasLength(signals), reason: 'the room still sees the mute');
+      expect((native.last('start').arguments as Map)['holdOnMute'], true, reason: 'the mute silences the music');
+      order.clear();
+      await m.stop();
+      await _settle();
+      // then the DTX republish's fresh muted mic is closed under its own module mute toggle
+      expect(order.first, 'mute(false)');
+      expect(track.isActive, isFalse, reason: 'the capture is released again');
+      final live = lp.getTrackPublicationBySource(TrackSource.microphone)?.track;
+      expect(live?.isActive, isFalse);
+      expect(track.muted, isTrue);
+      expect(GravixEngineMicMute.engaged, isFalse);
+      await m.dispose();
+    });
+
+    test('no music: a normal released mute, the recorder is never touched', () async {
+      final (_, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      await setMic(lp, false);
+      expect(order, isEmpty);
+      expect(track.isActive, isFalse);
+      expect(muteSignals(), [('TR_mic', true)]);
+    });
+
+    test('room disconnect under the released mute gives the recorder back', () async {
+      final (room, lp, _, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await setMic(lp, false);
+      room.events.emit(RoomDisconnectedEvent());
+      await _settle(5);
+      expect(m.state.value.status, GravixMusicStatus.idle);
+      expect(GravixEngineMicMute.recorderReleased, isFalse, reason: 'the next room must not start without a mic');
+      expect(order.last, 'mute(false)');
+      expect(order, contains('recorder(restore, waitOpen=false, enabled=false)'));
+      expect(GravixMusicVoiceMute.releasedMic, isFalse);
+      await m.dispose();
+    });
+
+    test('a stopped track (leave) releases the module mute and the recorder with it', () async {
+      final (room, lp, track, media, _) = await roomWithMic(stopAudioCaptureOnMute: true);
+      watched = media;
+      final m = music(room);
+      await m.start(const GravixMusicSource.file('/a.mp3'));
+      await setMic(lp, false);
+      order.clear();
+      await track.stop();
+      expect(order, ['recorder(restore, waitOpen=false, enabled=false)', 'mute(false)']);
+      expect(GravixEngineMicMute.recorderReleased, isFalse);
       await m.dispose();
     });
   });

@@ -156,6 +156,43 @@ class Native {
     }
   }
 
+  /// 0.12.2 (Android): WebRTC's recorder state, see GravixClientPlugin.recorderNativeState
+  /// (`nativeStart`, `clientStart`, `thread`, `recording`). Null when unreadable.
+  @internal
+  static Future<Map<String, bool>?> recorderNativeState() async {
+    try {
+      final m = await channel.invokeMethod<Map<Object?, Object?>>('recorderNativeState');
+      return m?.map((k, v) => MapEntry(k.toString(), v == true));
+    } on PlatformException catch (error) {
+      logger.warning('recorderNativeState did throw ${error.code}: ${error.message}');
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// GRAVIX (0.12.2): releases ([released] true) or gives back the Android hardware recorder
+  /// while the record thread keeps delivering frames (room music under a mute; see
+  /// `MusicMicRelease.kt`). Giving it back: [waitOpen] waits for the reopened recorder (unmute),
+  /// otherwise for WebRTC to stop the record thread first. False when refused / failed / no
+  /// native side.
+  @internal
+  static Future<bool> setRecorderReleased(bool released, {bool waitOpen = false, int timeoutMs = 1500}) async {
+    try {
+      final ok = await channel.invokeMethod<bool>('setRecorderReleased', <String, dynamic>{
+        'released': released,
+        'waitOpen': waitOpen,
+        'timeoutMs': timeoutMs,
+      });
+      return ok == true;
+    } on PlatformException catch (error) {
+      logger.warning('setRecorderReleased($released) did throw ${error.code}: ${error.message}');
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   /// Stops recording that was explicitly started through [startLocalRecording].
   @internal
   static Future<void> stopLocalRecording() async {

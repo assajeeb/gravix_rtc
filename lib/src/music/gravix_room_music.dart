@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import '../rtc_core/gravix_client.dart';
 import '../rtc_core/src/core/signal_client.dart' show SignalClientRequests;
 import '../rtc_core/src/track/local/mic_uplink_pause.dart' show MicUplinkPause;
+import '../rtc_core/src/track/local/engine_mic_mute.dart';
 import '../rtc_core/src/track/local/mic_republish.dart';
 import '../rtc_core/src/track/local/music_voice_mute.dart';
 import 'gravix_music_channel.dart';
@@ -110,6 +111,7 @@ class GravixMusicOptions {
     this.monitor = true,
     this.musicMaxBitrate = 96000,
     this.continueWhileMicMuted = true,
+    this.continueWhileMicReleased = true,
     this.pauseOnInterruption = true,
     this.disableDtxWhileMusic = true,
     this.relaxVoiceProcessing = true,
@@ -143,6 +145,14 @@ class GravixMusicOptions {
   /// While music plays, a mic mute removes only the voice and the music keeps
   /// reaching the room (Android). False: a mute silences voice and music.
   final bool continueWhileMicMuted;
+
+  /// 0.12.2 (Android): with [continueWhileMicMuted] on a microphone whose mute releases the mic
+  /// (`GravixRoomService.muteReleasesMic`, the default), a mute while music plays keeps the music
+  /// going for the room with the HARDWARE microphone closed (no recording, OS mic indicator off):
+  /// WebRTC's record thread carries silence + the music, the publication stays live (not
+  /// signalled muted). Unmute reopens the microphone; the music ending under the mute makes it a
+  /// normal mute. False is the rollback to 0.12.1: such a mute silences voice and music.
+  final bool continueWhileMicReleased;
 
   /// Pause on a phone call or an audio-focus loss; a transient interruption
   /// resumes by itself (Android).
@@ -697,6 +707,21 @@ class GravixRoomMusic {
         throw GravixMusicException(GravixMusicErrorCode.openFailed, 'no such file: $path');
       }
       await _beginSession(pub, track);
+      // 0.12.2: a mic muted with its capture released has no capture for the mixer: it comes back
+      // under the module mute (voice zeroed); the recorder is released again once the music runs
+      final voiceOnly = options.continueWhileMicMuted && options.continueWhileMicReleased;
+      _capturedForMusic = false;
+      final st = _sessionTrack;
+      if (_android && st != null && st.muted && !st.isActive && st.currentOptions.stopAudioCaptureOnMute) {
+        _capturedForMusic = await st.gravixCaptureForMusic(voiceOnly: voiceOnly);
+        if (_capturedForMusic && voiceOnly) {
+          final now = _room?.localParticipant?.getTrackPublicationBySource(TrackSource.microphone);
+          if (now != null && identical(now.track, st)) _sendMute(now.sid, false);
+          debugPrint('room music: started while muted; voice stays muted, music goes out');
+        } else if (_capturedForMusic) {
+          debugPrint('room music: started while muted; held until the unmute (continueWhileMicReleased: false)');
+        }
+      }
       final installed = await _invoke<bool>('install') ?? false;
       if (!installed) {
         throw const GravixMusicException(
@@ -714,7 +739,7 @@ class GravixRoomMusic {
         'micVolume': _state.value.micVolume,
         'ducking': _state.value.ducking,
         'duckLevel': options.duckLevel,
-        'holdOnMute': !options.continueWhileMicMuted,
+        'holdOnMute': !options.continueWhileMicMuted || (_capturedForMusic && !voiceOnly),
         'pauseOnInterruption': options.pauseOnInterruption,
         'postMix': options.postEffectMix,
       });
@@ -726,6 +751,13 @@ class GravixRoomMusic {
         ),
       );
       _startPolling();
+      final held = _sessionTrack;
+      if (_capturedForMusic && voiceOnly && held != null && held.muted && held.voiceOnlyMuted) {
+        // the mixer runs now (the clock of the released path): the hardware recorder closes
+        if (!await GravixEngineMicMute.releaseRecorder()) {
+          debugPrint('room music: started while muted; the recorder release was refused (mic open, voice zeroed)');
+        }
+      }
     } on GravixMusicException catch (e) {
       await _abortStart();
       throw _raise(e);
@@ -806,14 +838,22 @@ class GravixRoomMusic {
     _sessionTrack = track;
     // GRAVIX (0.12.1): a mic whose mute releases the capture (the room service's default) has no
     // capture to carry music while muted: a mute silences voice and music
-    if (options.continueWhileMicMuted && _android && !track.currentOptions.stopAudioCaptureOnMute) {
+    // GRAVIX (0.12.2): ... unless continueWhileMicReleased: the voice-only mute then closes the
+    // hardware recorder instead of keeping it (LocalAudioTrack.mute)
+    final keepsCapture = !track.currentOptions.stopAudioCaptureOnMute;
+    final releasedMic = options.continueWhileMicReleased;
+    if (options.continueWhileMicMuted && _android && (keepsCapture || releasedMic)) {
       // Any local microphone track while the session runs: the app (or a
       // republish) may replace the track object in the middle of a session.
       bool p(Object t) => _sessionTrack != null && t is LocalAudioTrack && t.source == TrackSource.microphone;
       _voicePredicate = p;
       GravixMusicVoiceMute.predicate = p;
-      debugPrint('room music: voice-only mute armed (a mic mute keeps the music)');
-      if (track.muted && await track.enterMusicVoiceMute()) {
+      GravixMusicVoiceMute.releasedMic = releasedMic;
+      debugPrint(
+        'room music: voice-only mute armed (a mic mute keeps the music${keepsCapture ? '' : ', recorder released'})',
+      );
+      // (a mic already muted with its capture released stays as it is: music start while muted)
+      if (keepsCapture && track.muted && await track.enterMusicVoiceMute()) {
         debugPrint('room music: mic was muted; voice stays muted, music goes out');
         _sendMute(pub.sid, false);
       }
@@ -936,7 +976,10 @@ class GravixRoomMusic {
     final track = live is LocalAudioTrack ? live : _sessionTrack;
     final sessionTrack = _sessionTrack;
     _sessionTrack = null;
-    if (identical(GravixMusicVoiceMute.predicate, _voicePredicate)) GravixMusicVoiceMute.predicate = null;
+    if (identical(GravixMusicVoiceMute.predicate, _voicePredicate)) {
+      GravixMusicVoiceMute.predicate = null;
+      GravixMusicVoiceMute.releasedMic = false;
+    }
     _voicePredicate = null;
     _stopPolling();
     final dtxSwapped = _dtxSwapped;
@@ -958,6 +1001,7 @@ class GravixRoomMusic {
       _bitrateApplied = false;
       await track.leaveMusicVoiceMute();
       if (sessionTrack != null && !identical(sessionTrack, track)) await sessionTrack.leaveMusicVoiceMute();
+      await track.gravixEndMusicCapture();
       return;
     }
     // bitrate first: the mute cap below remembers the rate it replaces
@@ -967,10 +1011,14 @@ class GravixRoomMusic {
       debugPrint('room music: ended while muted -> a normal mute now');
     }
     if (processingBefore != null) await _setProcessing(track, processingBefore);
+    await track.gravixEndMusicCapture();
     if (dtxSwapped) await _republish(track, dtx: true);
   }
 
   AudioProcessingOptions? _processingBefore;
+
+  /// 0.12.2: this start brought a released muted mic's capture back (see gravixCaptureForMusic).
+  bool _capturedForMusic = false;
 
   /// Software noise suppression and AGC run AFTER the mixer (WebRTC's APM is
   /// native, the mix happens in the Java capture callback): they flatten a

@@ -251,7 +251,14 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       await track.mute(stopOnMute: release);
     } else {
       await track.disable(); // muted before it was started: a start leaves it enabled
-      if (release && !track.gravixMuteKeepsCapture) await track.stop();
+      if (release && !track.gravixMuteKeepsCapture) {
+        // 0.12.2: published muted, a stop alone left the Android recorder open
+        if (track is LocalAudioTrack) {
+          await track.gravixCloseMutedCapture();
+        } else {
+          await track.stop();
+        }
+      }
     }
   }
 
@@ -1318,6 +1325,15 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     if (pending != null) await _gravixDropPending(pending, notify: true);
   }
 
+  /// 0.12.2: a mic republished muted with its capture still running (a mute that
+  /// releases the mic): WebRTC opens the recorder for the new send stream even
+  /// though it is muted, so it is closed once the publish landed.
+  Future<void> _gravixCloseRepublishedMutedMic(LocalTrack track) async {
+    if (track is! LocalAudioTrack || !track.muted || !track.isActive || track.gravixMuteKeepsCapture) return;
+    if (!track.currentOptions.stopAudioCaptureOnMute) return;
+    await track.gravixCloseMutedCapture();
+  }
+
   /// One track's republish: the publish queue, then the mute state as it is by then.
   Future<void> _gravixRepublishOne(LocalTrackPublication pub, LocalTrack track, int restartGen) async {
     final detachStopped = room.roomOptions.recovery.republishStoppedTracksMuted;
@@ -1326,7 +1342,15 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       final muting = _gravixPendingMutes[track];
       if (muting != null) await muting;
       // an engine or voice-only mute lives on its capture: its unmute restarts nothing
-      if (_gravixStopWhenLanded.remove(track) && track.muted && !track.gravixMuteKeepsCapture) await track.stop();
+      if (_gravixStopWhenLanded.remove(track) && track.muted && !track.gravixMuteKeepsCapture) {
+        if (track is LocalAudioTrack) {
+          await track.gravixCloseMutedCapture();
+        } else {
+          await track.stop();
+        }
+      } else {
+        await _gravixCloseRepublishedMutedMic(track);
+      }
     }
 
     try {
@@ -1461,6 +1485,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
             await _publishRunners.forSource(track.source).run(() => _publishAudioTrack(track, gravixDetached: true));
           } else {
             await publishAudioTrack(track);
+            await _gravixCloseRepublishedMutedMic(track);
           }
         } else if (track is LocalVideoTrack) {
           // a full reconnect replaced the peer connection, so any simulcast

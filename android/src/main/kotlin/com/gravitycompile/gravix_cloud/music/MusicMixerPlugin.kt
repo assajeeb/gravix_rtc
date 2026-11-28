@@ -249,6 +249,9 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
                     "mixCaptureGaps" to e.router.captureGaps,
                     "mixDelaySamples" to e.router.delaySamples,
                     "mixRetimes" to e.router.retimes,
+                    // 0.12.2 music under a released mic (MusicMicRelease): device checks
+                    "micReleased" to MusicMicRelease.released,
+                    "silentFrames" to e.silentFrames,
                 ))
                 else -> r.notImplemented()
             }

@@ -445,8 +445,10 @@ class GravixRoomService implements GravixAudioHost {
   ///
   /// True: the recorder is released on mute (the OS microphone indicator goes
   /// off) and reopened on unmute, about 100-300 ms. Nothing can reach the room
-  /// while muted. While room music plays, a mute silences the voice and the
-  /// music.
+  /// while muted. While room music plays (Android, 0.12.2) the music keeps
+  /// going for the room with the hardware microphone closed
+  /// ([GravixMusicOptions.continueWhileMicReleased]; false there silences the
+  /// voice and the music, as in 0.12.1).
   ///
   /// False is the 0.12.0 behaviour and the rollback: the capture keeps running
   /// and the audio device module zeroes the voice (Android), so unmute is

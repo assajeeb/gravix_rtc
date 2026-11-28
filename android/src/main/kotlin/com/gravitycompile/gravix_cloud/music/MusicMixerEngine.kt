@@ -410,7 +410,45 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
                 Log.e(TAG, "mix failed, passing the capture through", e)
             }
             captureTimeNs
+        } finally {
+            // bytesRead == 0 only comes from the record thread's no-AudioRecord path
+            // (WebRtcAudioRecord$AudioRecordThread.run 656-684, see MusicMicRelease): nothing
+            // blocks there, so this callback is its clock. Keyed on bytesRead alone, never on a
+            // session or mute flag: the thread must not free-run whatever state we are in.
+            if (bytesRead == 0) pace(buffer.capacity(), channelCount, sampleRate) else nextSilentFrameNs = 0
         }
+    }
+
+    // ---- silent-path clock (record thread only) ----
+
+    private var nextSilentFrameNs = 0L
+
+    /** Frames delivered through the no-AudioRecord path (diagnostics, getState). */
+    @Volatile var silentFrames: Long = 0; private set
+
+    /**
+     * Holds the record thread to real time on the no-AudioRecord path: absolute deadlines one
+     * buffer (10 ms) apart, re-synced when far behind (a GC pause) or ahead.
+     */
+    private fun pace(capacityBytes: Int, channelCount: Int, sampleRate: Int) {
+        val frames = capacityBytes / 2 / channelCount.coerceAtLeast(1)
+        val frameNs = if (sampleRate > 0 && frames > 0) frames * 1_000_000_000L / sampleRate else 10_000_000L
+        val now = System.nanoTime()
+        if (nextSilentFrameNs == 0L || now - nextSilentFrameNs > 10 * frameNs || nextSilentFrameNs - now > 2 * frameNs) {
+            nextSilentFrameNs = now
+        }
+        val wait = nextSilentFrameNs - now
+        if (wait > 0) java.util.concurrent.locks.LockSupport.parkNanos(wait)
+        nextSilentFrameNs += frameNs
+        silentFrames++
+    }
+
+    /** Zeroes the whole buffer with absolute puts (position untouched, no allocation). */
+    private fun zero(buffer: ByteBuffer) {
+        val n = buffer.capacity()
+        var i = 0
+        while (i + 8 <= n) { buffer.putLong(i, 0L); i += 8 }
+        while (i < n) { buffer.put(i, 0); i++ }
     }
 
     private fun mixInto(
@@ -422,6 +460,9 @@ object MusicMixerEngine : JavaAudioDeviceModule.AudioBufferCallback {
         captureTimeNs: Long,
     ): Long {
         var ts = captureTimeNs
+        // HARD RULE (0.12.2): while the module mute is on no voice sample reaches the mix, whatever
+        // the record thread did (WebRtcAudioRecord zeroes only full reads, run() 518-571)
+        if (captureMuted) zero(buffer)
         downstream?.let { d ->
             ts = try { d.onBuffer(buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs) }
             catch (e: Throwable) { captureTimeNs }

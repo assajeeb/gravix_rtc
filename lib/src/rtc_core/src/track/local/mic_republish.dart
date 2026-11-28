@@ -144,20 +144,29 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
   for (var attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) await Future<void>.delayed(retryDelay * attempt);
     if (!wantedNow()) break;
-    if (local.getTrackPublicationBySource(TrackSource.microphone) != null) break;
+    final already = local.getTrackPublicationBySource(TrackSource.microphone);
+    // 0.12.2: an attempt that failed after its publish landed: that publication is this track's
+    if (already != null && identical(already.track, fresh)) return (fresh, false);
+    if (already != null) break;
     final options = attempt == 0 ? wanted : fallback;
     try {
       await applyWanted(fresh);
       await doPublish(fresh, options);
       await applyWanted(fresh); // the newest call decides, both ways
-      // GRAVIX (0.12.1): a mute that releases the mic: the publish needed a capture, a muted mic
-      // keeps none (the unmute restarts it on this sender)
-      if (fresh.muted && !fresh.gravixMuteKeepsCapture && fresh.currentOptions.stopAudioCaptureOnMute) {
-        await fresh.stop();
-      }
     } catch (e) {
       debugPrint('mic republish (attempt ${attempt + 1}) failed: $e');
       continue;
+    }
+    // GRAVIX (0.12.1): a mute that releases the mic: the publish needed a capture, a muted mic
+    // keeps none (the unmute restarts it on this sender). 0.12.2: a stop alone left the Android
+    // recorder open, see gravixCloseMutedCapture. Outside the try: a failed close must not
+    // retry a publish that landed.
+    if (fresh.muted && !fresh.gravixMuteKeepsCapture && fresh.currentOptions.stopAudioCaptureOnMute) {
+      try {
+        await fresh.gravixCloseMutedCapture();
+      } catch (e) {
+        debugPrint('mic republish: closing the muted capture failed: $e');
+      }
     }
     if (!wantedNow()) {
       // published while the leave ran: the leave's unpublish may already be

@@ -25,6 +25,14 @@ class GravixMusicVoiceMute {
   @internal
   static bool Function(Object track)? get predicate => _predicate;
 
+  /// GRAVIX (0.12.2): a track whose mute releases the mic (`stopAudioCaptureOnMute`) may take the
+  /// voice-only mute too, with the hardware recorder closed (`GravixEngineMicMute.releaseRecorder`):
+  /// set by GravixRoomMusic from `GravixMusicOptions.continueWhileMicReleased`.
+  static bool releasedMic = false;
+
   @visibleForTesting
-  static void debugReset() => _predicate = null;
+  static void debugReset() {
+    _predicate = null;
+    releasedMic = false;
+  }
 }

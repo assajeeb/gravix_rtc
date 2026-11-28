@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.12.2 — 2026-11-28
+
+Mute closes the microphone on Android even when the mic is republished while muted, and on
+Android a song keeps playing for the room while the singer is muted.
+
+### Fixed
+- **The mic stayed open behind a mute (Android).** A mic published while muted (room music
+  started or stopped while muted, the DTX swap) kept the OS recorder open: WebRTC starts the
+  recording of a new send stream about 300 ms after the publish returns, after our close. The
+  close now waits for that start, closes the recorder and checks it stays closed. The same close
+  runs on the rejoin republish paths. Checked at the OS level (`dumpsys media.audio_policy`,
+  appops) on a Redmi and an Infinix.
+
+### Changed
+- **Music under a mute (Android).** A mute while room music plays silences only the voice: the
+  song keeps playing for the room, the hardware recorder is closed (OS mic indicator off), and
+  the publication stays live. Music started while already muted works the same way (the mic
+  opens for under a second with the voice zeroed so the music can start, then closes).
+  Listeners see the host as speaking while the song plays.
+- New `GravixMusicOptions.continueWhileMicReleased` (default `true`). `false` is the 0.12.1
+  behaviour: a mute silences voice and music; music started while muted is held until the
+  unmute, with the capture kept under the module mute until the music ends.
+- iOS is unchanged: a mute silences voice and music.
+
 ## 0.12.1 — 2026-11-27
 
 Mute now turns the microphone off.

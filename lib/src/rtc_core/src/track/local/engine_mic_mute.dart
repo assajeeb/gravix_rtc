@@ -31,6 +31,10 @@ class GravixEngineMicMute {
 
   static bool Function() _supported = _defaultSupported;
   static Future<bool> Function(bool mute) _setNative = Native.setMicrophoneMute;
+  static Future<bool> Function(bool released, {bool waitOpen}) _setRecorderNative = _defaultSetRecorder;
+
+  static Future<bool> _defaultSetRecorder(bool released, {bool waitOpen = false}) =>
+      Native.setRecorderReleased(released, waitOpen: waitOpen);
 
   static bool _defaultSupported() => lkPlatformIs(PlatformType.android) && !lkPlatformIsTest();
 
@@ -60,8 +64,63 @@ class GravixEngineMicMute {
     return ok;
   }
 
-  /// Releases the module mute if engaged. Never throws.
+  /// The hardware recorder is closed under the engaged mute (0.12.2, room music under a mute
+  /// that releases the mic): the record thread delivers silence, the music mixer adds the music
+  /// and clocks it. Only while [engaged].
+  static bool get recorderReleased => _recorderReleased;
+  static bool _recorderReleased = false;
+
+  /// Closes the hardware recorder while the record thread keeps delivering frames. Needs the
+  /// module mute ([engage]) first: it stays on for the whole release. False (nothing changed)
+  /// when the native side refuses (no music mixer clocking the recorder, ...).
+  static Future<bool> releaseRecorder() async {
+    if (!_engaged || !_supported()) return false;
+    if (_recorderReleased) return true;
+    bool ok;
+    try {
+      ok = await _setRecorderNative(true);
+    } catch (e) {
+      logger.warning('recorder release failed: $e');
+      ok = false;
+    }
+    _recorderReleased = ok;
+    return ok;
+  }
+
+  /// Gives the recorder back. [waitOpen] (an unmute): returns once the reopened recorder
+  /// records, false when it could not be reopened. Otherwise (the track was disabled first):
+  /// waits for WebRTC to stop the record thread before the flag goes back, so no mic reopens;
+  /// false when the thread was still running. True when nothing was released. Never throws.
+  static Future<bool> restoreRecorder({required bool waitOpen}) async {
+    if (!_recorderReleased) return true;
+    _recorderReleased = false;
+    try {
+      return await _setRecorderNative(false, waitOpen: waitOpen);
+    } catch (e) {
+      logger.severe('recorder restore failed: $e');
+      return false;
+    }
+  }
+
+  /// After a failed reopen (the record thread fell back to no AudioRecord by itself): waits for
+  /// the record thread to stop (the caller disabled the track) and puts the recorder flag back,
+  /// so the next recording start opens a real microphone. Never throws.
+  static Future<bool> reclaimRecorder() async {
+    _recorderReleased = false;
+    try {
+      return await _setRecorderNative(false, waitOpen: false);
+    } catch (e) {
+      logger.severe('recorder reclaim failed: $e');
+      return false;
+    }
+  }
+
+  /// Releases the module mute if engaged. Never throws. A released recorder is given back first
+  /// (after the record thread stopped): the module mute is the voice barrier while it is out.
   static Future<void> release() async {
+    if (_recorderReleased && !await restoreRecorder(waitOpen: false)) {
+      logger.warning('engine mute release: the record thread was still running when the recorder came back');
+    }
     if (!_engaged) return;
     _engaged = false;
     owner = null;
@@ -75,10 +134,16 @@ class GravixEngineMicMute {
   }
 
   @visibleForTesting
-  static void debugReset({bool Function()? supported, Future<bool> Function(bool mute)? setNative}) {
+  static void debugReset({
+    bool Function()? supported,
+    Future<bool> Function(bool mute)? setNative,
+    Future<bool> Function(bool released, {bool waitOpen})? setRecorder,
+  }) {
     _supported = supported ?? _defaultSupported;
     _setNative = setNative ?? Native.setMicrophoneMute;
+    _setRecorderNative = setRecorder ?? _defaultSetRecorder;
     _engaged = false;
+    _recorderReleased = false;
     owner = null;
   }
 }

@@ -21,11 +21,16 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gravix_rtc/gravix_rtc.dart';
+// ignore: implementation_imports
+import 'package:gravix_rtc/src/rtc_core/src/support/native.dart' show Native;
 import 'package:integration_test/integration_test.dart';
 
 const _url = String.fromEnvironment('GX_URL');
 const _token = String.fromEnvironment('GX_TOKEN');
 const _releases = bool.fromEnvironment('MRELEASE', defaultValue: true);
+// 0.12.2: a mute during music keeps the music for the room, recorder closed
+// (GravixMusicOptions.continueWhileMicReleased); false = the 0.12.1 run
+const _musicReleased = bool.fromEnvironment('MMUSICREL', defaultValue: true);
 
 /// [secs] s of a 440 Hz tone at -12 dBFS, 48 kHz mono.
 Future<String> _toneWav(int secs) async {
@@ -75,7 +80,10 @@ void main() {
 
     final svc = GravixRoomService(
       muteReleasesMic: _releases,
-      roomMusic: GravixRoomMusic(null, options: const GravixMusicOptions(monitor: false)),
+      roomMusic: GravixRoomMusic(
+        null,
+        options: const GravixMusicOptions(monitor: false, continueWhileMicReleased: _musicReleased),
+      ),
     );
     final ok = await svc.connect(url: _url, token: _token, publishMic: true, media: GravixRoomMedia.audio);
     expect(ok, isTrue, reason: 'join failed');
@@ -98,9 +106,12 @@ void main() {
         // the SFU's speaker update lags up to ~1 s (longer with music): skip 2 samples
         if (lp.isSpeaking && samples > 2) speaking++;
         if (t?.isActive ?? false) captureOn++;
+        // ignore: invalid_use_of_internal_member
+        final rec = await Native.recorderNativeState();
         log(
           '$name speaking=${lp.isSpeaking} level=${lp.audioLevel.toStringAsFixed(3)} '
-          'muted=${svc.isMicMuted.value} capture=${t?.isActive} trackMuted=${t?.muted}',
+          'muted=${svc.isMicMuted.value} capture=${t?.isActive} trackMuted=${t?.muted} '
+          'rec=${rec == null ? '?' : rec.entries.where((e) => e.value).map((e) => e.key).join('+')}',
         );
       }
       results[name] = (speaking: speaking, samples: samples, captureOn: captureOn);
@@ -139,15 +150,28 @@ void main() {
     log('summary release=$_releases ${results.keys.map((k) => '$k=${r(k)}').join(' ')}');
     // what the room received while muted: the speaking flag is the server's
     // (the first 1 s of each phase is not counted, see phase())
+    // 0.12.2: with the music kept under the mute (D, F) the room hears the song (the SFU's
+    // speaker flag is the music then); the recorder being closed is the OS check of
+    // run_redmi.sh (dumpsys inputs / appops), the voice-silence proof
+    // (Android only: iOS has no voice-only mute, a mute silences the music there)
+    final musicKept = _releases && _musicReleased && Platform.isAndroid;
     for (final k in [
       'B_muted',
       'C_after_toggles_muted',
-      'D_music_started_while_muted',
-      'F_muted_during_music',
+      if (!musicKept) 'D_music_started_while_muted',
+      if (!musicKept) 'F_muted_during_music',
       'G_music_stopped_muted',
     ]) {
       expect(results[k]!.speaking, lessThanOrEqualTo(1), reason: '$k: the room heard the muted mic');
-      if (_releases) expect(results[k]!.captureOn, 0, reason: '$k: the capture runs while muted');
+      // (rollback: music started while muted keeps a capture under the module mute, voice zeroed and
+      // the music held, as 0.12.1 did; the room hears nothing, checked above)
+      final heldForMusic = !_musicReleased && Platform.isAndroid && k == 'D_music_started_while_muted';
+      if (_releases && !heldForMusic) expect(results[k]!.captureOn, 0, reason: '$k: the capture runs while muted');
+    }
+    if (musicKept) {
+      for (final k in ['D_music_started_while_muted', 'F_muted_during_music']) {
+        expect(results[k]!.speaking, greaterThan(3), reason: '$k: the room did not get the music under the mute');
+      }
     }
     expect(results['A_unmuted']!.speaking, greaterThan(5), reason: 'nobody talked: the run proves nothing');
     expect(results['H_unmuted']!.speaking, greaterThan(3), reason: 'the unmute was not heard');

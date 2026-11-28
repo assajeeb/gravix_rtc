@@ -166,6 +166,27 @@ void main() {
     });
   });
 
+  group('setRecorderReleased (0.12.2)', () {
+    test('sends {released, waitOpen, timeoutMs}; true only when the native side confirms', () async {
+      answer((_) async => true);
+      expect(await Native.setRecorderReleased(true), isTrue);
+      expect(calls.single.method, 'setRecorderReleased');
+      expect(calls.single.arguments, {'released': true, 'waitOpen': false, 'timeoutMs': 1500});
+      calls.clear();
+      expect(await Native.setRecorderReleased(false, waitOpen: true), isTrue);
+      expect(calls.single.arguments, {'released': false, 'waitOpen': true, 'timeoutMs': 1500});
+    });
+
+    test('refused (false) / error / no plugin: false, never throws', () async {
+      answer((_) async => false);
+      expect(await Native.setRecorderReleased(true), isFalse);
+      answer((_) => throwing('setRecorderReleased'));
+      expect(await Native.setRecorderReleased(true), isFalse);
+      unregistered();
+      expect(await Native.setRecorderReleased(false), isFalse);
+    });
+  });
+
   group('getAudioProcessingState', () {
     test('returns the native map', () async {
       answer((_) async => {'hasAudioProcessingModule': true});
