@@ -362,6 +362,15 @@ class RoomOptions {
   /// the noise suppression as it is (off when never configured).
   final GravixNoiseSuppressionOptions? noiseSuppression;
 
+  /// GRAVIX (0.12.3): a participant whose microphone is muted while room music keeps its audio
+  /// live (Android voice-only mute) is not reported speaking: the SFU's speaker levels come from
+  /// that audio, which is the song. The muted host says so in the participant attribute
+  /// `kGravixVoiceMutedAttribute`; this room leaves such participants (and itself, from its own
+  /// track) out of [Room.activeSpeakers] / [Participant.isSpeaking]. A listener on an older SDK
+  /// still sees the host speaking. False (the rollback): no attribute is sent and the speakers
+  /// are what the server reports (0.12.2).
+  final bool gravixMutedMusicNotSpeaking;
+
   const RoomOptions({
     this.defaultCameraCaptureOptions = const CameraCaptureOptions(),
     this.defaultScreenShareCaptureOptions = const ScreenShareCaptureOptions(),
@@ -381,6 +390,7 @@ class RoomOptions {
     this.foregroundService,
     this.recovery = const GravixRecoveryOptions(),
     this.noiseSuppression = const GravixNoiseSuppressionOptions(),
+    this.gravixMutedMusicNotSpeaking = true,
   });
 
   RoomOptions copyWith({
@@ -401,6 +411,7 @@ class RoomOptions {
     GravixForegroundServiceOptions? foregroundService,
     GravixRecoveryOptions? recovery,
     GravixNoiseSuppressionOptions? noiseSuppression,
+    bool? gravixMutedMusicNotSpeaking,
   }) {
     return RoomOptions(
       defaultCameraCaptureOptions: defaultCameraCaptureOptions ?? this.defaultCameraCaptureOptions,
@@ -421,6 +432,7 @@ class RoomOptions {
       foregroundService: foregroundService ?? this.foregroundService,
       recovery: recovery ?? this.recovery,
       noiseSuppression: noiseSuppression ?? this.noiseSuppression,
+      gravixMutedMusicNotSpeaking: gravixMutedMusicNotSpeaking ?? this.gravixMutedMusicNotSpeaking,
     );
   }
 }

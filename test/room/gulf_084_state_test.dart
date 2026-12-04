@@ -75,6 +75,12 @@ class Cap {
   Future<void>? closeGate;
   int n = 0;
   final open = <String>{};
+
+  /// Every stream mute toggle (`enabled` writes) on a native track: (track id, enabled, when).
+  final enables = <(String, bool, DateTime)>[];
+
+  /// When each microphone capture opened (a new, enabled track).
+  final audioOpens = <DateTime>[];
   void install() {
     final m = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     m.setMockMethodCallHandler(const MethodChannel('FlutterWebRTC.Method'), (call) async {
@@ -84,6 +90,7 @@ class Cap {
           final isVideo = c?['video'] != null && c?['video'] != false;
           final id = '${isVideo ? 'v' : 'a'}-${++n}';
           open.add(id);
+          if (!isVideo) audioOpens.add(DateTime.now());
           final g = gate;
           if (g != null) await g.future;
           return <String, dynamic>{
@@ -109,6 +116,10 @@ class Cap {
               <String, dynamic>{'id': id, 'label': 'screen', 'kind': 'video', 'enabled': true},
             ],
           };
+        case 'mediaStreamTrackSetEnable':
+          final a = call.arguments as Map;
+          enables.add((a['trackId'] as String, a['enabled'] as bool, DateTime.now()));
+          return null;
         case 'trackDispose':
           final g2 = closeGate;
           if (g2 != null) await g2;
@@ -980,6 +991,304 @@ void main() {
     });
   });
 
+  // 2026-11-30 (open item: the join-muted and rejoin republish paths were tested only for the
+  // swap). WebRTC starts recording a new send stream ~300 ms AFTER its publish returned (Redmi
+  // runs 12/13, 2026-11-28) and closes the recorder only on a stream mute CHANGE: a mute made
+  // before that start leaves the OS recorder open. This fake engine starts recording 100 ms
+  // after the AddTrack is answered and stops only on an enable(true) -> enable(false) toggle of
+  // the mic's native track made after that start.
+  group('muted publish: the recorder closes after the engine starts it', () {
+    DateTime? startAt;
+    late List<bool> engineMutes;
+    setUp(() {
+      startAt = null;
+      engineMutes = [];
+      GravixEngineMicMute.debugReset(
+        supported: () => true,
+        setNative: (m) async {
+          engineMutes.add(m);
+          return true;
+        },
+      );
+      LocalAudioTrack.gravixRecorderState = () async {
+        final at = startAt;
+        if (at == null || DateTime.now().isBefore(at)) {
+          return {'nativeStart': false, 'clientStart': false, 'thread': false, 'recording': false};
+        }
+        // a stream mute CHANGE after the start stops it: enabled at the start (or enabled again
+        // after it: a toggle, or a new capture attached), then disabled. A send stream with no
+        // track (a detached republish) starts it too, muted, and makes no change by itself.
+        final events = [
+          for (final e in cap.enables)
+            if (e.$1.startsWith('a-')) (e.$3, e.$2),
+          for (final t in cap.audioOpens) (t, true),
+        ]..sort((a, b) => a.$1.compareTo(b.$1));
+        var on = true;
+        for (final e in events) {
+          if (e.$1.isBefore(at)) on = e.$2;
+        }
+        var closed = false;
+        for (final e in events) {
+          if (e.$1.isBefore(at)) continue;
+          if (on && !e.$2) closed = true;
+          on = e.$2;
+        }
+        final rec = !closed;
+        return {'nativeStart': rec, 'clientStart': false, 'thread': rec, 'recording': rec};
+      };
+    });
+    tearDown(() => LocalAudioTrack.gravixRecorderState = Native.recorderNativeState);
+
+    void landed(FakeWs ws) {
+      answerAdd(ws, adds(ws, lk_models.TrackType.AUDIO).last);
+      startAt = DateTime.now().add(const Duration(milliseconds: 100));
+    }
+
+    Future<bool> recorderOpen() async => (await LocalAudioTrack.gravixRecorderState())!['nativeStart']!;
+
+    test('M1 mic turned off while its first publish is out (landed unmuted, muted on landing)', () async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      final ws = server.sockets.last;
+      server.holdAddTrack = (_) => true;
+      final on = lp.setMicrophoneEnabled(true).then<Object?>((v) => v, onError: (Object e) => e);
+      expect(await eventually(() => adds(ws, lk_models.TrackType.AUDIO).isNotEmpty), isTrue);
+      final off = lp.setMicrophoneEnabled(false).then<Object?>((v) => v, onError: (Object e) => e);
+      await settle(20);
+      landed(ws);
+      await on.timeout(const Duration(seconds: 5));
+      await off.timeout(const Duration(seconds: 5));
+      await settle(400);
+      final pub = lp.getTrackPublicationBySource(TrackSource.microphone)!;
+      expect(pub.track!.muted, isTrue);
+      expect(pub.track!.isActive, isFalse, reason: 'a muted mic keeps no capture');
+      expect(await recorderOpen(), isFalse, reason: 'muted before the engine started: recorder left open');
+      expect(engineMutes, [true, false], reason: 'the toggle runs with the PCM zeroed');
+    });
+
+    test('M1b the app mutes right after its publish returned (join, then mute): closed', () async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      final ws = server.sockets.last;
+      server.holdAddTrack = (_) => true;
+      final on = lp.setMicrophoneEnabled(true);
+      expect(await eventually(() => adds(ws, lk_models.TrackType.AUDIO).isNotEmpty), isTrue);
+      landed(ws);
+      await on.timeout(const Duration(seconds: 5));
+      await lp.setMicrophoneEnabled(false);
+      await settle(300);
+      expect(await recorderOpen(), isFalse);
+      expect(lp.getTrackPublicationBySource(TrackSource.microphone)!.track!.isActive, isFalse);
+    });
+
+    test('M1c a mute long after the publish: the plain mute (no engine mute, no toggle)', () async {
+      LocalAudioTrack.gravixRecentPublishWindow = const Duration(milliseconds: 50);
+      addTearDown(() => LocalAudioTrack.gravixRecentPublishWindow = const Duration(seconds: 2));
+      final (r, _, _) = await make();
+      final lp = r.localParticipant!;
+      await lp.setMicrophoneEnabled(true);
+      await settle(100);
+      cap.enables.clear();
+      await lp.setMicrophoneEnabled(false);
+      expect(engineMutes, isEmpty);
+      expect([for (final e in cap.enables) e.$2], [false]);
+    });
+
+    test('M1d rollback (gravixCloseAfterRecentPublish false): the plain mute right after a publish', () async {
+      LocalAudioTrack.gravixCloseAfterRecentPublish = false;
+      addTearDown(() => LocalAudioTrack.gravixCloseAfterRecentPublish = true);
+      final (r, _, _) = await make();
+      final lp = r.localParticipant!;
+      await lp.setMicrophoneEnabled(true);
+      cap.enables.clear();
+      await lp.setMicrophoneEnabled(false);
+      expect(engineMutes, isEmpty);
+      expect([for (final e in cap.enables) e.$2], [false]);
+    });
+
+    test('M1e a mute after the engine already started (inside the window): the plain mute, fast', () async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      final ws = server.sockets.last;
+      server.holdAddTrack = (_) => true;
+      final on = lp.setMicrophoneEnabled(true);
+      expect(await eventually(() => adds(ws, lk_models.TrackType.AUDIO).isNotEmpty), isTrue);
+      landed(ws);
+      await on.timeout(const Duration(seconds: 5));
+      await settle(300); // the engine started recording
+      expect(await recorderOpen(), isTrue);
+      cap.enables.clear();
+      final w = Stopwatch()..start();
+      await lp.setMicrophoneEnabled(false);
+      expect(w.elapsedMilliseconds, lessThan(500), reason: 'no wait for a start that already came');
+      expect(engineMutes, isEmpty);
+      expect([for (final e in cap.enables) e.$2], [false], reason: 'no reopening toggle');
+      expect(await recorderOpen(), isFalse);
+    });
+
+    test('M1f unmuted while the close waits for the engine: the mic stays live', () async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      final ws = server.sockets.last;
+      server.holdAddTrack = (_) => true;
+      final on = lp.setMicrophoneEnabled(true);
+      expect(await eventually(() => adds(ws, lk_models.TrackType.AUDIO).isNotEmpty), isTrue);
+      answerAdd(ws, adds(ws, lk_models.TrackType.AUDIO).last);
+      startAt = DateTime.now().add(const Duration(seconds: 1)); // a slow engine start
+      await on.timeout(const Duration(seconds: 5));
+      final track = lp.getTrackPublicationBySource(TrackSource.microphone)!.track! as LocalAudioTrack;
+      final muting = track.mute(stopOnMute: true);
+      await settle(100);
+      expect(track.muted, isTrue);
+      await track.unmute(stopOnMute: true);
+      await muting.timeout(const Duration(seconds: 5));
+      await settle(50);
+      expect(track.muted, isFalse);
+      expect(track.isActive, isTrue, reason: 'the close stopped an unmuted mic');
+      expect(track.mediaStreamTrack.enabled, isTrue, reason: 'the close disabled an unmuted mic');
+    });
+
+    test('M2 mic turned off during its rejoin republish (closes when it lands)', () async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      await lp.setMicrophoneEnabled(true);
+      final first = server.sockets.last;
+      server.holdAddTrack = (ws) => !identical(ws, first) && adds(ws).length == 1;
+      fullReconnect(r);
+      await eventually(
+        () => server.sockets.last != first && adds(server.sockets.last).length == 1,
+        timeout: const Duration(seconds: 3),
+      );
+      final second = server.sockets.last;
+      await lp.setMicrophoneEnabled(false);
+      startAt = null;
+      landed(second);
+      await settle(1200);
+      final pub = lp.getTrackPublicationBySource(TrackSource.microphone)!;
+      expect(pub.track!.muted, isTrue);
+      expect(pub.track!.isActive, isFalse);
+      expect(await recorderOpen(), isFalse, reason: 'republished, muted before the engine start: left open');
+    });
+
+    // device 2026-11-30 (Infinix, 3/3): a send stream with no track (the detached republish of a
+    // mic muted with its capture released) starts WebRTC's recording too, and nothing changes its
+    // mute afterwards: the OS recorder stayed open the whole muted phase. It is closed the 0.12.2
+    // way once the republish landed (a capture opened under the module mute for the toggle).
+    Future<void> detachedRejoin({required bool muteInFlight}) async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      await lp.setMicrophoneEnabled(true);
+      if (!muteInFlight) await lp.setMicrophoneEnabled(false);
+      final first = server.sockets.last;
+      final track = lp.getTrackPublicationBySource(TrackSource.microphone)!.track! as LocalAudioTrack;
+      final dial = Completer<void>();
+      server.onDial = (_) => dial.future;
+      fullReconnect(r);
+      await settle(30);
+      // the device sequence: the mute while the rejoin is still dialling
+      if (muteInFlight) await lp.setMicrophoneEnabled(false);
+      expect(track.isActive, isFalse, reason: 'precondition: the mute released the capture');
+      server.holdAddTrack = (ws) => !identical(ws, first);
+      server.onDial = null;
+      dial.complete();
+      expect(
+        await eventually(
+          () => server.sockets.last != first && adds(server.sockets.last, lk_models.TrackType.AUDIO).isNotEmpty,
+          timeout: const Duration(seconds: 3),
+        ),
+        isTrue,
+      );
+      final second = server.sockets.last;
+      expect(adds(second, lk_models.TrackType.AUDIO).last.muted, isTrue);
+      startAt = null;
+      landed(second);
+      await settle(1500);
+      final pub = lp.getTrackPublicationBySource(TrackSource.microphone)!;
+      expect(pub.track!.muted, isTrue);
+      expect(pub.track!.isActive, isFalse, reason: 'a muted mic keeps no capture');
+      expect(await recorderOpen(), isFalse, reason: 'the detached republish left the recorder open');
+      expect(engineMutes.where((m) => m), isNotEmpty, reason: 'the toggle runs with the PCM zeroed');
+      expect(GravixEngineMicMute.engaged, isFalse);
+    }
+
+    test('M3 a mic muted before the rejoin (no capture): the recorder its republish starts is closed', () async {
+      await detachedRejoin(muteInFlight: false);
+    });
+
+    test('M4 mic turned off while the rejoin is in flight (device sequence): closed after the republish', () async {
+      await detachedRejoin(muteInFlight: true);
+    });
+
+    test('M4c unmuted while the detached close restarts the capture: one microphone, unmuted', () async {
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      await lp.setMicrophoneEnabled(true);
+      await lp.setMicrophoneEnabled(false);
+      final first = server.sockets.last;
+      final track = lp.getTrackPublicationBySource(TrackSource.microphone)!.track! as LocalAudioTrack;
+      server.holdAddTrack = (ws) => !identical(ws, first);
+      fullReconnect(r);
+      expect(
+        await eventually(
+          () => server.sockets.last != first && adds(server.sockets.last, lk_models.TrackType.AUDIO).isNotEmpty,
+          timeout: const Duration(seconds: 3),
+        ),
+        isTrue,
+      );
+      final opened = cap.n;
+      cap.gate = Completer<void>(); // the close's capture opens slowly
+      startAt = null;
+      landed(server.sockets.last);
+      expect(await eventually(() => cap.n > opened, timeout: const Duration(seconds: 3)), isTrue);
+      final on = lp.setMicrophoneEnabled(true);
+      await settle(20);
+      cap.gate!.complete();
+      cap.gate = null;
+      await on.timeout(const Duration(seconds: 8));
+      await settle(300);
+      expect(track.muted, isFalse);
+      expect(track.isActive, isTrue);
+      expect(cap.open.where((id) => id.startsWith('a-')).length, 1, reason: 'an orphaned microphone');
+    });
+
+    test('M4b rollback (gravixCloseDetachedRepublish false): no capture is opened for it', () async {
+      LocalAudioTrack.gravixCloseDetachedRepublish = false;
+      addTearDown(() => LocalAudioTrack.gravixCloseDetachedRepublish = true);
+      final (r, server, _) = await make();
+      final lp = r.localParticipant!;
+      await lp.setMicrophoneEnabled(true);
+      await lp.setMicrophoneEnabled(false);
+      final first = server.sockets.last;
+      final opened = cap.n;
+      fullReconnect(r);
+      expect(await eventually(() => server.sockets.last != first && adds(server.sockets.last).isNotEmpty), isTrue);
+      await settle(400);
+      expect(cap.n, opened);
+    });
+  });
+
+  // device 2026-11-30: sendSimulateScenario(fullReconnect / signalReconnect) closed the socket with
+  // its generation already bumped (no "disconnected" event, 0.4.10), so nothing ever reconnected
+  // and the room stayed disconnected.
+  group('simulate scenarios', () {
+    for (final full in [true, false]) {
+      test('${full ? 'fullReconnect' : 'signalReconnect'} reconnects', () async {
+        final (r, server, _) = await make();
+        final first = server.sockets.last;
+        await r.sendSimulateScenario(fullReconnect: full ? true : null, signalReconnect: full ? null : true);
+        expect(
+          await eventually(() => server.sockets.last != first, timeout: const Duration(seconds: 5)),
+          isTrue,
+          reason: 'no new signal connection',
+        );
+        expect(
+          await eventually(() => r.connectionState == ConnectionState.connected, timeout: const Duration(seconds: 5)),
+          isTrue,
+        );
+      });
+    }
+  });
+
   group('direct', () {
     test('D1 on queued while the publication existed, then the republish moved it: one microphone', () async {
       final (r, server, _) = await make();
@@ -1404,10 +1713,11 @@ void main() {
       expect(m.enabled, isFalse, reason: 'muted on the wire, capture enabled');
     });
 
-    Future<(LocalAudioTrack?, FakeMediaTrack)> swapMuted({bool muteReleasesMic = false}) async {
+    Future<(LocalAudioTrack?, FakeMediaTrack)> swapMuted({bool muteReleasesMic = false, void Function()? muted}) async {
       final (s, _) = await service(muteReleasesMic: muteReleasesMic);
       await s.setMicEnabled(true);
       await s.setMicEnabled(false);
+      muted?.call();
       final lp = s.localParticipant!;
       final track = lp.getTrackPublicationBySource(TrackSource.microphone)!.track as LocalAudioTrack;
       final m = FakeMediaTrack('swap-new');
@@ -1448,7 +1758,9 @@ void main() {
         addTearDown(GravixEngineMicMute.debugReset);
         GravixMusicVoiceMute.predicate = (_) => true;
         addTearDown(() => GravixMusicVoiceMute.predicate = null);
-        final (fresh, m) = await swapMuted(muteReleasesMic: true);
+        // (2026-11-30: the setup's own mute, right after its publish, closes the recorder the
+        // same way; only the swap's toggles count here)
+        final (fresh, m) = await swapMuted(muteReleasesMic: true, muted: native.clear);
         expect(fresh!.muted, isTrue);
         expect(fresh.voiceOnlyMuted, isFalse, reason: 'no capture is kept for the music');
         expect(GravixEngineMicMute.engaged, isFalse, reason: 'no module mute: there is no capture to zero');

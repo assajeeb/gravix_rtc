@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:audio_session/audio_session.dart';
 import 'package:collection/collection.dart'; // firstOrNull
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_webrtc/flutter_webrtc.dart' show RTCPeerConnection, RTCPeerConnectionState;
 import 'package:uuid/uuid.dart';
@@ -47,6 +48,7 @@ import '../rtc_core/src/track/local/mic_republish.dart';
 import '../rtc_core/src/internal/events.dart'
     show
         EngineJoinMicPublishedEvent,
+        LocalTrackOptionsUpdatedEvent,
         EngineJoinResponseEvent,
         EnginePeerStateUpdatedEvent,
         SignalConnectedEvent,
@@ -113,6 +115,9 @@ class GravixRoomService implements GravixAudioHost {
     this.regionWait = kGravixJoinMeasureWait,
     this.noiseSuppression = const GravixNoiseSuppressionOptions(),
     this.muteReleasesMic = true,
+    bool videoEffectActiveFollowsEnabled = true,
+    this.videoEffectIdleRelease,
+    this.mutedMusicNotSpeaking = true,
     GravixRegionProber? regionProber,
     GravixRegionDecisionCache? regionDecisionCache,
     @visibleForTesting Future<void> Function(Room room, String url, String token)? connectRoom,
@@ -134,7 +139,7 @@ class GravixRoomService implements GravixAudioHost {
          final List<GravixVideoEffect> l when l.length > 1 => GravixVideoEffectChain(l),
          final List<GravixVideoEffect> l when l.length == 1 => l.single,
          _ => videoEffect ?? (beauty == null ? null : GravixBeautyFilterEffect(beauty)),
-       }),
+       }, activeFollowsEnabled: videoEffectActiveFollowsEnabled),
        music = music ?? GravixMusicController(),
        roomMusic = roomMusic ?? GravixRoomMusic(null),
        _regionProber = regionProber ?? GravixRegionProber(),
@@ -331,6 +336,8 @@ class GravixRoomService implements GravixAudioHost {
   /// A fresh camera capture, published (the camera-on path). The data saver's
   /// restore and rollback: the old track is disposed or its publication gone.
   Future<bool> _reopenCamera() async {
+    final swap = _effectSwap;
+    if (swap != null) await swap;
     await _setCameraEnabledNow(true);
     return localParticipant?.getTrackPublicationBySource(TrackSource.camera) != null;
   }
@@ -388,18 +395,186 @@ class GravixRoomService implements GravixAudioHost {
   /// up wrapped in a [GravixBeautyFilterEffect]); null when none.
   GravixVideoEffect? get videoEffect => _effect.effect;
 
-  /// True while [videoEffect] reports that it is processing the live camera
-  /// track (its `attach` answered true). Always false with no effect, with the
-  /// camera off, or when the effect's native side is missing.
+  /// True while [videoEffect] changes the live camera picture: it is attached
+  /// to the camera track ([videoEffectAttached]) AND enabled
+  /// ([setVideoEffectEnabled]). Always false with no effect, with the camera
+  /// off, or when the effect's native side is missing.
+  ///
+  /// 0.12.3: false while the effect is disabled. Up to 0.12.2 it stayed true
+  /// (it meant "attached"); `videoEffectActiveFollowsEnabled: false` is that
+  /// behaviour and the rollback.
   ValueListenable<bool> get videoEffectActive => _effect.active;
 
-  /// Turn [videoEffect] on/off (a bypass; the processor stays attached).
-  /// Remembered and applied at the next attach when the camera is off.
-  Future<void> setVideoEffectEnabled(bool enabled) => _effect.setEnabled(enabled);
+  /// True while [videoEffect] is attached to the live camera track (its
+  /// `attach` answered true), enabled or not: a disabled effect is bypassed but
+  /// stays ready, so a re-enable is instant. Show a beauty on/off control from
+  /// this one.
+  ValueListenable<bool> get videoEffectAttached => _effect.attached;
 
-  /// Effect-specific parameters for [videoEffect]. Remembered and replayed after
-  /// every attach.
+  /// Turn [videoEffect] on/off. Remembered and applied at the next attach when
+  /// the camera is off.
+  ///
+  /// Off is a bypass: the picture is the plain camera at once, and on again
+  /// takes about one frame with `GravixBeautyEffect`. A camera
+  /// owner (`GravixBeautyEffect`) keeps its engine running while bypassed (the
+  /// camera, face tracker and frame copy), so off saves no CPU by itself; see
+  /// [videoEffectIdleRelease] for that.
+  Future<void> setVideoEffectEnabled(bool enabled) async {
+    await _effect.setEnabled(enabled);
+    _scheduleEffectIdleRelease(enabled);
+    if (enabled && _effectReleased) await _serialEffectSwap(_reclaimEffectCameraNow);
+  }
+
+  /// Effect-specific parameters for [videoEffect]. The service remembers the
+  /// LAST map and sends it again after every attach. An effect whose maps are
+  /// partial updates keeps its own merged copy (`GravixBeautyEffect` does:
+  /// see its `mergeParams`).
   Future<void> setVideoEffectParams(Map<String, Object?> params) => _effect.setParams(params);
+
+  /// How long a camera-owner effect (`GravixBeautyEffect`) may stay disabled
+  /// before the service closes its camera engine and hands the room's camera
+  /// to the normal camera, to save the engine's CPU and memory (0.12.3, opt-in;
+  /// null = never, the default and the 0.12.2 behaviour).
+  ///
+  /// The cost: the camera track is unpublished and published again (viewers
+  /// see a short gap, about 0.3–1 s), and the next [setVideoEffectEnabled]
+  /// `(true)` does the same back to the effect camera (hundreds of ms instead
+  /// of one frame). While released, [videoEffectAttached] is false and a camera
+  /// turned on opens the normal camera, also in the next room (the released
+  /// state lasts until [setVideoEffectEnabled]`(true)`). Ignored without a
+  /// camera owner. Use
+  /// seconds (e.g. 30 s): while a camera call or a rejoin is under way the
+  /// service checks again at this interval.
+  final Duration? videoEffectIdleRelease;
+
+  Timer? _effectIdleTimer;
+  bool _effectReleased = false;
+  int _cameraCalls = 0; // public setCameraEnabled calls: a swap in flight yields to the app
+  String? _ownerTrackId; // the track the camera owner last opened
+  int _effectReleaseFailures = 0; // releases whose normal camera did not open (stops retrying at 2)
+
+  /// A swap in flight; app camera calls, the data saver's reopen and a leave wait for it.
+  Future<void>? _effectSwap;
+
+  bool _ownerCameraPublished() {
+    final id = localParticipant?.getTrackPublicationBySource(TrackSource.camera)?.track?.mediaStreamTrack.id;
+    return id != null && id == _ownerTrackId;
+  }
+
+  void _scheduleEffectIdleRelease(bool enabled) {
+    _effectIdleTimer?.cancel();
+    _effectIdleTimer = null;
+    final idle = videoEffectIdleRelease;
+    if (enabled || idle == null || _disposed || _effect.cameraOwner == null || _effectReleased) return;
+    _effectIdleTimer = Timer(idle, () => unawaited(_serialEffectSwap(_releaseEffectCameraNow)));
+  }
+
+  /// One swap at a time; each step decides on the state it finds when it runs.
+  Future<void> _serialEffectSwap(Future<void> Function() step) async {
+    final done = Completer<void>();
+    final before = _effectSwap;
+    _effectSwap = done.future;
+    try {
+      if (before != null) await before;
+      await step();
+    } catch (e) {
+      debugPrint('video effect camera swap failed: $e');
+    } finally {
+      if (identical(_effectSwap, done.future)) _effectSwap = null;
+      done.complete();
+    }
+  }
+
+  /// The idle time passed: the owner's camera closed, the normal camera published in its place
+  /// (isCameraEnabled stays true).
+  // a swap step goes on only while the room it started in is still joined
+  bool _swapStale(Room? room) => _disposed || room == null || !identical(_room, room) || room.gravixIsLeaving;
+
+  Future<void> _releaseEffectCameraNow() async {
+    _effectIdleTimer = null;
+    if (_disposed || _effect.enabled || _effectReleased || videoEffectIdleRelease == null) return;
+    final room = _room;
+    final local = localParticipant;
+    final pub = local?.getTrackPublicationBySource(TrackSource.camera);
+    final busy = _ownedCameraInFlight > 0 || (local?.gravixRepublishPending(TrackSource.camera) ?? false);
+    if (pub == null && !isCameraEnabled.value && !busy) {
+      _effectReleased = true; // camera off: the next camera on is the normal one
+      return;
+    }
+    if (busy || !_ownerCameraPublished()) {
+      // a camera call or a rejoin under way: try again later; a normal camera (the owner declined): nothing to save
+      if (pub == null || busy) _scheduleEffectIdleRelease(false);
+      return;
+    }
+    if (_swapStale(room)) return;
+    debugPrint(
+      'video effect "${_effect.effect?.name}" disabled for ${videoEffectIdleRelease!.inMilliseconds} ms: normal camera',
+    );
+    _effectReleased = true;
+    final calls = _cameraCalls;
+    if (pub?.sid != null) await local!.removePublishedTrack(pub!.sid);
+    if (_effect.target != null) {
+      await _effect.onCameraStopped(); // the owner's detach closes its camera
+    } else {
+      try {
+        await _effect.cameraOwner?.detach(); // published but not yet attached: close it directly
+      } catch (e) {
+        debugPrint('video effect release: detach failed: $e');
+      }
+    }
+    // the app set the camera meanwhile (its call decides), or the room is leaving
+    if (calls != _cameraCalls || _swapStale(room)) return;
+    await _setCameraEnabledNow(true); // the owner declines while released: the normal camera
+    if (!_swapStale(room) && localParticipant?.getTrackPublicationBySource(TrackSource.camera) == null) {
+      debugPrint('video effect release: the normal camera did not open; the effect camera again');
+      _effectReleased = false;
+      await _setCameraEnabledNow(true);
+      // still disabled: try once more later, then leave the effect camera on (no gap every period)
+      if (!_swapStale(room) && ++_effectReleaseFailures < 2) _scheduleEffectIdleRelease(_effect.enabled);
+      return;
+    }
+    if (!_swapStale(room) && localParticipant?.getTrackPublicationBySource(TrackSource.camera) != null) {
+      _effectReleaseFailures = 0;
+    }
+  }
+
+  /// Enabled again after a release: the effect's camera back in place of the normal one.
+  Future<void> _reclaimEffectCameraNow() async {
+    if (!_effect.enabled || !_effectReleased) return; // disabled again meanwhile: stays released
+    _effectReleased = false;
+    // a normal camera-on still in flight queues _putOwnerCameraBackNow when it ends (wasReleased)
+    await _putOwnerCameraBackNow();
+  }
+
+  /// The normal camera is published while the effect is enabled and not released: the effect's
+  /// camera in its place.
+  Future<void> _putOwnerCameraBackNow() async {
+    final room = _room;
+    final local = localParticipant;
+    final pub = local?.getTrackPublicationBySource(TrackSource.camera);
+    if (_swapStale(room) || local == null || !_effect.enabled || _effectReleased) return;
+    if (!isCameraEnabled.value || pub == null || _ownerCameraPublished()) return;
+    final calls = _cameraCalls;
+    // the normal camera's off only mutes it (stopCameraCaptureOnMute: false): unpublish it, so the
+    // effect opens a fresh camera instead of finding this publication
+    await local.removePublishedTrack(pub.sid);
+    await _effect.onCameraStopped();
+    if (calls != _cameraCalls || _swapStale(room)) return;
+    await _setCameraEnabledNow(true);
+    if (calls == _cameraCalls &&
+        !_swapStale(room) &&
+        localParticipant?.getTrackPublicationBySource(TrackSource.camera) == null) {
+      // the effect's camera did not open: the normal camera again, not a dark one (the next camera on
+      // tries the effect again)
+      debugPrint('video effect camera restore failed: back to the normal camera');
+      _effectReleased = true;
+      try {
+        await _setCameraEnabledNow(true);
+      } finally {
+        _effectReleased = false;
+      }
+    }
+  }
 
   bool _disposed = false;
 
@@ -455,6 +630,14 @@ class GravixRoomService implements GravixAudioHost {
   /// instant and room music continues under a mute
   /// ([GravixMusicOptions.continueWhileMicMuted]).
   final bool muteReleasesMic;
+
+  /// A participant whose microphone is muted while room music keeps playing for the room
+  /// (Android) is not in [activeSpeakers] (0.12.3, default true): the room's speaker levels under
+  /// that mute are the song's. The muted host tells the others in a participant attribute
+  /// (`kGravixVoiceMutedAttribute`); listeners on an SDK before 0.12.3 still see it speaking.
+  /// False is the rollback (`RoomOptions.gravixMutedMusicNotSpeaking`): no attribute, the
+  /// speakers as the server reports them (0.12.2).
+  final bool mutedMusicNotSpeaking;
 
   /// The core's connect options for every join of this service: timeouts and
   /// the join retry (`ConnectOptions.joinRetries`, default 2 retries;
@@ -1430,6 +1613,7 @@ class GravixRoomService implements GravixAudioHost {
         foregroundService: foregroundService,
         recovery: recovery,
         noiseSuppression: noiseSuppression,
+        gravixMutedMusicNotSpeaking: mutedMusicNotSpeaking,
         // (RoomOptions.fastPublish used to be set here. Nothing reads it - not
         // in this fork and not upstream; publisher negotiation is started early
         // by the SERVER's JoinResponse.fastPublish, in engine.dart. Setting it
@@ -3172,11 +3356,15 @@ class GravixRoomService implements GravixAudioHost {
   /// True when the camera ended up as asked. Turning it on from a region that carries no video
   /// moves the session first (the call waits for that); false when no region can take it.
   Future<bool> setCameraEnabled(bool enabled) async {
+    _cameraCalls++;
+    final swap = _effectSwap;
+    if (swap != null) await swap;
     await _awaitInitialPublish();
     return _setCameraEnabledNow(enabled);
   }
 
   Future<bool> _setCameraEnabledNow(bool enabled) async {
+    final wasReleased = enabled && _effectReleased;
     if (await _setOwnedCameraEnabled(enabled)) return isCameraEnabled.value == enabled;
     final local = localParticipant;
     try {
@@ -3206,6 +3394,11 @@ class GravixRoomService implements GravixAudioHost {
         final videoTrack = pub?.track;
         if (videoTrack is LocalVideoTrack && videoTrack.mediaStreamTrack.id != null) {
           await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(videoTrack));
+        }
+        // GRAVIX (0.12.3): opened as the normal camera because the effect was released, and the
+        // effect was enabled meanwhile: its camera in place of this one (once; not when it declines)
+        if (wasReleased && !_effectReleased && _effect.enabled && !_ownerCameraPublished()) {
+          unawaited(_serialEffectSwap(_putOwnerCameraBackNow));
         }
       } else {
         await _effect.onCameraStopped();
@@ -3239,7 +3432,12 @@ class GravixRoomService implements GravixAudioHost {
         await busy;
         if (call != _ownedCameraCall) return true;
       }
-      return await _setOwnedCameraEnabledNow(enabled, owner, local, call, offs);
+      _ownedCameraInFlight++;
+      try {
+        return await _setOwnedCameraEnabledNow(enabled, owner, local, call, offs);
+      } finally {
+        _ownedCameraInFlight--;
+      }
     } finally {
       done.complete();
     }
@@ -3248,6 +3446,7 @@ class GravixRoomService implements GravixAudioHost {
   int _ownedCameraCall = 0;
   int _ownedCameraOffs = 0;
   Future<void>? _ownedCameraBusy;
+  int _ownedCameraInFlight = 0; // owner-path camera calls running now (the idle release waits)
 
   Future<bool> _setOwnedCameraEnabledNow(
     bool enabled,
@@ -3264,7 +3463,8 @@ class GravixRoomService implements GravixAudioHost {
     final pub = local.getTrackPublicationBySource(TrackSource.camera);
     final ownsTrack = pub?.track is LocalVideoTrack && _effect.target?.trackId == pub!.track!.mediaStreamTrack.id;
     if (!enabled && pub != null && !ownsTrack) return false; // a normal-camera track: the normal path turns it off
-    if (enabled && !ownsTrack && !await owner.canOwnCamera()) return false;
+    // GRAVIX (0.12.3): released after videoEffectIdleRelease: the normal camera until re-enabled
+    if (enabled && !ownsTrack && (_effectReleased || !await owner.canOwnCamera())) return false;
     try {
       if (!enabled) local.gravixCameraWanted = false;
       if (enabled) {
@@ -3277,6 +3477,7 @@ class GravixRoomService implements GravixAudioHost {
             stopCameraCaptureOnMute: false,
           ),
         );
+        _ownerTrackId = track.mediaStreamTrack.id;
         // GRAVIX (0.8.4): after every wait the newest call decides: an off during it closes this camera
         bool turnedOff() => offs != _ownedCameraOffs;
         Future<void> undoIfTurnedOff() async {
@@ -3310,9 +3511,12 @@ class GravixRoomService implements GravixAudioHost {
         isCameraEnabled.value = true;
         await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
         await undoIfTurnedOff();
+        // GRAVIX (0.12.3): the effect camera opened while the effect is off: the idle release counts
+        if (!_effect.enabled && _effectIdleTimer == null) _scheduleEffectIdleRelease(false);
       } else {
         // GRAVIX (0.8.4): off from here on, whatever the effect's close takes
         isCameraEnabled.value = false;
+        _ownerTrackId = null;
         if (pub?.sid != null) await local.removePublishedTrack(pub!.sid);
         // GRAVIX (0.8.4): a full rejoin may hold the camera to publish again
         await local.gravixDropPendingRepublish(TrackSource.camera);
@@ -3327,26 +3531,89 @@ class GravixRoomService implements GravixAudioHost {
     return true;
   }
 
+  /// Flips the camera front ↔ back. Never throws, and does not say whether the
+  /// flip happened: use [switchCameraWithResult] for that.
   Future<void> switchCamera() async {
+    await switchCameraWithResult();
+  }
+
+  /// Flips the camera front ↔ back and says how it went (0.12.3). Never throws:
+  /// [GravixCameraSwitchResult.ok] when it flipped, else `noCamera`
+  /// (`E_NO_CAMERA` from a camera-owner effect such as `GravixBeautyEffect`: no
+  /// camera on the other side; the current camera keeps running),
+  /// `noCameraTrack` (no camera published) or `failed` (the other camera did
+  /// not open; the previous one is opened again). On the normal camera a flip
+  /// that ends on the same device (flutter_webrtc's fallback on a one-camera
+  /// phone) is `noCamera` too. Calls run one after the other, so two quick taps
+  /// flip twice.
+  Future<GravixCameraSwitchResult> switchCameraWithResult() {
+    final prev = _switching;
+    final f = () async {
+      if (prev != null) await prev;
+      // an effect camera swap in flight goes first: no flip of a track being unpublished
+      final swap = _effectSwap;
+      if (swap != null) await swap;
+      return _switchCameraNow();
+    }();
+    _switching = f;
+    unawaited(
+      f.whenComplete(() {
+        if (identical(_switching, f)) _switching = null;
+      }),
+    );
+    return f;
+  }
+
+  Future<GravixCameraSwitchResult>? _switching;
+
+  /// GRAVIX (0.12.3): a normal-camera flip that ends on the SAME device (flutter_webrtc opens
+  /// the remaining camera when the asked side has none) reports `noCamera` and keeps the
+  /// position and the facing attribute as they were. False is the 0.12.2 behaviour and the
+  /// rollback: such a flip reports success and the position says the other side.
+  static bool flipDetectsSameCamera = true;
+
+  Future<GravixCameraSwitchResult> _switchCameraNow() async {
+    var flipped = false;
+    LocalVideoTrack? flipping;
+    String? idBefore;
     try {
       final pub = _room?.localParticipant?.videoTrackPublications.firstOrNull;
       final track = pub?.track;
-      if (track is! LocalVideoTrack) return;
-
-      final owner = _effect.cameraOwner;
-      if (owner != null && _effect.active.value && _effect.target?.trackId == track.mediaStreamTrack.id) {
-        // The effect owns the camera: it flips its own lens; the track stays.
-        cameraPosition = await owner.switchCamera();
-        await _publishFacing();
-        return;
+      if (track is! LocalVideoTrack) {
+        return GravixCameraSwitchResult(GravixCameraSwitchStatus.noCameraTrack, cameraPosition);
       }
 
-      cameraPosition = cameraPosition == CameraPosition.front ? CameraPosition.back : CameraPosition.front;
+      final owner = _effect.cameraOwner;
+      // attached, not active: a disabled (bypassed) effect still owns the camera
+      if (owner != null && _effect.attached.value && _effect.target?.trackId == track.mediaStreamTrack.id) {
+        // The effect owns the camera: it flips its own lens; the track stays.
+        cameraPosition = await owner.switchCamera();
+        flipped = true;
+        await _publishFacing();
+        return GravixCameraSwitchResult(GravixCameraSwitchStatus.switched, cameraPosition);
+      }
+
+      final next = cameraPosition == CameraPosition.front ? CameraPosition.back : CameraPosition.front;
+      final optionsBefore = track.currentOptions;
+      final deviceBefore = '${track.mediaStreamTrack.getSettings()['deviceId'] ?? ''}';
+      flipping = track;
+      idBefore = track.mediaStreamTrack.id;
 
       // setCameraPosition keeps the SAME VideoSource, so the processor
       // we already attached survives. Do NOT disable() — that just sets
       // bypass=true and forces a racy re-enable.
-      await track.setCameraPosition(cameraPosition);
+      await track.setCameraPosition(next);
+      final deviceAfter = '${track.mediaStreamTrack.getSettings()['deviceId'] ?? ''}';
+      if (flipDetectsSameCamera && deviceBefore.isNotEmpty && deviceBefore == deviceAfter) {
+        // the plugin opened the same camera again: there is none on that side
+        track.currentOptions = optionsBefore;
+        track.events.emit(LocalTrackOptionsUpdatedEvent(track: track, options: optionsBefore)); // mirror back
+        await _reattachEffectIfNew(track, idBefore);
+        debugPrint('switchCamera: no camera on the ${next.name} side (same device $deviceAfter)');
+        return GravixCameraSwitchResult(GravixCameraSwitchStatus.noCamera, cameraPosition, code: 'E_NO_CAMERA');
+      }
+      cameraPosition = next;
+      flipped = true;
       await _publishFacing();
 
       // Safety re-attach in case this device tore down the capturer. A video
@@ -3356,9 +3623,37 @@ class GravixRoomService implements GravixAudioHost {
         await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
       }
 
-      print("switch camera done");
+      debugPrint('switch camera done');
+      return GravixCameraSwitchResult(GravixCameraSwitchStatus.switched, cameraPosition);
     } catch (e) {
       debugPrint('Error switchCamera: $e');
+      // the flip itself worked; a later step (facing write, effect re-attach) failed
+      if (flipped) return GravixCameraSwitchResult(GravixCameraSwitchStatus.switched, cameraPosition, error: e);
+      // a failed flip may have reopened the previous camera as a new track: the effect follows it
+      final t = flipping;
+      if (t != null) await _reattachEffectIfNew(t, idBefore);
+      // cameraPosition is written only after a flip worked: still the side the camera is on
+      final code = switch (e) {
+        final GravixCameraSwitchException x => x.code,
+        final PlatformException x => x.code,
+        _ => null,
+      };
+      return GravixCameraSwitchResult(
+        code == 'E_NO_CAMERA' ? GravixCameraSwitchStatus.noCamera : GravixCameraSwitchStatus.failed,
+        cameraPosition,
+        code: code,
+        error: e,
+      );
+    }
+  }
+
+  Future<void> _reattachEffectIfNew(LocalVideoTrack track, String? idBefore) async {
+    final id = track.mediaStreamTrack.id;
+    if (_effect.effect == null || id == null || id == idBefore) return;
+    try {
+      await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
+    } catch (e) {
+      debugPrint('switchCamera: effect re-attach failed: $e');
     }
   }
 
@@ -3542,6 +3837,8 @@ class GravixRoomService implements GravixAudioHost {
   }
 
   Future<void> disconnect() async {
+    _effectIdleTimer?.cancel();
+    _effectIdleTimer = null;
     // GRAVIX(0.4.12, field 2026-10-06): the leave is marked before anything
     // else, so a room-music stop or a RED auto tick racing it does not
     // republish the microphone into the disconnect (a failed republish left
@@ -3549,6 +3846,16 @@ class GravixRoomService implements GravixAudioHost {
     _room?.gravixMarkLeaving();
     // 0.4.13: a connect() still joining stops retrying and is not used
     _abandonJoining();
+    // GRAVIX (0.12.3): an effect camera swap in flight stops at its next step (the room is leaving);
+    // wait for it briefly so it cannot set camera state after the teardown below
+    final swap = _effectSwap;
+    if (swap != null) {
+      try {
+        await swap.timeout(const Duration(milliseconds: 500)); // within leaveNow's budget
+      } catch (_) {}
+      _effectIdleTimer?.cancel(); // a step that ended meanwhile may have armed it
+      _effectIdleTimer = null;
+    }
     _redAutoTimer?.cancel();
     _redAutoTimer = null;
     // the data saver first: its camera restore must not reopen the camera the
@@ -3630,6 +3937,8 @@ class GravixRoomService implements GravixAudioHost {
     _room?.engine.gravixLeaveBestEffort();
     await disconnect();
     await _joinPhases?.dispose();
+    _effectIdleTimer?.cancel();
+    _effectIdleTimer = null;
     await _effect.dispose();
     music.dispose();
     await roomMusic.dispose();

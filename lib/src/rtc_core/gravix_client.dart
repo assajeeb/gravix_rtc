@@ -80,6 +80,7 @@ export 'src/track/local/audio.dart' hide gravixExplicitRecordingDebugPlatform, g
 export 'src/track/local/local.dart';
 export 'src/track/local/video.dart';
 export 'src/track/options.dart';
+export 'src/track/local/music_voice_mute.dart' show kGravixVoiceMutedAttribute;
 export 'src/track/processor.dart';
 export 'src/track/processor_native.dart' if (dart.library.js_interop) 'src/track/processor_web.dart';
 export 'src/track/remote/audio.dart';

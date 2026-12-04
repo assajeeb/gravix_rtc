@@ -139,8 +139,16 @@ class GravixRegionMeasurementResult {
     this.bestByMedia = const {},
     this.mediaSelectReason = const {},
     this.mediaChallenger = const {},
+    this.homeHeld = false,
   });
   final DateTime measuredAt;
+
+  /// The home guard decided nothing this run (home answered too little to compare, no
+  /// rival had repeated evidence), so [best] is the gateway's guess = home, not a measured
+  /// pick, although other regions measured `ok`. A join lookup then must not take the
+  /// fastest of those (review 2026-11-30: the join went to blr1 on its one lucky sample
+  /// while the run itself had held dac1).
+  final bool homeHeld;
 
   /// Per-region media (2026-10-21): for a medium some measured region does not
   /// take, the region joins of that medium use -- the same hysteresis as [best]
@@ -751,6 +759,11 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   }
 
   final tracks = [for (final c in plan.candidates) _Track(c.entry, c.source)];
+  // The home guard (gravix_region_selection.dart, GravixRegionHomeGuard): the nearest
+  // region by the gateway's own ranking -- the region a run with nothing measured would
+  // use. Null when the guard is off or it is not probed this run.
+  final homeFb = GravixRegionHomeGuard.enabled ? gravixFallbackRegion(dir)?.entry.region : null;
+  final home = homeFb != null && tracks.any((t) => t.entry.region == homeFb) ? homeFb : null;
   final sw = Stopwatch()..start();
   final end = Completer<String>();
   void finish(String why) {
@@ -761,6 +774,28 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   List<GravixMeasureProgress> progress() => [
     for (final t in tracks) GravixMeasureProgress(warm: t.samples.skip(1).toList(), done: t.done || t.failed),
   ];
+  // The early exit, plus (home guard): never while a rival leads home on fewer warm
+  // samples than the guard needs. The early exit fired once every region had ONE warm
+  // sample, so a rival could never collect its second -- the run would end with a
+  // one-sample lead the guard then ignores, every time, even for a region that is
+  // genuinely faster.
+  bool shouldStop() {
+    if (!gravixShouldStopMeasuring(progress())) return false;
+    if (home == null) return true;
+    _Track? lead;
+    var leadMs = 0;
+    for (final t in tracks) {
+      final warm = t.samples.skip(1);
+      if (warm.isEmpty) continue;
+      final m = warm.reduce((a, b) => a < b ? a : b);
+      if (lead == null || m < leadMs) (lead, leadMs) = (t, m);
+    }
+    return lead == null ||
+        lead.entry.region == home ||
+        lead.done ||
+        lead.failed ||
+        lead.samples.length - 1 >= kGravixHomeEvidenceSamples;
+  }
 
   const cut = Duration(days: -1); // sentinel: the run ended while this sample was out
   Future<void> measureOne(_Track t) async {
@@ -797,13 +832,13 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
           break;
         }
         t.samples.add(d.inMilliseconds);
-        if (t.samples.length >= 2 && gravixShouldStopMeasuring(progress())) {
+        if (t.samples.length >= 2 && shouldStop()) {
           finish('early');
           return;
         }
       }
       t.done = true;
-      if (gravixShouldStopMeasuring(progress())) finish('early');
+      if (shouldStop()) finish('early');
     } catch (_) {
       t.failed = true;
     }
@@ -844,16 +879,16 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
             switch (e.kind) {
               case GravixRegionSampleEventKind.sample:
                 t.samples.add(e.elapsed!.inMilliseconds);
-                if (t.samples.length >= 2 && gravixShouldStopMeasuring(progress())) finish('early');
+                if (t.samples.length >= 2 && shouldStop()) finish('early');
               case GravixRegionSampleEventKind.retry:
                 t.retried = true;
               case GravixRegionSampleEventKind.failed:
                 t.failed = true;
                 t.done = true;
-                if (gravixShouldStopMeasuring(progress())) finish('early');
+                if (shouldStop()) finish('early');
               case GravixRegionSampleEventKind.done:
                 t.done = true;
-                if (gravixShouldStopMeasuring(progress())) finish('early');
+                if (shouldStop()) finish('early');
               case GravixRegionSampleEventKind.budget:
               case GravixRegionSampleEventKind.complete:
                 break;
@@ -928,11 +963,26 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
       (state?.best?.region == region ? state?.best : null);
   final anchorLast = current == null ? null : lastKnown(current);
   final selection = gravixSelectRegion(
-    [for (final m in measured) GravixRegionSample(region: m.region, status: m.state.name, rttMs: m.rttMs)],
+    [
+      for (final m in measured)
+        GravixRegionSample(
+          region: m.region,
+          // Home guard: a home region that answered (its cold request) and then timed out
+          // on a warm one is a weak link, not a dead server: no evidence either way. Only a
+          // home that never answered counts as failed and moves the user at once.
+          status: m.region == home && m.state == GravixRegionMeasurementStatus.failed && m.samplesMs.isNotEmpty
+              ? GravixRegionMeasurementStatus.unmeasured.name
+              : m.state.name,
+          rttMs: m.rttMs,
+        ),
+    ],
     anchor: current,
     // The votes belong to the anchor they were cast against.
     challenger: current != null && (liveAnchor == null || current == liveAnchor.region) ? state?.challenger : null,
     anchorKnown: anchorLast != null,
+    home: home,
+    warmMs: {for (final m in measured) m.region: m.samplesMs.skip(1).toList()},
+    homeColdMs: measured.where((m) => m.region == home && m.samplesMs.isNotEmpty).firstOrNull?.samplesMs.first,
   );
   GravixRegionMeasurement? best;
   GravixRegionBestSource? bestSource;
@@ -980,7 +1030,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   GravixRegionLog.step(
     'select',
     '-> ${best?.region ?? 'none'} rtt=${best?.rttMs ?? '-'} reason=${selection?.reason.name ?? 'fallback'}'
-        ' source=${bestSource?.name ?? 'none'}${current == null ? '' : ' anchor=$current'}'
+        ' source=${bestSource?.name ?? 'none'}${current == null ? '' : ' anchor=$current'}${home == null ? '' : ' home=$home'}'
         ' why=$why ms=${elapsed.inMilliseconds} budget=${runBudget.inMilliseconds}',
   );
 
@@ -1065,6 +1115,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     bestByMedia: bestByMedia,
     mediaSelectReason: mediaReason,
     mediaChallenger: mediaChallenger,
+    homeHeld: selection == null && home != null && measured.any((m) => m.ok),
   );
 
   final measuredBest = best != null && best.ok ? best : null;
@@ -1599,6 +1650,9 @@ GravixRegionPick? _pickMeasured(
 }) {
   if (m == null || m.best == null || candidates.isEmpty) return null;
   final first = m.bestFor(media)!;
+  // Home guard held home without a measured number: no measured pick (the token url /
+  // the est fallback decide, as with nothing measured).
+  if (m.homeHeld && !first.ok) return null;
   GravixRegionPick answer(GravixRegionUrl e, GravixRegionPickReason reason) =>
       GravixRegionPick(entry: e, reason: reason, media: media, skipped: skipped, mediaIgnored: ignored);
   GravixRegionUrl? offeredFor(GravixRegionMeasurement r) =>

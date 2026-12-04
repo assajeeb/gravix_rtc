@@ -322,6 +322,20 @@ abstract class LocalTrack extends Track {
     return stream;
   }
 
+  /// GRAVIX (0.12.3): a camera flip ([restartTrack] to another position or
+  /// device) whose new capture fails to open (no camera permission, the camera
+  /// taken by another app) opens the previous one again, so the track is not
+  /// left stopped (a dark camera), then reports the failure. Restarts with the
+  /// same position (an unmute, new params) and microphones are unchanged. False
+  /// is the 0.12.2 behaviour and the rollback: the track stays stopped.
+  ///
+  /// The old capture still stops first: opening a second camera beside it is
+  /// refused or evicts the first on many phones, and flutter_webrtc reuses or
+  /// falls back to the same device. A phone with no camera on the other side
+  /// does not fail here at all: the plugin opens the remaining camera
+  /// (GravixRoomService detects that by device id).
+  static bool gravixRestartReopensPrevious = true;
+
   /// Restarts the track with new options. This is useful when switching between
   /// front and back cameras.
   Future<void> restartTrack([LocalTrackOptions? options]) async {
@@ -330,13 +344,44 @@ abstract class LocalTrack extends Track {
       throw Exception('options must be a ${currentOptions.runtimeType}');
     }
 
-    currentOptions = options ?? currentOptions;
+    final previous = currentOptions;
+    final next = options ?? currentOptions;
+    final wasActive = isActive;
+    currentOptions = next;
 
     // stop if not already stopped...
     await stop();
 
     // create new track with options
-    final newStream = await LocalTrack.createStream(currentOptions);
+    final rtc.MediaStream newStream;
+    try {
+      newStream = await LocalTrack.createStream(currentOptions);
+    } catch (e) {
+      // GRAVIX (0.12.3): a failed flip opens the previous camera again (not dark), then fails
+      if (gravixRestartReopensPrevious &&
+          wasActive &&
+          _gravixIsFlip(previous, next) &&
+          !isDisposed &&
+          !gravixClosedByLeave) {
+        currentOptions = previous;
+        try {
+          final back = await LocalTrack.createStream(previous);
+          await _gravixAdoptStream(back);
+        } catch (e2) {
+          logger.severe('restartTrack: the previous camera did not reopen either: $e2');
+        }
+      }
+      rethrow;
+    }
+    await _gravixAdoptStream(newStream);
+  }
+
+  static bool _gravixIsFlip(LocalTrackOptions a, LocalTrackOptions b) =>
+      a is CameraCaptureOptions &&
+      b is CameraCaptureOptions &&
+      (a.cameraPosition != b.cameraPosition || a.deviceId != b.deviceId);
+
+  Future<void> _gravixAdoptStream(rtc.MediaStream newStream) async {
     final newTrack = newStream.getTracks().first;
 
     // GRAVIX (0.8.4): unpublished or left while it opened: this capture is nobody's

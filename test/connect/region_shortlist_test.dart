@@ -59,6 +59,11 @@ void main() {
   setUp(gravixClearRegionMeasurement);
 
   group('parity fixture (same file in the React SDK)', () {
+    // The React SDK has no home guard yet (2026-11-26, Flutter only): the shared fixture
+    // states the rules both SDKs share, so it runs with the guard off. What the guard
+    // changes in it is pinned in region_home_guard_test.dart.
+    setUp(() => GravixRegionHomeGuard.enabled = false);
+    tearDown(() => GravixRegionHomeGuard.enabled = true);
     for (final c in [for (final c in _fixture['cases'] as List) Map<String, dynamic>.from(c as Map)]) {
       test(c['name'] as String, () async {
         final store = GravixMemoryRegionListStore();
@@ -255,6 +260,11 @@ void main() {
 
   group('scale: 50 regions', () {
     test('a shortlist of 3 out of 50 probes only those (+ the held region), within the budget', () async {
+      // The probation rule below is about a held region that is not the nearest one; with
+      // the home guard (2026-11-30) r07 (shortlist[0], 47 ms on every sample) would take the
+      // user back home at once instead -- pinned in region_home_guard_test.dart.
+      GravixRegionHomeGuard.enabled = false;
+      addTearDown(() => GravixRegionHomeGuard.enabled = true);
       final fifty = _list('fifty');
       final t = _table({
         for (var i = 0; i < 50; i++) fifty[i]['region'] as String: [150, 40 + i, 40 + i],

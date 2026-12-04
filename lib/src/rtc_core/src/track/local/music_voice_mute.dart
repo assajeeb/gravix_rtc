@@ -2,6 +2,12 @@
 
 import 'package:meta/meta.dart';
 
+/// GRAVIX (0.12.3): the participant attribute a host sets to '1' while its microphone is muted
+/// voice-only (room music keeps the audio live): the room's speaker levels are the song, so the
+/// SDK leaves that participant out of the active speakers (`RoomOptions.gravixMutedMusicNotSpeaking`).
+/// Removed (empty value) when the voice-only mute ends.
+const String kGravixVoiceMutedAttribute = 'gx.voiceMuted';
+
 /// The link between room music (`GravixRoomMusic`, app layer) and the
 /// microphone's mute (`LocalAudioTrack.mute`, RTC core) without the core
 /// importing the music layer.

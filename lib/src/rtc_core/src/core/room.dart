@@ -34,6 +34,7 @@ import '../exceptions.dart';
 import '../extensions.dart';
 import '../hardware/hardware.dart';
 import '../internal/events.dart';
+import '../types/internal.dart' show ClientDisconnectReason;
 import '../logger.dart';
 import '../managers/event.dart';
 import '../managers/gravix_foreground_service.dart';
@@ -54,6 +55,7 @@ import '../support/region_url_provider.dart';
 import '../support/websocket.dart' show WebSocketException;
 import '../track/audio_management.dart';
 import '../track/local/audio.dart';
+import '../track/local/music_voice_mute.dart' show kGravixVoiceMutedAttribute;
 import '../track/local/video.dart';
 import '../track/track.dart';
 import '../track/web/_audio_api.dart' if (dart.library.js_interop) '../track/web/_audio_html.dart' as audio;
@@ -152,6 +154,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   void gravixMarkLeaving() {
     _gravixSettleRoomVideoMemory(); // before the service turns the camera off
     _gravixLeaving = true;
+    _gravixLeaves++; // GRAVIX (2026-11-30): see connect()
     _gravixWakeJoinRetry();
   }
 
@@ -753,6 +756,24 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   @visibleForTesting
   static Duration gravixRoomVideoMoveWindow = const Duration(seconds: 60);
 
+  /// GRAVIX (2026-11-30): disconnect() runs its own cleanup while the EngineDisconnectedEvent
+  /// handler runs a second one nobody awaits; when that one ended late, its engine cleanup landed
+  /// after the app's next connect() on the same Room and tore the new session down. A connect()
+  /// now waits for every cleanup in flight first (a leave or dispose asked meanwhile drops it).
+  /// The cleanups themselves still run as before: serialising them made a leave wait on a
+  /// dispose's cleanup (see the review notes in the commit). Rollback: false.
+  static bool gravixConnectAwaitsCleanUp = true;
+
+  /// GRAVIX (2026-11-30): the longest a connect() waits for those cleanups; one that hangs (a
+  /// native call that never answers) must not block every later join of the Room.
+  static Duration gravixConnectCleanUpWait = const Duration(seconds: 5);
+  final Set<Future<void>> _gravixCleanUps = {};
+  int _gravixLeaves = 0; // leaves asked (disconnect, the service's leave, dispose)
+
+  /// Test seam: awaited in a cleanup right before its engine cleanup.
+  @visibleForTesting
+  static Future<void> Function({required bool disposesLocalParticipant})? gravixDebugBeforeEngineCleanUp;
+
   /// GRAVIX: a move found the engine reconnecting; asking again later can work.
   bool _gravixMoveFoundBusy = false;
 
@@ -1145,6 +1166,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
     onDispose(() async {
       _gravixLeaving = true;
+      _gravixLeaves++; // GRAVIX (2026-11-30): see connect()
       _gravixWakeJoinRetry();
       // GRAVIX: disposed while still connected: the leave goes out before the
       // cleanup below (which unpublishes tracks and closes the socket without one)
@@ -1230,6 +1252,16 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       return;
     }
     _gravixConnectStarted = true;
+    // GRAVIX (2026-11-30): the cleanups in flight first (see Room.gravixConnectAwaitsCleanUp); a
+    // leave or dispose asked while this waited wins (the connect is dropped, as a leave would)
+    if (Room.gravixConnectAwaitsCleanUp && _gravixCleanUps.isNotEmpty) {
+      final leaves = _gravixLeaves;
+      await _gravixAwaitCleanUps();
+      if (_gravixLeaves != leaves || isDisposed) {
+        logger.info('connect() dropped: left while it waited for the previous session\'s cleanup');
+        return;
+      }
+    }
     // GRAVIX (2026-10-12): first, before any state changes or I/O - in
     // particular before isCloudUrl below, which would fetch the retired
     // server's (missing) region list. See RetiredServerException.
@@ -1785,6 +1817,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     }
     _pendingTrackQueue.clear();
     _activeSpeakers.clear();
+    _gravixServerSpeakers.clear();
     await engine.cleanUp();
   }
 
@@ -2119,6 +2152,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       _serverRegion = null;
 
       _activeSpeakers.clear();
+      _gravixServerSpeakers.clear();
       if (roomOptions.recovery.keepParticipantsOnRejoin) {
         // GRAVIX (0.4.15, S5, field 2026-10-09: the app logged the host as
         // "left / offline" on every full rejoin): keep the participants. Their
@@ -2389,6 +2423,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   Future<void> disconnect() async {
     _gravixSettleRoomVideoMemory();
     _gravixLeaving = true;
+    _gravixLeaves++; // GRAVIX (2026-11-30): see connect()
     _gravixWakeJoinRetry();
     final bool isPendingReconnect = engine.isPendingReconnect;
     if (engine.isClosed && !isPendingReconnect && engine.connectionState == ConnectionState.disconnected) {
@@ -2596,7 +2631,81 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     }
   }
 
+  /// GRAVIX (0.12.3): the server's active speakers (sid -> level) as last reported, before
+  /// [RoomOptions.gravixMutedMusicNotSpeaking] leaves out the voice-muted ones: a host who unmutes
+  /// while the song keeps the server's level steady gets no new speaker update, so the room puts
+  /// it back from here.
+  final Map<String, double> _gravixServerSpeakers = {};
+
+  /// GRAVIX (0.12.3): muted, with room music keeping the audio live: the speaker level is the
+  /// song's. The local participant reads its own track; a remote one its attribute.
+  bool _gravixVoiceMuted(Participant p) => switch (p) {
+    LocalParticipant() => p.gravixVoiceOnlyMuted,
+    _ => p.attributes[kGravixVoiceMutedAttribute] == '1',
+  };
+
+  /// GRAVIX (0.12.3): the active speakers from [_gravixServerSpeakers], without the voice-muted
+  /// participants. [always]: emit even when the list did not change (a server update; upstream
+  /// emits each one).
+  void _gravixApplySpeakers({required bool always, bool sort = true}) {
+    final all = <String, Participant>{?localParticipant?.sid: ?localParticipant, ..._remoteParticipants.bySid};
+    final active = <Participant>[];
+    for (final MapEntry(key: sid, value: level) in _gravixServerSpeakers.entries) {
+      final p = all[sid];
+      if (p == null) continue;
+      if (_gravixVoiceMuted(p)) {
+        p.audioLevel = 0;
+        p.isSpeaking = false;
+        continue;
+      }
+      p.audioLevel = level;
+      p.isSpeaking = true;
+      active.add(p);
+    }
+    // (the data channel's list keeps the server's order, as upstream)
+    if (sort) active.sort((a, b) => b.audioLevel.compareTo(a.audioLevel));
+    for (final p in _activeSpeakers) {
+      if (!active.contains(p)) {
+        p.audioLevel = 0;
+        p.isSpeaking = false;
+      }
+    }
+    final changed =
+        active.length != _activeSpeakers.length ||
+        [for (var i = 0; i < active.length; i++) active[i] != _activeSpeakers[i]].any((d) => d);
+    _activeSpeakers = active;
+    if (always || changed) emitWhenConnected(ActiveSpeakersChangedEvent(speakers: active));
+  }
+
+  /// GRAVIX (0.12.3): a participant's voice-only mute started or ended (its attribute, or this
+  /// device's own track): the speakers again from the server's last report.
+  @internal
+  void gravixRefreshSpeakers() {
+    if (!roomOptions.gravixMutedMusicNotSpeaking || isDisposed) return;
+    _gravixApplySpeakers(always: false);
+  }
+
   void _onSignalSpeakersChangedEvent(List<lk_models.SpeakerInfo> speakers) {
+    if (roomOptions.gravixMutedMusicNotSpeaking) {
+      // (a delta: the participants it does not name keep their state)
+      for (final speaker in speakers) {
+        if (speaker.active) {
+          _gravixServerSpeakers[speaker.sid] = speaker.level;
+        } else {
+          _gravixServerSpeakers.remove(speaker.sid);
+          // as upstream: a participant the delta names as inactive is not speaking
+          final Participant? p = speaker.sid == localParticipant?.sid
+              ? localParticipant
+              : _remoteParticipants.bySid[speaker.sid];
+          if (p != null) {
+            p.audioLevel = speaker.level;
+            p.isSpeaking = false;
+          }
+        }
+      }
+      _gravixApplySpeakers(always: true);
+      return;
+    }
     final lastSpeakers = {for (final p in _activeSpeakers) p.sid: p};
 
     for (final speaker in speakers) {
@@ -2648,6 +2757,21 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   // from data channel
   // updates are sent only when there's a change to speaker ordering
   void _onEngineActiveSpeakersUpdateEvent(List<lk_models.SpeakerInfo> speakers) {
+    if (roomOptions.gravixMutedMusicNotSpeaking) {
+      // (the whole list: anyone it does not name is not speaking)
+      _gravixServerSpeakers
+        ..clear()
+        ..addAll({for (final speaker in speakers) speaker.sid: speaker.level});
+      // as upstream: everyone the list does not name is not speaking
+      for (final p in <Participant>[?localParticipant, ..._remoteParticipants.bySid.values]) {
+        if (!_gravixServerSpeakers.containsKey(p.sid)) {
+          p.audioLevel = 0;
+          p.isSpeaking = false;
+        }
+      }
+      _gravixApplySpeakers(always: true, sort: false);
+      return;
+    }
     final List<Participant> activeSpeakers = [];
 
     // localParticipant & remote participants
@@ -2812,6 +2936,38 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 extension RoomPrivateMethods on Room {
   // resets internal state to a re-usable state
   Future<void> _cleanUp({bool disposeLocalParticipant = true}) async {
+    // GRAVIX (2026-11-30): registered, so a connect() waits for it (Room.gravixConnectAwaitsCleanUp)
+    final run = _gravixCleanUpOnce(disposeLocalParticipant: disposeLocalParticipant);
+    final tracked = run.then<void>((_) {}, onError: (Object _) {});
+    _gravixCleanUps.add(tracked);
+    try {
+      await run;
+    } finally {
+      _gravixCleanUps.remove(tracked);
+    }
+  }
+
+  /// GRAVIX (2026-11-30): a connect() waits for the cleanups in flight (the server ended the
+  /// session, or the app's own leave, and the app connects again at once), so none of them can
+  /// tear the new session down.
+  Future<void> _gravixAwaitCleanUps() async {
+    final w = Stopwatch()..start();
+    while (_gravixCleanUps.isNotEmpty) {
+      final left = Room.gravixConnectCleanUpWait - w.elapsed;
+      if (left <= Duration.zero) {
+        logger.warning(
+          'connect() goes ahead: the previous session\'s cleanup did not end within '
+          '${Room.gravixConnectCleanUpWait.inMilliseconds} ms',
+        );
+        return;
+      }
+      logger.info('connect() waits for the previous session\'s cleanup');
+      // (dart:async's timeout, not the SDK's TimeoutException: a bool result, no throw)
+      await Future.wait(_gravixCleanUps.toList()).then((_) => true).timeout(left, onTimeout: () => false);
+    }
+  }
+
+  Future<void> _gravixCleanUpOnce({required bool disposeLocalParticipant}) async {
     logger.fine('[${objectId}] cleanUp()');
     _gravixSettleRoomVideoMemory(); // the server ended it, or the room is disposed
     final mediaMove = _gravixMediaMove;
@@ -2847,10 +3003,12 @@ extension RoomPrivateMethods on Room {
     }
 
     _activeSpeakers.clear();
+    _gravixServerSpeakers.clear();
 
     await preConnectAudioBuffer.reset();
 
     // clean up engine
+    await Room.gravixDebugBeforeEngineCleanUp?.call(disposesLocalParticipant: disposeLocalParticipant);
     await engine.cleanUp();
 
     if (disposeLocalParticipant) {
@@ -2972,13 +3130,18 @@ extension RoomDebugMethods on Room {
     bool? fullReconnect,
     int? subscriberBandwidth,
   }) async {
+    // GRAVIX (2026-11-30, device): cleanUp() closes the socket with its generation already bumped, so
+    // it emits no "disconnected" (0.4.10) and nothing reconnected: the room stayed disconnected. The
+    // reconnect a lost socket would start is started here.
     if (signalReconnect != null && signalReconnect) {
       await engine.signalClient.cleanUp();
+      unawaited(engine.handleReconnect(ClientDisconnectReason.signal));
       return;
     }
     if (fullReconnect != null && fullReconnect) {
       engine.fullReconnectOnNext = true;
       await engine.signalClient.cleanUp();
+      unawaited(engine.handleReconnect(ClientDisconnectReason.signal));
       return;
     }
     engine.signalClient.sendSimulateScenario(

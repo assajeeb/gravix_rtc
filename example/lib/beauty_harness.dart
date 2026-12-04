@@ -135,7 +135,7 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
     }
     _log('join', {
       'n': n, 'ok': ok, 'firstFrameMs': firstFrameMs, 'tokenMs': tokenMs, 'connectMs': connectMs, 'cameraPublishedMs': publishedMs,
-      'cameraOpenMs': _fx?.lastOpenMs, 'effectActive': _room.videoEffectActive.value,
+      'cameraOpenMs': _fx?.lastOpenMs, 'effectActive': _room.videoEffectActive.value, 'effectAttached': _room.videoEffectAttached.value,
     });
     setState(() {});
     return ok;
@@ -170,10 +170,10 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
         await _faceAndStats('after_flip_${_room.cameraPosition.name}');
       }
       var ms = await _timed(() => _room.setCameraEnabled(false));
-      _log('camera_off', {'ms': ms, 'effectActive': _room.videoEffectActive.value});
+      _log('camera_off', {'ms': ms, 'effectActive': _room.videoEffectActive.value, 'effectAttached': _room.videoEffectAttached.value});
       await _wait(3000);
       ms = await _timed(() => _room.setCameraEnabled(true));
-      _log('camera_on', {'ms': ms, 'cameraOpenMs': _fx?.lastOpenMs, 'effectActive': _room.videoEffectActive.value});
+      _log('camera_on', {'ms': ms, 'cameraOpenMs': _fx?.lastOpenMs, 'effectActive': _room.videoEffectActive.value, 'effectAttached': _room.videoEffectAttached.value});
       await _wait(5000);
       await _faceAndStats('after_camera_on');
       ms = await _timed(_room.disconnect);

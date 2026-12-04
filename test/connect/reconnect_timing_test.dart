@@ -330,38 +330,70 @@ void main() {
 
     // Rig 2026-11-15 (JS, cut 75 s, grace 120 s): the resume dial as the network came back failed
     // at the socket; taken for a dead session, the full rejoin dropped the session the SFU held.
-    Future<(List<EngineResumedEvent>, List<EngineRestartedEvent>)> cutThenRefused(
+    //
+    // (2026-11-30, flake fix) The path comes back on an engine event, not after a fixed sleep: a
+    // fixed 450 ms put the refusals on the 2nd or the 3rd attempt depending on the capped wait's
+    // own jitter (100-200 ms), and the full reconnect after an answered failure waits the table
+    // step of its attempt number (by design, CHANGELOG 0.10.2: no extra dials at a restarting
+    // server), 2.7-3.7 s or 4.8-5.8 s, which overran a fixed 6 s wait about 1 run in 6.
+    // [dialsWithoutConnection]: how many dials the cut lets time out before the path is back.
+    Future<(List<EngineResumedEvent>, List<EngineRestartedEvent>, List<bool>, List<int>)> cutThenRefused(
       GravixRecoveryOptions recovery,
-      int refusals,
-    ) async {
-      final engine = await connected(recovery);
+      int refusals, {
+      int dialsWithoutConnection = 1,
+    }) async {
+      final engine = await connected(recovery, policy: DefaultReconnectPolicy(null, _Fixed(0.999)));
       final resumed = <EngineResumedEvent>[];
       final restarted = <EngineRestartedEvent>[];
+      final full = <bool>[];
+      final waits = <int>[];
       final l = engine.createListener()
         ..on<EngineResumedEvent>(resumed.add)
-        ..on<EngineRestartedEvent>(restarted.add);
+        ..on<EngineRestartedEvent>(restarted.add)
+        ..on<EngineReconnectAttemptEvent>((e) => full.add(e.full))
+        ..on<EngineAttemptReconnectEvent>((e) {
+          waits.add(e.nextRetryDelaysInMs);
+          // attempt N+1 is scheduled once the N-th dial failed: the path comes back during the
+          // wait before the next dial (a listener runs in a microtask, before any timer)
+          if (e.attempt == dialsWithoutConnection + 1 && !path.up) {
+            path.refuseNext = refusals;
+            path.up = true;
+          }
+        });
       addTearDown(l.dispose);
       path.up = false;
       expect(engine.gravixRequestResume('cut test'), isTrue);
-      await settle(450);
-      expect(path.kinds.where((k) => k == 'dial'), isNotEmpty);
-      path.refuseNext = refusals;
-      path.up = true;
-      await eventually(() => resumed.isNotEmpty || restarted.isNotEmpty, timeout: const Duration(seconds: 6));
-      return (resumed, restarted);
+      expect(await eventually(() => path.up, timeout: const Duration(seconds: 4)), isTrue);
+      expect(path.kinds.where((k) => k == 'dial'), hasLength(dialsWithoutConnection));
+      // (an answered failure may wait a table step: up to 7 s + 1 s of jitter)
+      await eventually(() => resumed.isNotEmpty || restarted.isNotEmpty, timeout: const Duration(seconds: 10));
+      return (resumed, restarted, full, waits);
     }
 
-    test('the socket fails as the network comes back (after a dial with no connection): resumes again', () async {
-      final (resumed, restarted) = await cutThenRefused(fast, 1);
-      expect(path.refused, greaterThanOrEqualTo(1));
-      expect(resumed, isNotEmpty);
-      expect(restarted, isEmpty);
-    });
+    for (final n in [1, 2]) {
+      test('the socket fails as the network comes back (after $n dial(s) with no connection): resumes again', () async {
+        final (resumed, restarted, full, waits) = await cutThenRefused(fast, 1, dialsWithoutConnection: n);
+        expect(path.refused, 1);
+        expect(resumed, isNotEmpty);
+        expect(restarted, isEmpty);
+        // the dials with no connection, the refused one, then the one that resumed: all resumes
+        expect(full, List.filled(n + 2, false));
+        // the refused resume is retried at once
+        expect(waits.last, 0);
+      });
 
-    test('two socket failures in a row: a full reconnect (a session that is gone)', () async {
-      final (_, restarted) = await cutThenRefused(fast, 2);
-      expect(restarted, isNotEmpty);
-    });
+      // n = 2 is the ordering that flaked: the full reconnect is the 5th attempt, table step 4
+      test('two socket failures in a row (after $n dial(s) with no connection): a full reconnect', () async {
+        final (_, restarted, full, waits) = await cutThenRefused(fast, 2, dialsWithoutConnection: n);
+        expect(path.refused, 2);
+        expect(restarted, isNotEmpty);
+        // dial(s) with no connection, refused (resume again at once), refused (session gone): full
+        expect(full, [...List.filled(n + 2, false), true]);
+        // the waits: capped after a dial with no connection, none after the first refusal, then
+        // the table step of the attempt (an answered failure keeps the back-off; jitter 0.999)
+        expect(waits.sublist(1), [...List.filled(n, lessThanOrEqualTo(200)), 0, n == 1 ? 2700 + 999 : 4800 + 999]);
+      });
+    }
 
     test('a connectivity change starts a reconnect waiting for its timer at once', () async {
       final engine = await connected(fast, policy: _Spy((_) => 60000));

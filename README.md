@@ -219,6 +219,24 @@ For the preview widget and overlays use
 `(room.videoEffect as GravixBeautyEffect).camera` with `GravixPreview`. On iOS
 and web the room uses its normal camera.
 
+- **Params add up.** Each `setVideoEffectParams` call changes only what it names:
+  a look replaces the look, and `tone` / `region` / `reshape` values merge by name
+  (`null` removes one). After a camera off/on or a rejoin, the effect brings back
+  the whole result, look first (0.12.3; `GravixBeautyEffect(mergeParams: false)` is
+  the rollback). LUTs and overlays set on `.camera` directly are not brought back.
+- **On/off.** `setVideoEffectEnabled(false)` is an instant bypass: the plain picture
+  at once, and on again within about one frame. The effect engine keeps running, so
+  off saves no CPU. `videoEffectActive` is false while off; `videoEffectAttached`
+  stays true (use it for an on/off control). To free the engine when beauty stays
+  off, pass `GravixRoomService(videoEffectIdleRelease: Duration(seconds: 30))`
+  (opt-in). After that long off, the room switches to the normal camera, and on
+  again switches back. Each switch republishes the camera (a short gap for viewers).
+- **Frame rate.** In a room the camera runs at 24 fps. `GravixBeautyEffect(fps:)`
+  applies only to a camera opened without a frame rate.
+- **Flip.** `switchCameraWithResult()` says whether the flip happened
+  (`GravixCameraSwitchStatus.noCamera` on a phone with no camera on the other
+  side). `switchCamera()` stays fire-and-forget.
+
 #### Removing them (about 13 MB)
 
 An app that does not use beauty effects can strip the native SDK, in
@@ -275,8 +293,10 @@ streaming and licence work as usual and only the face effects are off.
 `GravixVideoEffect` is the contract an effect package implements. The service
 calls `attach(target)` when the camera track starts (and after a flip),
 `detach()` when it stops, and replays the app's `setVideoEffectEnabled` /
-`setVideoEffectParams` after every attach. `attach` must return `true` only when
-frames really go through the effect — `room.videoEffectActive` reports it.
+`setVideoEffectParams` after every attach (the LAST params map: an effect whose
+maps are partial updates keeps its own merged copy). `attach` must return `true`
+only when frames really go through the effect. `room.videoEffectAttached`
+reports it, and `room.videoEffectActive` is that AND enabled.
 
 Natively, an effect registers a frame processor on flutter_webrtc's local track,
 looked up by `target.trackId`:

@@ -54,6 +54,7 @@ import '../proto/gravixcloud_rtc.pb.dart' as lk_rtc;
 import '../publication/local.dart';
 import '../support/platform.dart';
 import '../track/local/audio.dart';
+import '../track/local/music_voice_mute.dart' show kGravixVoiceMutedAttribute;
 import '../track/local/local.dart';
 import '../track/local/video.dart';
 import '../track/options.dart';
@@ -131,6 +132,16 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     final capBefore = GravixVideoCap.parse(attributes);
     final didUpdate = await super.updateFromInfo(info);
     if (!didUpdate) return false;
+
+    // GRAVIX (0.12.3): the server's copy of the voice-muted attribute differs from what this
+    // device sent: a full rejoin is a new server participant (token attributes only), so it is
+    // sent again. (An echo of an older request may differ for a moment too: the resend is the
+    // same value.)
+    final sent = _gravixVoiceMutedSent;
+    if (sent != null && (attributes[kGravixVoiceMutedAttribute] == '1') != sent) {
+      _gravixVoiceMutedSent = null;
+      gravixSyncVoiceMuted();
+    }
 
     // The plan cap can change mid-session (plan up/downgrade). Only a LOWER
     // cap needs action on live senders; see [_applyVideoCapToPublished].
@@ -1052,6 +1063,21 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     await _gravixRemovePublished(trackSid, notify: notify);
   }
 
+  @override
+  @internal
+  void addTrackPublication(LocalTrackPublication pub) {
+    super.addTrackPublication(pub);
+    // GRAVIX (0.12.3): a mic published while voice-only muted (a republish under music); its
+    // voice-only changes from now on, while it is this participant's publication
+    final track = pub.track;
+    if (track is LocalAudioTrack && pub.source == TrackSource.microphone) {
+      track.gravixOnVoiceOnlyChanged = () {
+        if (identical(trackPublications[pub.sid], pub)) gravixSyncVoiceMuted();
+      };
+      gravixSyncVoiceMuted();
+    }
+  }
+
   /// GRAVIX (0.8.4): the server took it, or the capture ended: no request of the app's, which may
   /// still want it (the data saver reopens such a camera).
   @internal
@@ -1142,6 +1168,8 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     }
 
     await pub.dispose();
+    // GRAVIX (0.12.3): no mic, no voice-only mute
+    if (pub.source == TrackSource.microphone) gravixSyncVoiceMuted();
   }
 
   /// Convenience method to unpublish all tracks.
@@ -1329,6 +1357,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   /// releases the mic): WebRTC opens the recorder for the new send stream even
   /// though it is muted, so it is closed once the publish landed.
   Future<void> _gravixCloseRepublishedMutedMic(LocalTrack track) async {
+    // 2026-11-30: republished with no capture (detached): its recorder is closed too
+    // (not awaited: up to ~3 s, and the rejoin's other tracks wait behind this one)
+    if (track is LocalAudioTrack && track.muted && !track.isActive) {
+      unawaited(track.gravixCloseDetachedRecorder());
+      return;
+    }
     if (track is! LocalAudioTrack || !track.muted || !track.isActive || track.gravixMuteKeepsCapture) return;
     if (!track.currentOptions.stopAudioCaptureOnMute) return;
     await track.gravixCloseMutedCapture();
@@ -1483,6 +1517,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
           if (detached) {
             logger.info('republishing the stopped muted ${track.source} without a capture');
             await _publishRunners.forSource(track.source).run(() => _publishAudioTrack(track, gravixDetached: true));
+            unawaited(track.gravixCloseDetachedRecorder()); // see _gravixCloseRepublishedMutedMic
           } else {
             await publishAudioTrack(track);
             await _gravixCloseRepublishedMutedMic(track);
@@ -1553,6 +1588,79 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     );
     return _waitForRequestResponse(requestId);
   }
+
+  /// GRAVIX (0.12.3): the voice-muted attribute value last sent (null: not known to be on the
+  /// server, e.g. after a full rejoin).
+  bool? _gravixVoiceMutedSent;
+
+  /// GRAVIX (0.12.3): the published microphone is muted voice-only (room music keeps its audio
+  /// live, so the room's speaker level for this participant is the song).
+  bool get gravixVoiceOnlyMuted {
+    for (final pub in trackPublications.values) {
+      final t = pub.track;
+      if (pub.source == TrackSource.microphone && t is LocalAudioTrack && t.voiceOnlyMuted) return true;
+    }
+    return false;
+  }
+
+  /// GRAVIX (0.12.3, Tuki 2026-11-28: a host muted mid-song showed as speaking to the whole room):
+  /// the speakers this device shows, and the attribute every listener's SDK reads
+  /// ([kGravixVoiceMutedAttribute]), follow [gravixVoiceOnlyMuted]. Called when the mic's
+  /// voice-only mute changes and when a mic is published or unpublished.
+  /// Rollback: [RoomOptions.gravixMutedMusicNotSpeaking] false.
+  @internal
+  void gravixSyncVoiceMuted() {
+    if (!room.roomOptions.gravixMutedMusicNotSpeaking || isDisposed) return;
+    room.gravixRefreshSpeakers();
+    final want = gravixVoiceOnlyMuted;
+    if (want != _gravixVoiceMutedLastWant) {
+      // a new mute state (the user's toggle) gets its own attempts
+      _gravixVoiceMutedLastWant = want;
+      _gravixVoiceMutedWrites = 0;
+    }
+    if (want == _gravixVoiceMutedSent) return;
+    if (_gravixVoiceMutedSent == null && !want && attributes[kGravixVoiceMutedAttribute] != '1') {
+      // nothing on the server to clear (a plain mute, no music)
+      _gravixVoiceMutedSent = false;
+      return;
+    }
+    // bounded: a server that never keeps the value (no permission, a stripped key) must not get
+    // a write per participant update for the whole mute
+    if (_gravixVoiceMutedWrites >= _gravixVoiceMutedMaxWrites) return;
+    _gravixVoiceMutedWrites++;
+    _gravixVoiceMutedSent = want;
+    logger.info('mic: voice-only mute ${want ? 'on' : 'off'}; attribute $kGravixVoiceMutedAttribute sent');
+    // Only the attribute: a request carrying this participant's cached name and metadata could
+    // revert an app's own setName / setMetadata still in flight (the server leaves an empty name
+    // or metadata as it is, and an empty attribute value removes the key).
+    final requestId = room.engine.signalClient.sendUpdateLocalMetadata(
+      lk_rtc.UpdateParticipantMetadata(attributes: {kGravixVoiceMutedAttribute: want ? '1' : ''}.entries),
+    );
+    unawaited(
+      _waitForRequestResponse(requestId).then(
+        (_) {
+          if (_gravixVoiceMutedSent == want) _gravixVoiceMutedWrites = 0;
+        },
+        onError: (Object e) {
+          // e.g. a token without canUpdateOwnMetadata (listeners then see the 0.12.2 behaviour), or
+          // a request lost with its socket: not known to be on the server, so tried again (bounded)
+          logger.warning('mic: the $kGravixVoiceMutedAttribute attribute was not set: $e');
+          if (_gravixVoiceMutedSent != want || isDisposed) return;
+          _gravixVoiceMutedSent = null;
+          Timer(_gravixVoiceMutedRetry, gravixSyncVoiceMuted);
+        },
+      ),
+    );
+  }
+
+  /// GRAVIX (0.12.3): voice-muted attribute writes since the last one the server confirmed.
+  int _gravixVoiceMutedWrites = 0;
+  bool? _gravixVoiceMutedLastWant;
+  static const _gravixVoiceMutedMaxWrites = 4;
+
+  @visibleForTesting
+  static Duration gravixVoiceMutedRetryDelay = const Duration(seconds: 2);
+  Duration get _gravixVoiceMutedRetry => gravixVoiceMutedRetryDelay;
 
   /// Sets and updates the attributes of the local participant.
   /// @attributes key-value pairs to set

@@ -176,9 +176,50 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
       }
       if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
     }
+    // 2026-11-30: a mute that releases the mic right after a publish (the app's mute just after
+    // the join's publish, an off tap while the publish was out): WebRTC starts recording the new
+    // send stream ~300 ms after the publish returned (Redmi 2026-11-28), and a stop before that
+    // start left the OS recorder open, as for a mic published muted (0.12.2). Muted with the
+    // capture kept, then the close that waits for that start. Rollback:
+    // [gravixCloseAfterRecentPublish] false.
+    // (only while WebRTC has not started that recording yet: once it runs, the disable below IS
+    // the mute change that stops it, and the close would wait out its start for nothing and
+    // reopen the recorder for its toggle)
+    if (stopOnMute &&
+        currentOptions.stopAudioCaptureOnMute &&
+        gravixCloseAfterRecentPublish &&
+        GravixEngineMicMute.supported &&
+        _gravixPublishedRecently &&
+        (await gravixRecorderState())?['nativeStart'] == false) {
+      final did = await super.mute(stopOnMute: false);
+      if (did) {
+        await _uplinkPause.pause(sender);
+        await gravixCloseMutedCapture();
+      }
+      return did;
+    }
     final did = await super.mute(stopOnMute: stopOnMute);
     if (did) await _uplinkPause.pause(sender);
     return did;
+  }
+
+  /// GRAVIX (2026-11-30): a mute that releases the mic within [gravixRecentPublishWindow] of this
+  /// track's publish closes the recorder the 0.12.2 way (waits for WebRTC's recording start).
+  /// False: a plain stop, as before.
+  static bool gravixCloseAfterRecentPublish = true;
+
+  /// GRAVIX (2026-11-30, device): see [gravixCloseDetachedRecorder]. False: the detached republish
+  /// is left as it is (the OS recorder WebRTC starts for it stays open while muted).
+  static bool gravixCloseDetachedRepublish = true;
+
+  /// How long after a publish WebRTC may still start recording it (device: ~300 ms; the close's
+  /// own wait for that start is 1.5 s).
+  static Duration gravixRecentPublishWindow = const Duration(seconds: 2);
+
+  Stopwatch? _gravixSincePublish;
+  bool get _gravixPublishedRecently {
+    final w = _gravixSincePublish;
+    return w != null && w.elapsed < gravixRecentPublishWindow;
   }
 
   /// The sender's bitrate is restored BEFORE the microphone goes live again
@@ -186,26 +227,22 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
   /// squeezed through the muted cap.
   @override
   Future<bool> unmute({bool stopOnMute = true}) async {
+    // 2026-11-30: the detached republish's recorder close restarts the capture itself
+    final closing = _gravixDetachedClosing;
+    if (closing != null) await closing;
     if (!muted) return false;
     if (_voiceOnlyMuted) {
       // the wire never saw the mute: no signal, no cap to lift
-      _voiceOnlyMuted = false;
-      _engineMuted = false;
-      if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
-      // 0.12.2: a released recorder is reopened first, still under the module mute
-      if (GravixEngineMicMute.recorderReleased && !await GravixEngineMicMute.restoreRecorder(waitOpen: true)) {
-        // the record thread gave up on AudioRecord (and turned the flag off itself): a stream stop
-        // + start, still under the module mute, makes WebRTC open a fresh recorder
-        logger.severe('mic unmute: the recorder could not be reopened; restarting the recording');
-        await disable();
-        if (!await GravixEngineMicMute.reclaimRecorder()) {
-          logger.severe('mic unmute: the record thread did not stop; the microphone may stay silent');
-        }
+      // (2026-11-30, device: the wire stays live through the awaits below - [wireMuted] would
+      // otherwise read "muted" between the flag and updateMuted, and a participant update landing
+      // there, e.g. the echo of the voice-muted attribute write, made the reconcile signal a mute
+      // this unmute never takes back)
+      _gravixVoiceUnmuting++;
+      try {
+        return await _gravixLeaveVoiceOnlyMute();
+      } finally {
+        _gravixVoiceUnmuting--;
       }
-      await GravixEngineMicMute.release();
-      await enable();
-      updateMuted(false, shouldSendSignal: false);
-      return true;
     }
     // A failed restore is logged (severe) and the unmute still goes ahead: the
     // user asked to be heard, and low-rate audio beats none.
@@ -221,18 +258,63 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
     return super.unmute(stopOnMute: stopOnMute);
   }
 
+  /// The voice-only part of [unmute] (its wire stays live meanwhile).
+  int _gravixVoiceUnmuting = 0;
+
+  /// GRAVIX (2026-11-30, device): [wireMuted] stays false while a voice-only mute is undone (see
+  /// [unmute]). False: as before (a participant update during the unmute can signal a mute).
+  static bool gravixVoiceUnmuteKeepsWire = true;
+  Future<bool> _gravixLeaveVoiceOnlyMute() async {
+    _voiceOnlyMuted = false;
+    _engineMuted = false;
+    if (identical(_engineMuteOwner, this)) _engineMuteOwner = null;
+    // 0.12.2: a released recorder is reopened first, still under the module mute
+    if (GravixEngineMicMute.recorderReleased && !await GravixEngineMicMute.restoreRecorder(waitOpen: true)) {
+      // the record thread gave up on AudioRecord (and turned the flag off itself): a stream stop
+      // + start, still under the module mute, makes WebRTC open a fresh recorder
+      logger.severe('mic unmute: the recorder could not be reopened; restarting the recording');
+      await disable();
+      if (!await GravixEngineMicMute.reclaimRecorder()) {
+        logger.severe('mic unmute: the record thread did not stop; the microphone may stay silent');
+      }
+    }
+    await GravixEngineMicMute.release();
+    await enable();
+    updateMuted(false, shouldSendSignal: false);
+    return true;
+  }
+
   final _uplinkPause = MicUplinkPause();
 
   /// Muted for the user (voice zeroed in the audio device module) while the
   /// publication stays live for room music. See [mute].
-  bool _voiceOnlyMuted = false;
+  bool _voiceOnlyMutedValue = false;
+  bool get _voiceOnlyMuted => _voiceOnlyMutedValue;
+
+  /// GRAVIX (0.12.3): every change is reported to [gravixOnVoiceOnlyChanged] (set by the local
+  /// participant that publishes this track), because the room's speaker levels under a voice-only
+  /// mute are the song's: the host's attribute (`kGravixVoiceMutedAttribute`) and its own speaker
+  /// view follow this flag, wherever it flips (mute / unmute, music start or end under a mute, a
+  /// refused engine mute on a new session). A plain callback, not a track event: one more
+  /// listener on every track shifted the dispose timing of the publication's track listener
+  /// (gulf_084_regressions "F ... after the app's own disconnect" failed with it).
+  set _voiceOnlyMuted(bool v) {
+    if (_voiceOnlyMutedValue == v) return;
+    _voiceOnlyMutedValue = v;
+    gravixOnVoiceOnlyChanged?.call();
+  }
+
+  /// GRAVIX (0.12.3): see the [_voiceOnlyMuted] setter.
+  @internal
+  void Function()? gravixOnVoiceOnlyChanged;
 
   /// Whether the current mute is a voice-only mute (room music playing).
   bool get voiceOnlyMuted => _voiceOnlyMuted;
 
   /// The mute state the server should have: a voice-only mute is not one.
   @override
-  bool get wireMuted => (muted && !_voiceOnlyMuted) || gravixMuteComing;
+  bool get wireMuted =>
+      (muted && !_voiceOnlyMuted && (_gravixVoiceUnmuting == 0 || !gravixVoiceUnmuteKeepsWire)) || gravixMuteComing;
 
   @override
   bool get gravixMuteKeepsCapture => _engineMuted || _voiceOnlyMuted;
@@ -360,6 +442,7 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
   @override
   Future<bool> onPublish() async {
     final did = await super.onPublish();
+    _gravixSincePublish = Stopwatch()..start();
     // GRAVIX (2026-11-04): a new session reads the mute back from the module, not from memory.
     // Refused, this track goes silent the old way: it must not be live on the new session.
     if (_engineMuted && !await GravixEngineMicMute.engage()) {
@@ -382,6 +465,7 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
 
   @override
   Future<bool> onUnpublish() async {
+    _gravixSincePublish = null;
     _uplinkPause.forget();
     return super.onUnpublish();
   }
@@ -436,6 +520,7 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
   Future<void> gravixCloseMutedCapture() async {
     if (!muted || gravixMuteKeepsCapture) return;
     if (isActive && GravixEngineMicMute.supported) {
+      // (an unmute during the waits below owns the track: see _closeRecorderUnderEngineMute)
       final engagedHere = !GravixEngineMicMute.engaged && await GravixEngineMicMute.engage();
       if (GravixEngineMicMute.engaged) {
         await _closeRecorderUnderEngineMute();
@@ -444,10 +529,66 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
       }
       if (engagedHere) await GravixEngineMicMute.release();
     }
+    // 2026-11-30: unmuted while the close waited for the engine: the unmute owns the capture now
+    if (!muted || gravixMuteKeepsCapture) {
+      logger.info('mic mute: unmuted during the recorder close; the capture stays');
+      return;
+    }
     await stop();
     if (GravixEngineMicMute.supported) {
       final gone = await _waitRecorder((s) => s['thread'] == false, const Duration(seconds: 1));
       if (gone == false) logger.warning('mic mute: the record thread still runs after the close');
+    }
+  }
+
+  /// GRAVIX (2026-11-30, device: Infinix, 3/3): a mic republished muted with no capture (a mute that
+  /// released the mic, then a rejoin) goes out as a send stream with no track. WebRTC starts its
+  /// recording for that stream too, and the stream never changes its mute afterwards, so the OS
+  /// recorder stayed open for the whole mute (the SDK said muted, no capture). Once the engine
+  /// started it, a capture is opened under the module mute (no voice), attached, and the 0.12.2
+  /// toggle closes the recorder; then the capture stops again. Android only; nothing when the
+  /// engine never started recording. Rollback: [gravixCloseDetachedRepublish].
+  @internal
+  Future<void> gravixCloseDetachedRecorder() {
+    // one at a time, and an unmute waits for it (see [unmute]): both would restart the capture,
+    // and two restarts in flight orphan one open microphone
+    final running = _gravixDetachedClosing;
+    if (running != null) return running;
+    final c = _gravixCloseDetached();
+    _gravixDetachedClosing = c;
+    return c.whenComplete(() {
+      if (identical(_gravixDetachedClosing, c)) _gravixDetachedClosing = null;
+    });
+  }
+
+  Future<void>? _gravixDetachedClosing;
+
+  Future<void> _gravixCloseDetached() async {
+    if (!gravixCloseDetachedRepublish || !GravixEngineMicMute.supported) return;
+    if (!muted || isActive || gravixMuteKeepsCapture || !currentOptions.stopAudioCaptureOnMute || sender == null) {
+      return;
+    }
+    final started = await _waitRecorder((s) => s['nativeStart'] == true, const Duration(milliseconds: 1500));
+    if (started != true || !muted || isActive) return;
+    final engagedHere = !GravixEngineMicMute.engaged && await GravixEngineMicMute.engage();
+    if (!GravixEngineMicMute.engaged) {
+      logger.warning('mic mute: no engine mute for the detached recorder close; the recorder stays open');
+      return;
+    }
+    try {
+      logger.info('mic mute: the muted republish without a capture started the recorder; closing it');
+      await restartTrack(); // the capture attached: a stream mute change, PCM zeroed by the module mute
+      if (!muted) return; // unmuted meanwhile: the capture is the unmute's now
+      await _closeRecorderUnderEngineMute();
+    } catch (e) {
+      logger.warning('mic mute: the detached recorder close failed: $e');
+    } finally {
+      if (engagedHere) await GravixEngineMicMute.release();
+    }
+    if (muted && !gravixMuteKeepsCapture && isActive) {
+      await stop();
+      final gone = await _waitRecorder((s) => s['thread'] == false, const Duration(seconds: 1));
+      if (gone == false) logger.warning('mic mute: the record thread still runs after the detached close');
     }
   }
 
@@ -479,10 +620,12 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
   Future<void> _closeRecorderUnderEngineMute() async {
     for (var round = 1; round <= 3; round++) {
       final started = await _waitRecorder((s) => s['nativeStart'] == true, const Duration(milliseconds: 1500));
+      // 2026-11-30: unmuted meanwhile: no toggle (its disable would silence the unmuted mic)
+      if (!muted) return;
       try {
         await enable();
       } finally {
-        await disable();
+        if (muted) await disable();
       }
       if (started == null) {
         logger.info('mic mute: recorder of the muted publish closed (toggle; recorder state unreadable)');

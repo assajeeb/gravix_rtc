@@ -26,6 +26,7 @@ import '../managers/event.dart';
 import '../proto/gravixcloud_models.pb.dart' as lk_models;
 import '../publication/track_publication.dart';
 import '../support/disposable.dart';
+import '../track/local/music_voice_mute.dart' show kGravixVoiceMutedAttribute;
 import '../types/other.dart';
 import '../types/participant_permissions.dart';
 import '../types/participant_state.dart';
@@ -194,6 +195,9 @@ abstract class Participant<T extends TrackPublication> extends DisposableChangeN
     _attributes = attrs;
     if (diff.isNotEmpty) {
       [events, room.events].emit(ParticipantAttributesChanged(participant: this, attributes: diff));
+      // GRAVIX (0.12.3): a voice-only mute started or ended: the speakers change now, not at the
+      // server's next speaker update (which a steady song level may never send)
+      if (diff.containsKey(kGravixVoiceMutedAttribute)) room.gravixRefreshSpeakers();
     }
   }
 

@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.12.3 — 2026-12-05
+
+Beauty-effect fixes from the 2026-12-01 Infinix baseline, the 2026-11-30 device fixes for mute
+under room music and rejoins, a reconnect race, and a region home guard against lucky far picks.
+
+### Changed
+- **Gravix Effects 1.4.4.** `gravix_effects_webrtc` now needs `^1.4.4` (camera clock fix on phones whose
+  camera clock stops in deep sleep, the hand-over-mouth mask under 18 fps, a dead camera after a screen
+  recreate during start-up; the newest `start()` owns the camera).
+
+### Fixed
+- **Look lost after a camera off/on or a rejoin.** `GravixBeautyEffect` re-applied only the last
+  `setVideoEffectParams` map when its camera reopened (the engine session starts empty), so a
+  look set by an earlier call, and sliders from earlier calls, were gone. It now keeps a merged
+  copy (latest `look` / `lookBytes`; `tone` / `region` / `reshape` merged per name, a null value
+  drops the name) and replays it look first, including maps set while the camera was off.
+  Rollback: `GravixBeautyEffect(mergeParams: false)`. LUTs, overlays and lip/blush colours set
+  directly on `effect.camera` are still not replayed, and nothing clears the remembered copy
+  except new values (a null per name).
+- **`switchCamera()` hid a failed flip.** New `switchCameraWithResult()` returns a
+  `GravixCameraSwitchResult` (`switched`, `noCamera`, `noCameraTrack`, `failed`; `position`,
+  `code`, `error`) and never throws. `noCamera` (`E_NO_CAMERA`) comes from a camera-owner effect
+  (`GravixBeautyEffect`) or from a normal-camera flip that ended on the same device (below).
+  `switchCamera()` keeps its `Future<void>` signature (no break). Flips now run one after the
+  other, and a failed normal-camera flip no longer leaves `cameraPosition` on the other side.
+  `GravixCameraEffect.switchCamera` implementations throw `GravixCameraSwitchException(code)`.
+- **A muted host showed as speaking while the song played (Android).** Under the voice-only mute
+  (0.12.2) the publication stays live for the music, so the SFU's speaker levels were the song's.
+  The host now sets the participant attribute `gx.voiceMuted` (`kGravixVoiceMutedAttribute`) to
+  `1` for the length of that mute, and the SDK leaves such a participant out of
+  `Room.activeSpeakers`, `Participant.isSpeaking` and `GravixRoomService.activeSpeakers`, at once
+  and until the unmute; the host's own view reads its track. Listeners on an SDK before this
+  release still see the host speaking. Needs `canUpdateOwnMetadata` in the token (the Gravix token
+  libraries grant it by default). Rollback: `GravixRoomService(mutedMusicNotSpeaking: false)` /
+  `RoomOptions(gravixMutedMusicNotSpeaking: false)`.
+- **A mute right after a publish could leave the mic open (Android).** WebRTC starts recording a
+  newly published mic about 300 ms after the publish returns; a mute that releases the mic before
+  that (the app muting just after the join's publish, an off tap while the publish was out) left
+  the OS recorder open, as 0.12.2 fixed for a mic published muted. A mute within 2 s of the
+  publish now closes the recorder the same way (waits for that start). Fake-tested only. Rollback:
+  `LocalAudioTrack.gravixCloseAfterRecentPublish = false`.
+- **A `connect()` right after a leave could be torn down.** `disconnect()` ran its own cleanup
+  while the engine's disconnect event ran a second one that nobody awaited. When that one ended
+  late, its engine cleanup landed after the app's next `connect()` on the same `Room` and closed
+  the new session. `connect()` now waits for every cleanup still in flight (for example, the
+  server ended the session and the app joins again at once); a leave or dispose asked while it
+  waits drops the connect (it returns normally, as an abandoned join does). The wait is bounded
+  by `Room.gravixConnectCleanUpWait` (5 s), after which the connect goes ahead. Rollback:
+  `Room.gravixConnectAwaitsCleanUp = false`.
+- **Unmuting under a playing song could leave the mic muted at the server (Android, device
+  2026-11-30, 5/5).** The voice-only unmute dropped its flag before reopening the recorder, so for
+  those few hundred ms the track read "muted on the wire"; the echo of the `gx.voiceMuted`
+  attribute clear landed then, and its mute reconcile told the SFU the mic was muted. Listeners
+  heard nothing until the song ended. The wire now stays live for the whole unmute. Rollback:
+  `LocalAudioTrack.gravixVoiceUnmuteKeepsWire = false`.
+- **A mute during a rejoin left the OS recorder open (Android, device 2026-11-30, 3/3).** A mic
+  muted with its capture released is republished with no capture, and WebRTC starts recording
+  for that send stream anyway; nothing changed its mute afterwards, so the microphone stayed open
+  while the SDK reported it muted. Once the engine started recording, the SDK now attaches a
+  capture under the module mute (no voice), closes the recorder the 0.12.2 way and stops the
+  capture. Rollback: `LocalAudioTrack.gravixCloseDetachedRepublish = false`.
+- **Normal-camera flips on a phone with one camera, or a flip whose camera fails to open.**
+  flutter_webrtc opens the remaining camera when the asked side has none, so the flip looked like
+  a success and `cameraPosition` / the facing attribute said "back" for the front camera. The
+  flip now compares the device id before and after: the same device reports `noCamera`
+  (`E_NO_CAMERA`) and keeps the position and options as they were. Rollback:
+  `GravixRoomService.flipDetectsSameCamera = false`. When the other camera fails to open (no
+  permission, taken by another app) the previous camera is opened again instead of leaving the
+  track stopped (dark), and the flip reports `failed`. Rollback:
+  `LocalTrack.gravixRestartReopensPrevious = false`. The old capture still stops before the new
+  one opens (two cameras at once is refused or evicts the first on many phones). Fake-tested
+  against the plugin's fallback behaviour; not yet verified on a device.
+- **Some joins went to a far region on one lucky sample (field 2026-11-25: ~52 of ~4,000 BD
+  sessions a day on blr1 instead of dac1, 1.5-7 s RTT).** New `GravixRegionHomeGuard`: the nearest
+  region (the gateway's shortlist[0], else the lowest est RTT) is left only on real evidence: home
+  never answered, or a rival with at least 2 warm samples whose slowest beats home's best by
+  max(30 ms, 20 %). When the guard decides nothing the join uses the token URL / est fallback, not
+  the first region that answered, and a user anchored away from home by an earlier lucky sample
+  goes back when home is repeatedly no worse. Select reason `homeHeld`; the select log shows
+  `home=`. Rollback: `GravixRegionHomeGuard.enabled = false` (the 0.12.2 rule).
+- **`Room.sendSimulateScenario(fullReconnect:)` / `(signalReconnect:)` never reconnected.** The
+  socket was closed without the event that starts a reconnect, so the room stayed disconnected.
+  It now starts the reconnect (test hook only).
+
+### Changed
+- **`videoEffectActive` is false while the effect is disabled** (it meant "attached" before).
+  New `videoEffectAttached` keeps the old meaning (use it for a beauty on/off control).
+  Rollback: `GravixRoomService(videoEffectActiveFollowsEnabled: false)`.
+- **Opt-in idle release:** `GravixRoomService(videoEffectIdleRelease: Duration)` closes a disabled
+  camera-owner effect's engine after that long and hands the room to the normal camera; enabling
+  hands it back. Each swap republishes the camera (a short gap for viewers; `isCameraEnabled`
+  stays true). It waits for camera calls and rejoins in flight, does nothing when the effect does
+  not own the camera, and falls back to the other camera when one fails to open. Default null
+  (off): disabling beauty stays an instant bypass that keeps the engine running (no CPU saving).
+  Not yet measured on a device: keep it off until the CPU saving is measured.
+
+### Docs
+- `GravixBeautyEffect(fps:)` applies only when the camera is opened without a frame rate; in a
+  room the room's rate (24 fps) always wins.
+
 ## 0.12.2 — 2026-11-28
 
 Mute closes the microphone on Android even when the mic is republished while muted, and on

@@ -83,7 +83,27 @@ class GravixRegionChallenger {
 /// - `switched`: the rival won its confirming run;
 /// - `anchorFailed`: the anchor failed, the fastest at once;
 /// - `anchorGone`: the anchor was not measured this run at all (no longer listed).
-enum GravixRegionSelectReason { fastest, kept, confirming, switched, anchorFailed, anchorGone }
+/// - `homeHeld` (2026-11-26): the nearest region ([gravixSelectRegion]'s `home`),
+///   although a rival measured faster -- its lead was not on repeated samples.
+enum GravixRegionSelectReason { fastest, kept, confirming, switched, anchorFailed, anchorGone, homeHeld }
+
+/// The home guard (2026-11-26). Field: about 52 of ~4,000
+/// Bangladesh sessions a day joined blr1 instead of dac1 and then sat at 1.5-7 s server
+/// RTT. On a weak mobile link a region's RTT is the minimum of two warm samples, so ONE
+/// lucky blr1 sample beat a congested dac1 moment; with no anchor yet on that network
+/// (first run, a new carrier key) the plain fastest won, and became the anchor.
+///
+/// With the guard, leaving the nearest region (the gateway's `shortlist[0]`) needs real
+/// evidence: the home region failed (no answer at all), or a rival beat home's best
+/// sample by the keep margin on EVERY one of at least two warm samples. Setting
+/// [enabled] to false is the rollback to the 0.12.1 rule (plain fastest / anchor only).
+abstract final class GravixRegionHomeGuard {
+  /// On by default. Read at the start of every measurement run.
+  static bool enabled = true;
+}
+
+/// Warm samples a rival needs before it can count as faster than the home region.
+const kGravixHomeEvidenceSamples = 2;
 
 class GravixRegionSelection {
   const GravixRegionSelection({required this.region, required this.reason, this.challenger});
@@ -124,7 +144,123 @@ double gravixAnchorMargin(int anchorMs) => math.max(
 ///    At [kGravixRegionConfirmRuns] votes: the fastest (`switched`); before that:
 ///    the anchor (`confirming`) -- when [anchorKnown] says the caller can still
 ///    use it (an `unmeasured` anchor needs a last-known RTT), else the fastest.
+///
+/// [home] (the home guard, [GravixRegionHomeGuard]; null = the rules above, exactly):
+/// the nearest region, with [warmMs] every region's warm samples. When the run would
+/// leave [home] -- no anchor, or the anchor IS home -- and home did not fail, a rival
+/// counts only with >= [kGravixHomeEvidenceSamples] warm samples, at its SLOWEST one
+/// ("clearly faster on repeated samples"):
+/// - home `ok`, no rival with evidence beats it by the margin: home (`homeHeld`, or
+///   `fastest` when home is the plain fastest; `kept` when home is the anchor);
+/// - otherwise, no anchor: the fastest rival with evidence at once; anchor = home: the
+///   rules above over home and the rivals with evidence (a vote, two to switch);
+/// - home `unmeasured` (no answer within the budget, not a failure) and no rival with
+///   evidence: null (no decision; the caller falls back to `shortlist[0]` = home), or
+///   the anchor kept when it is home and [anchorKnown]. [homeColdMs]: home's cold
+///   (first) sample when it gave one -- a rival must then beat it on every warm sample.
+/// - anchored on another region than home: home (`homeHeld`) when home has repeated
+///   evidence of being no worse (every warm sample within the margin of the anchor's
+///   best); else the rules above.
 GravixRegionSelection? gravixSelectRegion(
+  List<GravixRegionSample> samples, {
+  String? anchor,
+  GravixRegionChallenger? challenger,
+  bool anchorKnown = true,
+  String? home,
+  Map<String, List<int>> warmMs = const {},
+  int? homeColdMs,
+}) {
+  if (home != null && (anchor == null || anchor == home)) {
+    final h = samples.where((s) => s.region == home).firstOrNull;
+    if (h != null && h.status != 'failed') {
+      return _gravixSelectHomeGuarded(
+        samples,
+        h,
+        anchor: anchor,
+        challenger: challenger,
+        anchorKnown: anchorKnown,
+        warmMs: warmMs,
+        homeColdMs: homeColdMs,
+      );
+    }
+  }
+  if (home != null && anchor != null && anchor != home) {
+    // Anchored AWAY from home (review 2026-11-30): a user moved to blr1 by one lucky sample
+    // before the guard kept blr1 as the anchor for good (anchorAt refreshes on every run,
+    // and home had to win twice by the margin to get back: dac1 45 ms vs blr1 70 ms never
+    // did). Back home at once when home shows REPEATED evidence of being no worse: every
+    // home warm sample within the keep margin of the anchor's best. Symmetric with leaving,
+    // so one lucky home sample does not pull a user off a far region that is really
+    // faster (Saudi: fra1 159 ms vs doh1 215 ms stays fra1).
+    final h = samples.where((s) => s.region == home && s.ok).firstOrNull;
+    final a = samples.where((s) => s.region == anchor && s.ok).firstOrNull;
+    final hw = warmMs[home] ?? const <int>[];
+    if (h != null &&
+        a != null &&
+        hw.length >= kGravixHomeEvidenceSamples &&
+        hw.reduce(math.max) - a.rttMs! <= gravixAnchorMargin(a.rttMs!)) {
+      return GravixRegionSelection(region: home, reason: GravixRegionSelectReason.homeHeld);
+    }
+  }
+  return _gravixSelectRegion(samples, anchor: anchor, challenger: challenger, anchorKnown: anchorKnown);
+}
+
+GravixRegionSelection? _gravixSelectHomeGuarded(
+  List<GravixRegionSample> samples,
+  GravixRegionSample h, {
+  required String? anchor,
+  required GravixRegionChallenger? challenger,
+  required bool anchorKnown,
+  required Map<String, List<int>> warmMs,
+  required int? homeColdMs,
+}) {
+  // A rival's evidence: its slowest warm sample, when it has enough of them.
+  int? evidence(GravixRegionSample s) {
+    final w = warmMs[s.region] ?? const <int>[];
+    if (!s.ok || w.length < kGravixHomeEvidenceSamples) return null;
+    return w.reduce(math.max);
+  }
+
+  final rivals = [
+    for (final s in samples)
+      if (s.region != h.region && evidence(s) != null) s,
+  ];
+  if (h.ok) {
+    final beaten = rivals.where((s) => h.rttMs! - evidence(s)! > gravixAnchorMargin(h.rttMs!)).toList();
+    if (beaten.isEmpty) {
+      final plainFastest = samples.every((s) => !s.ok || s.rttMs! >= h.rttMs!);
+      return GravixRegionSelection(
+        region: h.region,
+        reason: anchor != null
+            ? GravixRegionSelectReason.kept
+            : (plainFastest ? GravixRegionSelectReason.fastest : GravixRegionSelectReason.homeHeld),
+      );
+    }
+    if (anchor == null) {
+      beaten.sort((a, b) => a.rttMs!.compareTo(b.rttMs!));
+      return GravixRegionSelection(region: beaten.first.region, reason: GravixRegionSelectReason.fastest);
+    }
+    return _gravixSelectRegion([h, ...beaten], anchor: anchor, challenger: challenger, anchorKnown: anchorKnown);
+  }
+  // home unmeasured: no warm number of its own this run. When it answered its cold
+  // request (connect + TLS + one round trip, so well above its real RTT) a rival must at
+  // least beat that on every warm sample: a weak link where home answered once and then
+  // timed out is no reason to take a rival measured at 1.4 s.
+  if (homeColdMs != null) rivals.removeWhere((s) => evidence(s)! >= homeColdMs);
+  if (rivals.isEmpty) {
+    if (anchor != null && anchorKnown) {
+      return GravixRegionSelection(region: h.region, reason: GravixRegionSelectReason.kept);
+    }
+    return null;
+  }
+  if (anchor == null) {
+    rivals.sort((a, b) => a.rttMs!.compareTo(b.rttMs!));
+    return GravixRegionSelection(region: rivals.first.region, reason: GravixRegionSelectReason.fastest);
+  }
+  return _gravixSelectRegion([h, ...rivals], anchor: anchor, challenger: challenger, anchorKnown: anchorKnown);
+}
+
+GravixRegionSelection? _gravixSelectRegion(
   List<GravixRegionSample> samples, {
   String? anchor,
   GravixRegionChallenger? challenger,

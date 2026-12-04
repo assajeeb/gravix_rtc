@@ -638,6 +638,106 @@ void main() {
     });
   });
 
+  // 2026-11-30 (review of bf87085): Room.disconnect() ran its own _cleanUp while the
+  // EngineDisconnectedEvent handler ran a second one nobody awaited; a slow track
+  // teardown let that one's engine.cleanUp() land after the app's next connect()
+  // on the same Room, tearing the new session down.
+  group('connect() waits for the cleanups in flight', () {
+    // the handler's cleanup (keeps the local participant) is the slow one, as when it gets the
+    // track teardown the disconnect's own cleanup then skips
+    void slowHandlerCleanUp(int ms) {
+      Room.gravixDebugBeforeEngineCleanUp = ({required bool disposesLocalParticipant}) async {
+        if (!disposesLocalParticipant) await Future<void>.delayed(Duration(milliseconds: ms));
+      };
+      addTearDown(() => Room.gravixDebugBeforeEngineCleanUp = null);
+    }
+
+    Future<bool> connectAgain(Room r, FakeSignalServer server) async {
+      await r.connect('wss://x.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts()));
+      final ws = server.sockets.last;
+      await settle(800);
+      return r.connectionState == ConnectionState.connected && !ws.closed;
+    }
+
+    for (final single in [true, false]) {
+      test('${single ? '' : 'rollback (old race): '}connect() right after disconnect() while the '
+          'event cleanup still runs: ${single ? 'stays connected' : 'torn down'}', () async {
+        Room.gravixConnectAwaitsCleanUp = single;
+        addTearDown(() => Room.gravixConnectAwaitsCleanUp = true);
+        final (r, server, _) = await make();
+        await r.localParticipant!.setMicrophoneEnabled(true);
+        slowHandlerCleanUp(300);
+        await r.disconnect();
+        expect(await connectAgain(r, server), single);
+      });
+    }
+
+    test('connect() right after the server ended the session waits for that cleanup', () async {
+      final (r, server, _) = await make();
+      await r.localParticipant!.setMicrophoneEnabled(true);
+      var gone = false;
+      r.events.listen((e) async {
+        if (e is RoomDisconnectedEvent) gone = true;
+      });
+      slowHandlerCleanUp(300);
+      server.sockets.last.deliver(
+        lk_rtc.SignalResponse(
+          leave: lk_rtc.LeaveRequest(
+            reason: lk_models.DisconnectReason.PARTICIPANT_REMOVED,
+            action: lk_rtc.LeaveRequest_Action.DISCONNECT,
+          ),
+        ),
+      );
+      await settle(50); // the cleanup is running, the room event not out yet
+      expect(gone, isFalse);
+      expect(await connectAgain(r, server), isTrue);
+    });
+
+    test('a cleanup that never ends holds a connect() only for the bound', () async {
+      final (r, server, _) = await make();
+      await r.localParticipant!.setMicrophoneEnabled(true);
+      final stuck = Completer<void>();
+      Room.gravixDebugBeforeEngineCleanUp = ({required bool disposesLocalParticipant}) async {
+        if (!disposesLocalParticipant) await stuck.future;
+      };
+      final wait = Room.gravixConnectCleanUpWait;
+      Room.gravixConnectCleanUpWait = const Duration(milliseconds: 300);
+      addTearDown(() {
+        Room.gravixDebugBeforeEngineCleanUp = null;
+        Room.gravixConnectCleanUpWait = wait;
+        if (!stuck.isCompleted) stuck.complete();
+      });
+      await r.disconnect();
+      final w = Stopwatch()..start();
+      await r.connect('wss://x.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts()));
+      expect(w.elapsedMilliseconds, inInclusiveRange(250, 2000));
+      expect(r.connectionState, ConnectionState.connected);
+    });
+
+    test('a leave asked while connect() waits for the cleanup wins: no join', () async {
+      final (r, server, _) = await make();
+      await r.localParticipant!.setMicrophoneEnabled(true);
+      slowHandlerCleanUp(300);
+      server.sockets.last.deliver(
+        lk_rtc.SignalResponse(
+          leave: lk_rtc.LeaveRequest(
+            reason: lk_models.DisconnectReason.PARTICIPANT_REMOVED,
+            action: lk_rtc.LeaveRequest_Action.DISCONNECT,
+          ),
+        ),
+      );
+      await settle(50);
+      final sockets = server.sockets.length;
+      final joining = r.connect('wss://x.example', 'tok', connectOptions: ConnectOptions(timeouts: fastTimeouts()));
+      await settle(20);
+      await r.disconnect();
+      await joining.timeout(const Duration(seconds: 3));
+      await settle(300);
+      expect(server.sockets.length, sockets, reason: 'joined after the leave');
+      expect(r.connectionState, ConnectionState.disconnected);
+    });
+  });
+
   group('B: a failed camera enable', () {
     Future<Object?> failedEnable(Future<void> Function() call) async {
       failCamera(true);

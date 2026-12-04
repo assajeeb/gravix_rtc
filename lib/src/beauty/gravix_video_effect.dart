@@ -69,7 +69,10 @@ class GravixVideoEffectTarget {
 /// [GravixRoomService.setVideoEffectEnabled] /
 /// [GravixRoomService.setVideoEffectParams] at any time; the service remembers
 /// the last values and replays them after every successful [attach], so an
-/// effect never has to cache what the app set before the camera was on.
+/// effect never has to cache what the app set before the camera was on. Only
+/// the LAST params map is replayed (replace, not merge): an effect whose maps
+/// are partial updates keeps its own merged copy, as `GravixBeautyEffect`
+/// does.
 ///
 /// ## Honest results (no silent fake success)
 ///
@@ -133,7 +136,9 @@ abstract class GravixVideoEffect {
   /// attached.
   Future<void> detach();
 
-  /// Turn the effect on/off without detaching (a bypass).
+  /// Turn the effect on/off without detaching (a bypass). While off,
+  /// [GravixRoomService.videoEffectActive] is false and
+  /// [GravixRoomService.videoEffectAttached] stays true.
   Future<void> setEnabled(bool enabled);
 
   /// Effect-specific parameters, e.g. `{'smooth': 0.6, 'whiten': 0.3}`. The keys
@@ -141,13 +146,26 @@ abstract class GravixVideoEffect {
   Future<void> setParams(Map<String, Object?> params);
 }
 
+/// An effect that keeps its own merged copy of the params (internal; not
+/// exported). [GravixVideoEffectBinding] hands it every
+/// [GravixRoomService.setVideoEffectParams] map, attached or not, so maps set
+/// while the camera is off still count. The same map object then reaches
+/// [GravixVideoEffect.setParams]; an implementation remembers it once.
+abstract interface class GravixParamsMemory {
+  void rememberParams(Map<String, Object?> params);
+}
+
 /// Drives a [GravixVideoEffect] from the service's camera lifecycle. Internal
 /// to the SDK (the service owns one; not exported from the package barrel);
 /// kept separate so the lifecycle can be tested without a camera.
 class GravixVideoEffectBinding {
-  GravixVideoEffectBinding(this.effect);
+  GravixVideoEffectBinding(this.effect, {this.activeFollowsEnabled = true});
 
   final GravixVideoEffect? effect;
+
+  /// True (0.12.3, default): [active] is false while the effect is disabled.
+  /// False is the 0.12.2 meaning and the rollback: [active] = [attached].
+  final bool activeFollowsEnabled;
 
   /// The effect that opens the camera itself, if any (alone or in a chain).
   GravixCameraEffect? get cameraOwner => switch (effect) {
@@ -156,8 +174,31 @@ class GravixVideoEffectBinding {
     _ => null,
   };
 
-  /// True while the effect reported that it is processing the current track.
+  /// True while the effect reported that it is attached to the current track
+  /// (its [GravixVideoEffect.attach] answered true), enabled or not. The gate
+  /// for every call into the effect.
+  final ValueNotifier<bool> attached = ValueNotifier<bool>(false);
+
+  /// True while the effect really changes the picture: [attached] and enabled
+  /// (with [activeFollowsEnabled]; else the same as [attached]).
   final ValueNotifier<bool> active = ValueNotifier<bool>(false);
+
+  void _syncActive() {
+    if (_disposed) return;
+    active.value = attached.value && (_enabled || !activeFollowsEnabled);
+  }
+
+  // active first, so a listener of [attached] reads the matching [active]
+  void _setAttached(bool v) {
+    active.value = v && (_enabled || !activeFollowsEnabled);
+    attached.value = v;
+  }
+
+  Iterable<GravixParamsMemory> get _memories => switch (effect) {
+    final GravixVideoEffectChain c => c.effects.whereType<GravixParamsMemory>(),
+    final GravixParamsMemory m => [m],
+    _ => const [],
+  };
 
   bool _enabled = true;
   Map<String, Object?>? _params;
@@ -197,7 +238,7 @@ class GravixVideoEffectBinding {
     } else {
       debugPrint('video effect "${fx.name}" is not processing $target (attach answered false)');
     }
-    active.value = ok;
+    _setAttached(ok);
     return ok;
   }
 
@@ -206,7 +247,7 @@ class GravixVideoEffectBinding {
     final fx = effect;
     final wasAttached = _target != null;
     _target = null;
-    if (!_disposed) active.value = false;
+    if (!_disposed) _setAttached(false);
     if (fx == null || !wasAttached) return;
     try {
       await fx.detach();
@@ -217,21 +258,30 @@ class GravixVideoEffectBinding {
 
   Future<void> setEnabled(bool enabled) async {
     _enabled = enabled;
+    _syncActive();
     final fx = effect;
-    if (fx == null || !active.value) return;
+    if (fx == null || !attached.value) return;
     await fx.setEnabled(enabled);
   }
 
   Future<void> setParams(Map<String, Object?> params) async {
     _params = Map<String, Object?>.unmodifiable(params);
+    for (final m in _memories) {
+      try {
+        m.rememberParams(_params!);
+      } catch (e) {
+        debugPrint('video effect params not remembered: $e');
+      }
+    }
     final fx = effect;
-    if (fx == null || !active.value) return;
+    if (fx == null || !attached.value) return;
     await fx.setParams(_params!);
   }
 
   Future<void> dispose() async {
     await onCameraStopped();
     _disposed = true;
+    attached.dispose();
     active.dispose();
   }
 }
@@ -259,7 +309,63 @@ abstract class GravixCameraEffect extends GravixVideoEffect {
   Future<LocalVideoTrack> openCamera(CameraCaptureOptions options);
 
   /// Flips front ↔ back on the open camera; returns the new position.
+  ///
+  /// When the flip cannot happen, throw a [GravixCameraSwitchException] with a
+  /// code (`E_NO_CAMERA`: no camera on the other side; the current one keeps
+  /// running). [GravixRoomService.switchCamera] reports it to the app as a
+  /// [GravixCameraSwitchResult].
   Future<CameraPosition> switchCamera();
+}
+
+/// A camera flip that did not happen; thrown by [GravixCameraEffect.switchCamera].
+class GravixCameraSwitchException implements Exception {
+  const GravixCameraSwitchException(this.code, [this.message]);
+
+  /// `E_NO_CAMERA` (no camera on the other side) or the platform's code.
+  final String code;
+  final String? message;
+
+  @override
+  String toString() => 'GravixCameraSwitchException($code): $message';
+}
+
+/// How a [GravixRoomService.switchCamera] call ended.
+enum GravixCameraSwitchStatus {
+  /// The camera flipped; [GravixCameraSwitchResult.position] is the new side.
+  switched,
+
+  /// No camera on the other side (code `E_NO_CAMERA`); the current camera keeps
+  /// running and the position is unchanged.
+  noCamera,
+
+  /// Nothing to flip: no camera track is published (camera off, not joined).
+  noCameraTrack,
+
+  /// Any other failure; see [GravixCameraSwitchResult.code] / `error`.
+  failed,
+}
+
+/// The result of [GravixRoomService.switchCamera] (0.12.3). The call never
+/// throws; check [ok] or [status].
+@immutable
+class GravixCameraSwitchResult {
+  const GravixCameraSwitchResult(this.status, this.position, {this.code, this.error});
+
+  final GravixCameraSwitchStatus status;
+
+  /// The camera side after the call (unchanged unless [ok]).
+  final CameraPosition position;
+
+  /// The error code when the flip failed (`E_NO_CAMERA`, a platform code), else null.
+  final String? code;
+
+  /// The error behind a failure, for logs.
+  final Object? error;
+
+  bool get ok => status == GravixCameraSwitchStatus.switched;
+
+  @override
+  String toString() => 'GravixCameraSwitchResult(${status.name}, ${position.name}${code == null ? '' : ', $code'})';
 }
 
 /// Several effects run as one, in order, for `GravixRoomService(videoEffects:)`.

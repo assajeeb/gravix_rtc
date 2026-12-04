@@ -57,7 +57,7 @@ export 'src/connect/gravix_signal_isolate.dart';
 export 'src/connect/gravix_restart_strategy.dart';
 export 'src/beauty/default_gravix_beauty_filter.dart';
 export 'src/beauty/gravix_beauty_filter.dart';
-export 'src/beauty/gravix_video_effect.dart' hide GravixVideoEffectBinding, GravixVideoEffectChain;
+export 'src/beauty/gravix_video_effect.dart' hide GravixVideoEffectBinding, GravixVideoEffectChain, GravixParamsMemory;
 export 'src/beauty/gravix_beauty_effect.dart';
 export 'package:gravix_effects_webrtc/gravix_effects_webrtc.dart'
     show
