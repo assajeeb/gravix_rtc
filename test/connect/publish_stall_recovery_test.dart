@@ -84,7 +84,7 @@ void main() {
       final r = Rig();
       expect(await r.run(), GravixPublishStallEnd.reconnected);
       expect(r.reconnects, hasLength(1));
-      expect(r.reconnects.single, contains('publish stall 1/2'));
+      expect(r.reconnects.single, contains('publish stall 1/1'));
       expect(r.reconnects.single, contains('190 kbps'));
       expect(r.budget.recoveries, 1);
       expect(r.reads, 5, reason: '5 stalled samples after the grace');
@@ -134,18 +134,6 @@ void main() {
       expect(r.reconnects, isEmpty);
       expect(r.budget.recoveries, 0);
       expect(r.logs.any((l) => l.startsWith('clear: estimate ok')), isTrue);
-    });
-
-    test('at most 2 full reconnects per call; a third publish is not watched', () async {
-      final r = Rig();
-      // the republish after each full reconnect starts a new watch on the same budget
-      expect(await r.run(), GravixPublishStallEnd.reconnected);
-      expect(await r.run(), GravixPublishStallEnd.reconnected);
-      final readsBefore = r.reads;
-      expect(await r.run(), GravixPublishStallEnd.capped);
-      expect(r.reconnects, hasLength(2));
-      expect(r.reconnects.last, contains('publish stall 2/2'));
-      expect(r.reads, readsBefore, reason: 'a capped call reads no stats');
     });
 
     test('a bad network does not trigger: high media rtt, loss, or a slow signalling path', () async {
@@ -281,6 +269,277 @@ void main() {
     });
   });
 
+  // 0.12.5 (publishStallConservative, on by default): 1 reconnect per call, then the link is
+  // marked narrow; a reconnect only when the whole low window is a clean link.
+  group('conservative reconnect (0.12.5)', () {
+    GravixPublishStallSample low({int rttMs = 60, double? loss = 0, num? sent}) => GravixPublishStallSample(
+      availBps: 190000,
+      rtt: Duration(milliseconds: rttMs),
+      maxLoss: loss,
+      sentBytes: sent,
+      wantedBps: 1700000,
+    );
+
+    test('defaults: 1 reconnect, link gate on; asV0124: 2 reconnects, no gate, the rest kept', () {
+      const d = GravixPublishStallConfig();
+      expect(d.maxRecoveries, 1);
+      expect(d.linkGate, isTrue);
+      final old = const GravixPublishStallConfig(samplesToAct: 3, earlyTrigger: true).asV0124();
+      expect(old.maxRecoveries, 2);
+      expect(old.linkGate, isFalse);
+      expect(old.samplesToAct, 3);
+      expect(old.earlyTrigger, isTrue);
+      expect(old.lowAvailBps, d.lowAvailBps);
+    });
+
+    test('clean link: 1 full reconnect, then still low = narrow, then never again', () async {
+      final r = Rig();
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      expect(r.reconnects.single, contains('publish stall 1/1'));
+      expect(r.logs.any((l) => l.startsWith('link gate: clean') && l.contains('cause=clean-link')), isTrue);
+      expect(r.logs.last, contains('cause=stuck-estimate'));
+      expect(r.budget.narrow, isFalse);
+
+      // the republish after the reconnect: watched on, the estimate is still low
+      expect(await r.run(), GravixPublishStallEnd.narrow);
+      expect(r.budget.narrow, isTrue);
+      expect(r.reconnects, hasLength(1));
+      expect(r.logs.last, startsWith('stop: narrow:'));
+      expect(r.logs.last, contains('cause=narrow-link'));
+
+      // any later publish of the call: no stats read, no reconnect
+      final readsBefore = r.reads;
+      expect(await r.run(), GravixPublishStallEnd.capped);
+      expect(r.reads, readsBefore, reason: 'a narrow call reads no stats');
+      expect(r.reconnects, hasLength(1));
+      expect(r.logs.last, contains('cause=narrow-link'));
+    });
+
+    test('a narrow link stays narrow: a later clean-looking publish does not reconnect', () async {
+      final r = Rig();
+      r.budget
+        ..recoveries = 1
+        ..narrow = true;
+      expect(await r.run(), GravixPublishStallEnd.capped);
+      expect(r.reconnects, isEmpty);
+      // the mark itself ends the watch, at once (without it this watch reads stats again
+      // and ends `narrow`, not `capped`)
+      expect(r.reads, 0);
+      expect(r.logs.last, contains('the link was marked narrow in this call'));
+      expect(r.logs.last, contains('cause=narrow-link'));
+
+      // the same call without the mark: watched on
+      Rig.resetClock();
+      final unmarked = Rig();
+      unmarked.budget.recoveries = 1;
+      expect(await unmarked.run(), isNot(GravixPublishStallEnd.capped));
+      expect(unmarked.reads, greaterThan(0));
+    });
+
+    test('the reconnect cured the flow: not narrow', () async {
+      final r = Rig();
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      r.sample = (_) => good;
+      expect(await r.run(), GravixPublishStallEnd.windowOver);
+      expect(r.budget.narrow, isFalse);
+      expect(r.reconnects, hasLength(1));
+      expect(r.logs.last, contains('not low after the reconnect'));
+    });
+
+    test('lossy link: no reconnect, cause=lossy-link', () async {
+      final r = Rig()..sample = (_) => low(loss: 0.1);
+      expect(await r.run(), GravixPublishStallEnd.windowOver);
+      expect(r.reconnects, isEmpty);
+      expect(r.budget.recoveries, 0);
+      final skips = r.logs.where((l) => l.startsWith('skip:')).toList();
+      expect(skips, isNotEmpty);
+      expect(skips.first, contains('loss median 0.100'));
+      expect(skips.first, contains('cause=lossy-link'));
+    });
+
+    test('one bad sample in a window still vetoes (the 0.12.4 per-sample limits are kept)', () async {
+      var n = 0;
+      final lossy = Rig()..sample = (_) => low(loss: n++ % 5 == 1 ? 0.3 : 0);
+      expect(await lossy.run(), GravixPublishStallEnd.windowOver);
+      expect(lossy.reconnects, isEmpty);
+      expect(lossy.logs.firstWhere((l) => l.startsWith('skip:')), contains('cause=lossy-link'));
+
+      Rig.resetClock();
+      n = 0;
+      final spike = Rig()..sample = (_) => low(rttMs: n++ % 5 == 2 ? 900 : 60);
+      expect(await spike.run(), GravixPublishStallEnd.windowOver);
+      expect(spike.reconnects, isEmpty);
+      expect(spike.logs.firstWhere((l) => l.startsWith('skip:')), contains('rtt 900 ms'));
+    });
+
+    test('high RTT: no reconnect, cause=lossy-link', () async {
+      final r = Rig()..sample = (_) => low(rttMs: 800);
+      expect(await r.run(), GravixPublishStallEnd.windowOver);
+      expect(r.reconnects, isEmpty);
+      final skips = r.logs.where((l) => l.startsWith('skip:')).toList();
+      expect(skips, isNotEmpty);
+      expect(skips.first, contains('rtt median 800 ms'));
+      expect(skips.first, contains('cause=lossy-link'));
+    });
+
+    test('rising RTT under 300 ms: no reconnect (0.12.4 reconnected here)', () async {
+      // each window: 60, 80, 100, 120, 140 ms: every sample is "clean" alone, the last is 2.3 x the lowest
+      GravixPublishStallSample rising(int i) => low(rttMs: 60 + 20 * (i % 5));
+      var n = 0;
+      final r = Rig()..sample = (_) => rising(n++);
+      expect(await r.run(), GravixPublishStallEnd.windowOver);
+      expect(r.reconnects, isEmpty);
+      final skip = r.logs.firstWhere((l) => l.startsWith('skip:'));
+      expect(skip, contains('rtt rising: last 140 ms'));
+      expect(skip, contains('cause=lossy-link'));
+
+      Rig.resetClock();
+      n = 0;
+      final old = Rig(config: const GravixPublishStallConfig().asV0124())..sample = (_) => rising(n++);
+      expect(await old.run(), GravixPublishStallEnd.reconnected);
+    });
+
+    test('RTT may end at max(1.5 x the minimum, minimum + 50 ms)', () {
+      const cfg = GravixPublishStallConfig();
+      GravixPublishStallLinkVerdict of(List<int> rtts) =>
+          gravixPublishStallLinkVerdict([for (final ms in rtts) (sample: low(rttMs: ms), sendBps: null)], cfg);
+      // a small RTT: the +50 ms slack rules (20 -> 31 ms is not a rise)
+      expect(of([20, 22, 25, 28, 31]).clean, isTrue);
+      expect(of([20, 22, 25, 28, 70]).clean, isTrue);
+      expect(of([20, 22, 25, 28, 71]).cause, 'lossy-link');
+      expect(of([60, 70, 60, 80, 110]).clean, isTrue);
+      expect(of([60, 70, 60, 80, 111]).cause, 'lossy-link');
+      // a larger RTT: 1.5 x rules (160 -> 240 ms passes, 241 does not)
+      expect(of([160, 170, 180, 200, 240]).clean, isTrue);
+      expect(of([160, 170, 180, 200, 241]).cause, 'lossy-link');
+      // a spike that came back is not a rising RTT
+      expect(of([60, 200, 60, 60, 70]).clean, isTrue);
+      expect(of([290, 310, 320, 330, 300]).cause, 'lossy-link', reason: 'median 310 ms > 300 ms');
+    });
+
+    test('send rate far below the estimate and at or above 150 kbps: the encoder is the limiter', () async {
+      var bytes = 0;
+      // 20000 bytes per 1 s sample = 160 kbps of a 380 kbps estimate (ratio 0.42)
+      final r = Rig()
+        ..sample = (_) => GravixPublishStallSample(
+          availBps: 380000,
+          rtt: const Duration(milliseconds: 60),
+          maxLoss: 0,
+          sentBytes: bytes += 20000,
+          wantedBps: 1700000,
+        );
+      expect(await r.run(), GravixPublishStallEnd.windowOver);
+      expect(r.reconnects, isEmpty);
+      final skip = r.logs.firstWhere((l) => l.startsWith('skip:'));
+      expect(skip, contains('send rate 160 kbps'));
+      expect(skip, contains('cause=encoder-limited'));
+    });
+
+    test('an idle or static scene (send under half the estimate and under 150 kbps) passes: ratio=idle', () async {
+      var bytes = 0;
+      // 5000 bytes per 1 s sample = 40 kbps of a 190 kbps estimate
+      final r = Rig()..sample = (_) => low(sent: bytes += 5000);
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      expect(r.reconnects, hasLength(1));
+      final gate = r.logs.firstWhere((l) => l.startsWith('link gate: clean'));
+      expect(gate, contains('ratio=idle'));
+      expect(gate, contains('cause=clean-link'));
+    });
+
+    test('send rate near the estimate (the stuck Redmi: ~150 of 190 kbps) reconnects', () async {
+      var bytes = 0;
+      final r = Rig()..sample = (_) => low(sent: bytes += 18750);
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      expect(r.logs.any((l) => l.startsWith('stalled:') && l.contains('send=150kbps')), isTrue);
+    });
+
+    test('missing stats = clean: no loss, no bytesSent still reconnects, once', () async {
+      final r = Rig()
+        ..sample = (_) =>
+            const GravixPublishStallSample(availBps: 190000, rtt: Duration(milliseconds: 60), wantedBps: 1700000);
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      expect(await r.run(), GravixPublishStallEnd.narrow);
+      expect(await r.run(), GravixPublishStallEnd.capped);
+      expect(r.reconnects, hasLength(1));
+    });
+
+    test('every stop line carries a cause', () async {
+      final r = Rig()..sample = (_) => good;
+      await r.run();
+      expect(r.logs.last, startsWith('stop: windowOver:'));
+      expect(r.logs.last, contains('cause=no-stall'));
+      final off = Rig()..enabled = false;
+      await off.run();
+      expect(off.logs.last, contains('cause=switched-off'));
+    });
+
+    test('sample from stats: sentBytes sums the video layers', () {
+      rtc.StatsReport rep(String id, String type, Map<String, dynamic> v) => rtc.StatsReport(id, type, 0, v);
+      final s = gravixPublishStallSampleOf(
+        [
+          rep('OQ', 'outbound-rtp', {'kind': 'video', 'bytesSent': 1000}),
+          rep('OF', 'outbound-rtp', {'kind': 'video', 'bytesSent': 500}),
+          rep('OA', 'outbound-rtp', {'kind': 'audio', 'bytesSent': 9000}),
+        ],
+        {},
+        null,
+      );
+      expect(s.sentBytes, 1500);
+      expect(gravixPublishStallSampleOf([], {}, null).sentBytes, isNull);
+    });
+  });
+
+  // GravixRecoveryOptions(publishStallConservative: false) = GravixPublishStallConfig.asV0124()
+  group('rollback: the 0.12.4 behaviour', () {
+    Rig old() => Rig(config: const GravixPublishStallConfig().asV0124());
+
+    test('a stuck-low estimate on a clean path triggers a full reconnect (1/2)', () async {
+      final r = old();
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      expect(r.reconnects.single, contains('publish stall 1/2'));
+      expect(r.reads, 5);
+      expect(r.logs.any((l) => l.startsWith('link gate') || l.startsWith('skip:')), isFalse);
+    });
+
+    test('at most 2 full reconnects per call; a third publish is not watched', () async {
+      final r = old();
+      // the republish after each full reconnect starts a new watch on the same budget
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      expect(await r.run(), GravixPublishStallEnd.reconnected);
+      final readsBefore = r.reads;
+      expect(await r.run(), GravixPublishStallEnd.capped);
+      expect(r.reconnects, hasLength(2));
+      expect(r.reconnects.last, contains('publish stall 2/2'));
+      expect(r.reads, readsBefore, reason: 'a capped call reads no stats');
+      expect(r.budget.narrow, isFalse, reason: 'no narrow mark in 0.12.4');
+    });
+
+    test('no link gate: an idle encoder or one lossy sample is judged per sample, as before', () async {
+      var bytes = 0;
+      final idle = old()
+        ..sample = (_) => GravixPublishStallSample(
+          availBps: 190000,
+          rtt: const Duration(milliseconds: 60),
+          maxLoss: 0,
+          sentBytes: bytes += 5000,
+          wantedBps: 1700000,
+        );
+      expect(await idle.run(), GravixPublishStallEnd.reconnected);
+
+      Rig.resetClock();
+      final lossy = old()
+        ..sample = (_) => const GravixPublishStallSample(
+          availBps: 190000,
+          rtt: Duration(milliseconds: 60),
+          maxLoss: 0.1,
+          wantedBps: 1700000,
+        );
+      expect(await lossy.run(), GravixPublishStallEnd.windowOver);
+      expect(lossy.reconnects, isEmpty);
+      expect(lossy.logs, isNot(contains(startsWith('stalled:'))));
+    });
+  });
+
   group('sample from stats', () {
     rtc.StatsReport rep(String id, String type, Map<String, dynamic> v) => rtc.StatsReport(id, type, 0, v);
 
@@ -334,6 +593,13 @@ void main() {
       expect(off.publishStallRecovery, isFalse);
       expect(off.publishStallEarlyTrigger, isTrue);
       expect(off.copyWith().publishStallRecovery, isFalse);
+      // 0.12.5: conservative by default; false = 0.12.4
+      expect(const GravixRecoveryOptions().publishStallConservative, isTrue);
+      expect(off.publishStallConservative, isTrue);
+      final old = const GravixRecoveryOptions().copyWith(publishStallConservative: false);
+      expect(old.publishStallConservative, isFalse);
+      expect(old.copyWith().publishStallConservative, isFalse);
+      expect(old.publishStallRecovery, isTrue);
     });
   });
 
@@ -411,8 +677,18 @@ void main() {
       );
     });
 
-    test('a flow that stays stuck gets 2 full reconnects in the call, no more', () async {
+    test('a flow that stays stuck gets 1 full reconnect in the call, no more (missing stats = clean)', () async {
+      // the fake stats carry a candidate pair only: no loss, no bytesSent
       await hostWithCamera();
+      final dials = server.dials.length;
+      bool fullJoins(int n) => server.dials.skip(dials).where((u) => !isResume(u)).length >= n;
+      expect(await eventually(() => fullJoins(1), timeout: const Duration(seconds: 3)), isTrue);
+      await settle(1200); // a second would come ~100 ms after the republish
+      expect(server.dials.skip(dials).where((u) => !isResume(u)), hasLength(1));
+    });
+
+    test('publishStallConservative false (0.12.4): 2 full reconnects in the call, no more', () async {
+      await hostWithCamera(recovery: const GravixRecoveryOptions(publishStallConservative: false));
       final dials = server.dials.length;
       bool fullJoins(int n) => server.dials.skip(dials).where((u) => !isResume(u)).length >= n;
       expect(await eventually(() => fullJoins(2), timeout: const Duration(seconds: 4)), isTrue);

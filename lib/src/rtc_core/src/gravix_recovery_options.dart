@@ -66,6 +66,7 @@ class GravixRecoveryOptions {
     this.reconnectGiveUpAfter = const Duration(seconds: 150),
     this.publishStallRecovery = true,
     this.publishStallEarlyTrigger = false,
+    this.publishStallConservative = true,
   });
 
   /// GRAVIX (0.10.2): the 0.10.1 reconnect timing (dials wait out their timeout, the 7 s
@@ -636,7 +637,8 @@ class GravixRecoveryOptions {
   /// 400 kbps on a clean path (media round trip <= 300 ms, loss <= 2 %, signalling round trip not
   /// slow) for 5 one-second samples after a 3 s grace, while the encodings want >= 500 kbps. The
   /// flow itself is capped at ~190 kbps; an ICE restart or an estimator re-seed did not help, a new
-  /// connection always did. So: a full reconnect, at most 2 per call, none 60 s after the call's
+  /// connection always did. So: a full reconnect, at most 1 per call (0.12.4: 2, see
+  /// [publishStallConservative]), none 60 s after the call's
   /// first camera publish, none while the camera is muted or a reconnect / region move runs.
   /// Android only, as in RN (the stall was seen there). See gravix_publish_stall_watch.dart.
   /// Logs: `[GravixPubStall]`. False: off (the 0.12.3 behaviour).
@@ -645,8 +647,24 @@ class GravixRecoveryOptions {
   /// GRAVIX (2026-12-05): with [publishStallRecovery], also reconnect within the first 5 s of the
   /// camera publish when the media round trip stays above max(500 ms, 5 x the signalling round
   /// trip) for 2 samples (stuck joins: 0.7-3.7 s vs tens of ms). Unmeasured hypothesis, so off by
-  /// default; shares the cap of 2 and the 60 s window.
+  /// default; shares the cap and the 60 s window. It acts on a high round trip, so the link gate
+  /// of [publishStallConservative] does not apply to it.
   final bool publishStallEarlyTrigger;
+
+  /// GRAVIX (0.12.5, 2026-12-05): with [publishStallRecovery], the reconnect is conservative. The
+  /// low estimate is most likely a real per-flow cap (600 kbps forced on a stuck flow took the
+  /// round trip to 5-9 s) and no major vendor reconnects because bandwidth is low. True:
+  ///  - at most 1 full reconnect per call. The republish after it is watched on: an estimate
+  ///    still below 400 kbps for 5 samples marks the link narrow for the rest of the call
+  ///    (`cause=narrow-link`), and no stall reconnect follows;
+  ///  - a reconnect only when the whole low window is a clean link: median loss <= 2 %, median
+  ///    media round trip <= 300 ms with the last sample at most max(1.5 x the window's lowest,
+  ///    lowest + 50 ms), and the camera's send rate at least half the estimate (else the encoder is
+  ///    the limiter; a rate also under 150 kbps is an idle scene and passes). A window
+  ///    that fails is skipped (`cause=lossy-link` / `cause=encoder-limited`) and the watch goes
+  ///    on. A value the stats do not carry passes its check.
+  /// False: the 0.12.4 behaviour exactly (2 reconnects per call, each sample checked on its own).
+  final bool publishStallConservative;
 
   GravixRecoveryOptions copyWith({
     bool? upstreamReconnectFixes,
@@ -714,6 +732,7 @@ class GravixRecoveryOptions {
     Duration? reconnectGiveUpAfter,
     bool? publishStallRecovery,
     bool? publishStallEarlyTrigger,
+    bool? publishStallConservative,
   }) => GravixRecoveryOptions(
     upstreamReconnectFixes: upstreamReconnectFixes ?? this.upstreamReconnectFixes,
     measuredRegionFailover: measuredRegionFailover ?? this.measuredRegionFailover,
@@ -780,5 +799,6 @@ class GravixRecoveryOptions {
     reconnectGiveUpAfter: reconnectGiveUpAfter ?? this.reconnectGiveUpAfter,
     publishStallRecovery: publishStallRecovery ?? this.publishStallRecovery,
     publishStallEarlyTrigger: publishStallEarlyTrigger ?? this.publishStallEarlyTrigger,
+    publishStallConservative: publishStallConservative ?? this.publishStallConservative,
   );
 }

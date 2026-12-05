@@ -100,8 +100,12 @@ class CameraCaptureOptions extends VideoCaptureOptions {
         ];
       }
     }
-    if (maxFrameRate != null) {
-      constraints['frameRate'] = {'max': maxFrameRate};
+    final fps = maxFrameRate;
+    if (fps != null) {
+      // GRAVIX (0.13.0): the native plugins read a plain number only (Android: a number, or
+      // `ideal` through a broken lookup; iOS: a number, or `ideal` as a string). `{'max': 24}`
+      // was ignored there and the camera was asked for 30 fps. The web keeps the max.
+      constraints['frameRate'] = kIsWeb ? {'max': fps} : (fps == fps.roundToDouble() ? fps.round() : fps);
     }
     return constraints;
   }

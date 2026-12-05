@@ -456,16 +456,26 @@ List<String> gravixRegionFallbackLadder({
 /// Whether trying another region could change the outcome. A refused token will
 /// be refused everywhere - the same key signs for every cluster - so it is
 /// surfaced at once instead of being retried down the ladder.
+/// 0.12.5: [error] is the server's 401 (the token is not valid for that server).
+bool gravixIsUnauthorized(Object error) =>
+    error is ConnectException && error.reason == ConnectionErrorReason.NotAllowed && error.statusCode == 401;
+
 bool gravixIsRegionRetryable(Object error) =>
     !(error is ConnectException && error.reason == ConnectionErrorReason.NotAllowed);
 
 /// Calls [attempt] with each of [urls] in turn and returns the url that
 /// succeeded. Rethrows the LAST error once every url has been tried, and
 /// rethrows immediately an error for which [isRetryable] is false.
+///
+/// [appUrl] (0.12.5): the url the app / its token server gave, when the SDK dials its own
+/// pick first. A rung other than it answering 401 (the token is not for that server: the
+/// app's url may be another fleet with its own keys) is followed ONCE by [appUrl], whose
+/// result stands. Any other refusal still ends the ladder at once.
 Future<String> gravixConnectWithLadder({
   required List<String> urls,
   required Future<void> Function(String url) attempt,
   bool Function(Object error) isRetryable = gravixIsRegionRetryable,
+  String? appUrl,
 }) async {
   assert(urls.isNotEmpty, 'there is always at least the pinned url');
   for (var i = 0; i < urls.length; i++) {
@@ -473,6 +483,14 @@ Future<String> gravixConnectWithLadder({
       await attempt(urls[i]);
       return urls[i];
     } catch (e) {
+      if (appUrl != null && urls[i] != appUrl && gravixIsUnauthorized(e)) {
+        GravixRegionLog.step(
+          'ladder',
+          'pick=${Uri.tryParse(urls[i])?.host ?? '?'} refused cause=unauthorized(401) -> the app url ${Uri.tryParse(appUrl)?.host ?? '?'} once',
+        );
+        await attempt(appUrl);
+        return appUrl;
+      }
       if (i == urls.length - 1 || !isRetryable(e)) rethrow;
       debugPrint('🌍 region ${urls[i]} refused the connection ($e); trying ${urls[i + 1]}');
     }

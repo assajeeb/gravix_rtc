@@ -178,7 +178,14 @@ class _PendingDial {
 }
 
 // commands (app -> signal isolate)
-const _kDial = 0, _kSend = 1, _kClose = 2, _kSbOpen = 3, _kSbReopenAll = 4, _kSbCloseAll = 5, _kSendPing = 6;
+const _kDial = 0,
+    _kSend = 1,
+    _kClose = 2,
+    _kSbOpen = 3,
+    _kSbReopenAll = 4,
+    _kSbCloseAll = 5,
+    _kSendPing = 6,
+    _kSbClose = 7;
 // events (signal isolate -> app)
 const _kReady = 10,
     _kDialOk = 11,
@@ -546,6 +553,13 @@ abstract final class GravixSignalIsolateRuntime {
     } catch (_) {}
   }
 
+  /// GRAVIX (0.12.5): [GravixSignalStandby.close] in the signal isolate.
+  static Future<void> standbyClose(String url, String token) async {
+    try {
+      await _request((id) => <Object?>[_kSbClose, id, url, token]);
+    } catch (_) {}
+  }
+
   /// The signal isolate's standby pool as of its last reply (empty before the
   /// isolate is up).
   static Map<String, List<int?>> get standbySnapshot => _ready?.standby ?? const {};
@@ -627,6 +641,14 @@ Future<void> _signalIsolateMain(List<Object?> args) async {
           GravixSignalStandby.closeAll().whenComplete(
             () => out.send(<Object?>[_kReply, id, null, GravixSignalStandby.snapshot()]),
           ),
+        );
+      case _kSbClose:
+        final id = m[1] as int;
+        unawaited(
+          GravixSignalStandby.close(
+            m[2] as String,
+            m[3] as String,
+          ).whenComplete(() => out.send(<Object?>[_kReply, id, null, GravixSignalStandby.snapshot()])),
         );
     }
   };

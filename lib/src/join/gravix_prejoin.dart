@@ -714,6 +714,7 @@ class GravixPrejoin {
     try {
       room = _room = _createRoom();
       room.gravixHomeRegion = t.homeRegion;
+      room.gravixUrlChosen = true; // 0.12.5: the target's url is the join's pick
     } catch (e) {
       _error = e;
       mark(GravixJoinEventKind.connectFailed, e.runtimeType.toString(), 'createRoom threw ${e.runtimeType}');

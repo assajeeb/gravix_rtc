@@ -84,7 +84,7 @@ void main() {
       await service.connect(url: sgp, token: 'jwt', regionProbe: true, regionUrls: const [sgp, blr, fra]),
       isFalse,
     );
-    expect(tried, [blr]);
+    expect(tried, [blr], reason: "an app's own region list: no app-url retry after a 401 (0.13.0 keeps it)");
   });
 
   test('the connection report names the url the ladder actually reached', () async {

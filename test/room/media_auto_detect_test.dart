@@ -6,6 +6,8 @@ import 'dart:convert';
 
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
+import 'package:gravix_rtc/src/beauty/gravix_video_effect.dart';
 import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_media.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_shortlist.dart';
@@ -21,6 +23,7 @@ import 'package:gravix_rtc/src/rtc_core/src/proto/gravixcloud_rtc.pb.dart' as lk
 import 'package:gravix_rtc/src/rtc_core/src/support/region_url_provider.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/audio.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/engine_mic_mute.dart';
+import 'package:gravix_rtc/src/rtc_core/src/track/local/local.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/music_voice_mute.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/video.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/options.dart';
@@ -427,7 +430,12 @@ void main() {
         svc = null;
       });
 
-      Future<(GravixRoomService, FakeSignalServer)> service(String url, String region, {bool refuse = false}) async {
+      Future<(GravixRoomService, FakeSignalServer)> service(
+        String url,
+        String region, {
+        bool refuse = false,
+        GravixVideoEffect? effect,
+      }) async {
         final server = FakeSignalServer()
           ..joinResponse = ((uri) => fakeJoinResponse())
           ..answerOffers = true
@@ -436,6 +444,7 @@ void main() {
         autoConnectPcs(pcs);
         final s = svc = GravixRoomService(
           applyMic: (_) async {},
+          videoEffect: effect,
           reconnectPolicy: FastPolicy(),
           createRoom: (options) => Room(
             engine: Engine(
@@ -508,6 +517,80 @@ void main() {
         unawaited(s.setCameraEnabled(true));
         expect(await eventually(() => s.isCameraEnabled.value), isTrue, reason: lines.join('\n'));
         cameraIsUp(s);
+      });
+
+      // 0.13.0 (2026-12-06, viewers on the low layer after an unmute): camera off closes the camera
+      group('camera off stops the capture', () {
+        tearDown(() => GravixRoomService.stopCameraCaptureOnMute = true);
+
+        List<String?> facings(FakeSignalServer server) => [
+          for (final ws in server.sockets)
+            for (final q in ws.sent)
+              if (q.hasUpdateMetadata()) q.updateMetadata.attributes['cameraFacing'],
+        ];
+
+        test('off closes the camera; on opens a new one on the same publication, effect and facing again', () async {
+          final effect = _RecordingEffect();
+          final (s, server) = await service('wss://doh1.example', 'doh1', effect: effect);
+          expect(await s.setCameraEnabled(true), isTrue, reason: lines.join('\n'));
+          cameraIsUp(s);
+          final pub = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!;
+          expect(captureCount(), 1);
+          expect(effect.attached, ['cap-1']);
+          final facingsBefore = facings(server).length;
+          expect(capturesStopped(), 0);
+
+          expect(await s.setCameraEnabled(false), isTrue);
+          expect(pub.muted, isTrue);
+          expect(capturesStopped(), greaterThan(0), reason: 'the camera is closed while off');
+          expect(effect.detaches, 1);
+
+          expect(await s.setCameraEnabled(true), isTrue);
+          cameraIsUp(s);
+          expect(identical(s.localParticipant!.getTrackPublicationBySource(TrackSource.camera), pub), isTrue);
+          expect(captureCount(), 2, reason: 'a fresh capture');
+          expect(pub.track!.mediaStreamTrack.id, 'cap-2');
+          expect(effect.attached, ['cap-1', 'cap-2'], reason: 'the effect is on the new capture');
+          final after = facings(server);
+          expect(after.length, greaterThan(facingsBefore));
+          expect(after.last, 'front');
+        });
+
+        test('rollback, stopCameraCaptureOnMute = false: the camera stays open while off', () async {
+          GravixRoomService.stopCameraCaptureOnMute = false;
+          final (s, _) = await service('wss://doh1.example', 'doh1');
+          expect(await s.setCameraEnabled(true), isTrue, reason: lines.join('\n'));
+          expect(await s.setCameraEnabled(false), isTrue);
+          expect(capturesStopped(), 0);
+          expect(await s.setCameraEnabled(true), isTrue);
+          cameraIsUp(s);
+          expect(captureCount(), 1);
+        });
+      });
+
+      test('the camera is asked for 24 fps as a plain number (the native plugins ignore {max: 24})', () async {
+        Object? asked;
+        final m = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        m.setMockMethodCallHandler(const MethodChannel('FlutterWebRTC.Method'), (call) async {
+          if (call.method != 'getUserMedia') return null;
+          asked = ((call.arguments as Map)['constraints'] as Map)['video'];
+          return <String, dynamic>{
+            'streamId': 's',
+            'audioTracks': <dynamic>[],
+            'videoTracks': <dynamic>[
+              <String, dynamic>{'id': 'c', 'label': 'camera', 'kind': 'video', 'enabled': true},
+            ],
+          };
+        });
+        final stream = await LocalTrack.createStream(
+          const CameraCaptureOptions(params: VideoParametersPresets.h540_169, maxFrameRate: 24),
+        );
+        expect(stream.getVideoTracks(), hasLength(1));
+        expect((asked as Map)['frameRate'], 24);
+        expect((asked as Map)['frameRate'], isA<int>());
+        expect(const CameraCaptureOptions(maxFrameRate: 23.976).toMediaConstraintsMap()['frameRate'], 23.976);
+        // no maxFrameRate: the preset's rate, as before
+        expect(const CameraCaptureOptions().toMediaConstraintsMap()['frameRate'], isA<num>());
       });
 
       test('no region with video: false, the state stays off, and the camera stays closed', () async {
@@ -803,4 +886,23 @@ void main() {
       );
     });
   });
+}
+
+class _RecordingEffect extends GravixVideoEffect {
+  final attached = <String>[];
+  int detaches = 0;
+  @override
+  String get name => 'recording';
+  @override
+  Future<bool> attach(GravixVideoEffectTarget target) async {
+    attached.add(target.trackId);
+    return true;
+  }
+
+  @override
+  Future<void> detach() async => detaches++;
+  @override
+  Future<void> setEnabled(bool enabled) async {}
+  @override
+  Future<void> setParams(Map<String, Object?> params) async {}
 }

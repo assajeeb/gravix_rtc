@@ -112,7 +112,37 @@ enum GravixRegionChoiceReason {
 
   /// A remembered decision was used and nothing was probed for this connect
   /// (`regionDecisionCache`). Same wire value as the JS SDK.
-  cached('cached');
+  cached('cached'),
+
+  // 0.13.0: a report for every pick source (before, only a probed, measured or
+  // remembered connect reported). Nothing was probed for these connects: no probe rows.
+
+  /// The home region answered warm while the measurement run was still out, after the
+  /// join's wait.
+  homeWarm('home-warm'),
+
+  /// The same, and the join stopped waiting early (GravixFirstJoin.homeFastPick).
+  homeFast('home-fast'),
+
+  /// This network's stored anchor, after the wait with nothing measured.
+  anchor('anchor'),
+
+  /// Nothing measured: the gateway's nearest region (shortlist / lowest estimate).
+  nearest('nearest'),
+
+  /// Nothing measured, a room home region: the gateway's estimate decided.
+  est('est'),
+
+  /// A standby connection decided (GravixJoin's standby override; the service does not
+  /// pick by standby and never reports it).
+  standby('standby'),
+
+  /// The url the app / its token server gave was dialled: nothing else decided.
+  token('token'),
+
+  /// The pick refused the connection and a later rung of the connect ladder (another
+  /// region, or the given url) carried the join. Only for the sources above.
+  connectLadder('connect-ladder');
 
   const GravixRegionChoiceReason(this.wireName);
 
@@ -363,12 +393,33 @@ GravixRegionReport buildGravixRegionReport({
   required DateTime connectedAt,
   bool cached = false,
   Map<String, Object?>? regionsMeasured,
+  // 0.13.0: a pick no probe of this connect made (home-warm, home-fast, anchor, nearest,
+  // est, token, connect-ladder): that reason, and no probe rows.
+  GravixRegionChoiceReason? unprobedReason,
+  List<GravixRegionUrl> known = const [],
 }) {
   String regionFor(String url) {
-    for (final c in candidates) {
+    for (final c in [...candidates, ...known]) {
       if (c.url == url) return c.region;
     }
     return kGravixUnknownRegion;
+  }
+
+  if (unprobedReason != null) {
+    return GravixRegionReport(
+      connectionId: connectionId,
+      pinnedRegion: regionFor(pinnedUrl),
+      chosenRegion: regionFor(chosenUrl),
+      chosenUrl: chosenUrl,
+      fallbackUsed: false,
+      reason: unprobedReason,
+      probes: const <GravixRegionProbe>[],
+      probeMethod: null,
+      probeStartedAt: probeStartedAt,
+      connectStartedAt: connectStartedAt,
+      connectedAt: connectedAt,
+      regionsMeasured: regionsMeasured,
+    );
   }
 
   // One entry per CANDIDATE, in the server's order — not one per probe that

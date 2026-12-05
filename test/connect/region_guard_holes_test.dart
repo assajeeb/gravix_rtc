@@ -101,6 +101,33 @@ int? _storedAnchorAt(GravixRegionListStore store) {
   return (m['anchor'] as Map?)?['atMs'] as int?;
 }
 
+/// A stored Gulf state: the main anchor on doh1 (home, audio-only), the video anchor on
+/// [videoAnchor] since [age] ago. [fresh]: the answer itself is within its ttl.
+String _videoAnchoredState(String videoAnchor, int rttMs, Duration age, {bool fresh = false}) {
+  final now = DateTime.now();
+  final at = now.subtract(age).millisecondsSinceEpoch;
+  final measuredAt = (fresh ? now : now.subtract(const Duration(hours: 1))).millisecondsSinceEpoch;
+  final home = {'region': 'doh1', 'url': 'wss://doh1.gravix.test', 'rttMs': 20};
+  final v = {'region': videoAnchor, 'url': 'wss://$videoAnchor.gravix.test', 'rttMs': rttMs};
+  return json.encode({
+    'known': ['doh1', 'blr1', 'sgp1'],
+    'cursor': 0,
+    'measuredAtMs': measuredAt,
+    'ttlMs': 600000,
+    'best': home,
+    'regions': [home, v],
+    'anchor': {...home, 'atMs': measuredAt},
+    'mediaAnchors': {
+      'video': {...v, 'atMs': at},
+    },
+  });
+}
+
+Map<String, Object?>? _storedVideoAnchor(GravixRegionListStore store) {
+  final m = json.decode(store.read(_stateKey)!) as Map<String, Object?>;
+  return ((m['mediaAnchors'] as Map?)?['video'] as Map?)?.cast<String, Object?>();
+}
+
 void main() {
   final lines = <String>[];
   setUp(() {
@@ -597,6 +624,220 @@ void main() {
       expect(lines.any((l) => l.contains('guard clear anchor=blr1 home=dac1 cause=in-call-rtt')), isTrue);
       expect((await _run(rtt, store: store)).best?.region, 'dac1');
       expect(gravixClearAwayAnchor('dac1'), isFalse, reason: 'never home');
+    });
+  });
+
+  // 0.12.5: the per-media anchors (the doh1 audio / video split) kept the 12 h life, were
+  // refreshed by every run and were not cleared by the in-call watch (0.12.4's known gap).
+  group('per-media anchors: the away life and the in-call clear', () {
+    final gulf = {
+      'regions': [
+        _r('doh1', media: ['audio'], est: 20),
+        _r('blr1', est: 100),
+        _r('sgp1', est: 110),
+        _r('dac1', est: 150),
+        _r('fra1', est: 160),
+      ],
+      'shortlist': ['doh1', 'blr1', 'sgp1'],
+    };
+    // blr1 (the video home) is not within the keep margin of sgp1 on every sample, so a live
+    // sgp1 anchor is kept; sgp1 is not clearly faster either, so without it blr1 is held.
+    const rtt = <String, List<int?>?>{
+      'doh1': [300, 20, 22],
+      'blr1': [300, 120, 160],
+      'sgp1': [300, 110, 115],
+      'dac1': [300, 500, 520],
+      'fra1': [300, 400, 420],
+    };
+    const v = GravixRoomMedia.video;
+    GravixRegionListStore seeded(Duration age, {String anchor = 'sgp1', bool fresh = false}) =>
+        GravixMemoryRegionListStore()..write(_stateKey, _videoAnchoredState(anchor, 110, age, fresh: fresh));
+
+    test('an away video anchor older than 1 h is dropped: the video home is held; rollback keeps sgp1', () async {
+      final store = seeded(const Duration(hours: 2));
+      final r = await _run(rtt, body: gulf, store: store);
+      expect(r.best?.region, 'doh1');
+      expect(r.bestFor(v)?.region, 'blr1', reason: '$lines');
+      expect(
+        lines.any((l) => l.contains('guard media=video anchor=sgp1 home=blr1 dropped cause=away-life(60m)')),
+        isTrue,
+        reason: '$lines',
+      );
+      await gravixVideoProbesDone();
+      expect(gravixRegionMeasurement()!.bestFor(v)?.region, 'blr1', reason: 'after the probe');
+      expect(_storedVideoAnchor(store)?['region'], 'blr1');
+
+      // each rollback on its own, then all of them
+      for (final rollback in <void Function()>[
+        () => GravixRegionHomeGuard.awayAnchorLife = kGravixRegionAnchorLife,
+        () => GravixRegionHomeGuard.everyPath = false,
+        GravixRegionHomeGuard.rollbackTo0123,
+      ]) {
+        gravixClearRegionMeasurement();
+        GravixRegionHomeGuard.restoreDefaults();
+        rollback();
+        final old = await _run(rtt, body: gulf, store: seeded(const Duration(hours: 2)));
+        expect(old.bestFor(v)?.region, 'sgp1');
+        await gravixVideoProbesDone();
+        expect(gravixRegionMeasurement()!.bestFor(v)?.region, 'sgp1');
+      }
+    });
+
+    test('an expired away video anchor that IS clearly faster comes back in one run (it keeps a vote)', () async {
+      final r = await _run(
+        {
+          ...rtt,
+          'sgp1': [300, 40, 45],
+        },
+        body: gulf,
+        store: seeded(const Duration(hours: 2)),
+      );
+      expect(r.bestFor(v)?.region, 'sgp1', reason: '$lines');
+      expect(r.mediaSelectReason[v], GravixRegionSelectReason.switched);
+      await gravixVideoProbesDone();
+    });
+
+    test('an away video anchor is not refreshed by a run, nor by the video probe after it', () async {
+      final store = seeded(const Duration(minutes: 30));
+      final before = _storedVideoAnchor(store)!['atMs'] as int;
+      final r = await _run(rtt, body: gulf, store: store);
+      expect(r.bestFor(v)?.region, 'sgp1', reason: 'within its life: kept');
+      expect(_storedVideoAnchor(store)?['atMs'], before);
+      await gravixVideoProbesDone();
+      expect(lines.any((l) => l.contains('videoProbe measured=')), isTrue, reason: '$lines');
+      expect(_storedVideoAnchor(store)?['region'], 'sgp1');
+      expect(_storedVideoAnchor(store)?['atMs'], before, reason: 'the probe');
+
+      gravixClearRegionMeasurement();
+      GravixRegionHomeGuard.awayAnchorLife = kGravixRegionAnchorLife;
+      final old = seeded(const Duration(minutes: 30));
+      await _run(rtt, body: gulf, store: old);
+      await gravixVideoProbesDone();
+      expect(_storedVideoAnchor(old)!['atMs'] as int, greaterThan(before), reason: '0.12.4 refreshes it');
+    });
+
+    test('an anchor on the video home keeps the 12 h life and is refreshed', () async {
+      final store = seeded(const Duration(hours: 2), anchor: 'blr1');
+      final before = _storedVideoAnchor(store)!['atMs'] as int;
+      final r = await _run(rtt, body: gulf, store: store);
+      expect(r.bestFor(v)?.region, 'blr1');
+      expect(r.mediaSelectReason[v], GravixRegionSelectReason.kept, reason: '$lines');
+      expect(lines.any((l) => l.contains('guard media=video')), isFalse);
+      expect(_storedVideoAnchor(store)!['atMs'] as int, greaterThan(before));
+      await gravixVideoProbesDone();
+    });
+
+    test('a fresh stored answer does not bring an expired away video anchor back before the run ends', () async {
+      final store = seeded(const Duration(hours: 2), fresh: true);
+      String? duringRun = 'unset';
+      final table = _table(rtt);
+      await gravixMeasureRegions(
+        regionsUrl: _regionsUrl,
+        fetchDirectory: (_) async =>
+            GravixRegionDirectory.fromJson(json.decode(json.encode(gulf)) as Map<String, Object?>),
+        sampler: (r) {
+          if (duringRun == 'unset') duringRun = gravixRegionMeasurement()?.bestByMedia[v]?.region;
+          return table(r);
+        },
+        store: store,
+        budget: const Duration(seconds: 10),
+        networkType: _cellular,
+      );
+      expect(duringRun, isNull);
+      await gravixVideoProbesDone();
+    });
+
+    test(
+      'in-call clear: the away video anchor goes, the main anchor stays; the next run holds the video home',
+      () async {
+        final store = seeded(const Duration(minutes: 20));
+        expect(
+          (await _run(rtt, body: gulf, store: store)).bestFor(v)?.region,
+          'sgp1',
+          reason: 'anchored, kept',
+        );
+        await gravixVideoProbesDone();
+        expect(gravixClearAwayAnchor('sgp1'), isTrue);
+        expect(
+          lines.any(
+            (l) => l.contains('guard clear anchor=sgp1 home=doh1 cause=in-call-rtt') && l.contains('media=video'),
+          ),
+          isTrue,
+          reason: '$lines',
+        );
+        expect(_storedVideoAnchor(store), isNull);
+        final held = gravixRegionMeasurement();
+        expect(held?.best?.region, 'doh1', reason: 'the main answer is not on sgp1: kept');
+        expect(held?.bestByMedia[v], isNull);
+        final creds = GravixJoinCredentials(
+          token: 't',
+          url: 'wss://doh1.gravix.test',
+          regionEntries: const [],
+          fetchedAt: DateTime.now(),
+        );
+        expect(gravixJoinUrl(creds, media: v).region, isNot('sgp1'), reason: 'a join before the next run');
+        final next = await _run(rtt, body: gulf, store: store);
+        expect(next.best?.region, 'doh1');
+        expect(next.bestFor(v)?.region, 'blr1', reason: '$lines');
+        await gravixVideoProbesDone();
+        expect(_storedVideoAnchor(store)?['region'], 'blr1');
+      },
+    );
+
+    test('in-call clear while a run is in flight: the anchor that run writes back is not used', () async {
+      final store = seeded(const Duration(minutes: 20));
+      expect((await _run(rtt, body: gulf, store: store)).bestFor(v)?.region, 'sgp1');
+      await gravixVideoProbesDone();
+      final gate = Completer<void>();
+      final table = _table(rtt);
+      final inFlight = gravixMeasureRegions(
+        regionsUrl: _regionsUrl,
+        fetchDirectory: (_) async =>
+            GravixRegionDirectory.fromJson(json.decode(json.encode(gulf)) as Map<String, Object?>),
+        sampler: (r) async {
+          await gate.future;
+          return table(r);
+        },
+        store: store,
+        budget: const Duration(seconds: 10),
+        networkType: _cellular,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(gravixClearAwayAnchor('sgp1'), isTrue);
+      gate.complete();
+      await inFlight;
+      await gravixVideoProbesDone();
+      expect(_storedVideoAnchor(store)?['region'], 'sgp1', reason: 'the run in flight wrote it back');
+      lines.clear();
+      final next = await _run(rtt, body: gulf, store: store);
+      expect(next.bestFor(v)?.region, 'blr1', reason: '$lines');
+      expect(
+        lines.any((l) => l.contains('guard media=video anchor=sgp1 home=blr1 dropped cause=in-call-rtt')),
+        isTrue,
+        reason: '$lines',
+      );
+      await gravixVideoProbesDone();
+    });
+
+    test('in-call clear, rollback (everyPath = false): the video anchor is kept, as in 0.12.4', () async {
+      GravixRegionHomeGuard.everyPath = false;
+      final store = seeded(const Duration(minutes: 20));
+      expect((await _run(rtt, body: gulf, store: store)).bestFor(v)?.region, 'sgp1');
+      await gravixVideoProbesDone();
+      expect(gravixClearAwayAnchor('sgp1'), isTrue);
+      expect(_storedVideoAnchor(store)?['region'], 'sgp1');
+      expect(gravixRegionMeasurement()?.bestByMedia[v]?.region, 'sgp1');
+      expect((await _run(rtt, body: gulf, store: store)).bestFor(v)?.region, 'sgp1');
+      await gravixVideoProbesDone();
+    });
+
+    test('in-call clear on the video home leaves the video anchor alone', () async {
+      final store = seeded(const Duration(minutes: 20), anchor: 'blr1');
+      expect((await _run(rtt, body: gulf, store: store)).bestFor(v)?.region, 'blr1');
+      await gravixVideoProbesDone();
+      expect(gravixClearAwayAnchor('blr1'), isTrue, reason: 'not the main home: the main clear still runs');
+      expect(_storedVideoAnchor(store)?['region'], 'blr1');
+      expect(gravixRegionMeasurement()?.bestByMedia[v]?.region, 'blr1');
     });
   });
 

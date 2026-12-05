@@ -7,9 +7,10 @@
 import 'package:flutter/foundation.dart';
 
 import '../backend/gravix_token_provider.dart';
+import '../connect/gravix_early_signal.dart';
 import '../connect/gravix_init_measure.dart';
 import '../connect/gravix_region_join_wait.dart';
-import '../connect/gravix_region_failover.dart' show gravixRegionOfUrl;
+import '../connect/gravix_region_failover.dart' show gravixNormalizeRegionUrl, gravixRegionOfUrl;
 import '../connect/gravix_region_media.dart';
 import '../connect/gravix_region_report.dart' show GravixRegionUrl;
 import 'gravix_join_log.dart';
@@ -23,7 +24,8 @@ enum GravixJoinUrlSource {
   /// home margin of the fastest region.
   home,
 
-  /// The token's own url: no measurement yet, or a url outside the measured fleet.
+  /// The token's own url: a url outside the fleet (dialled as given), or a fleet url with
+  /// nothing else known (no measurement and no `/v1/regions` answer): the last fallback.
   token,
 
   /// A standby already open in another of the token's regions ([GravixJoinUrlChoice.withStandby]).
@@ -32,8 +34,62 @@ enum GravixJoinUrlSource {
   /// 0.9.0: nothing measured after the join's wait ([gravixJoinUrlAsync]): the region the
   /// gateway's `est_rtt_ms` favours over the room's home region (or the home, within the
   /// home margin of the best estimate).
+  ///
+  /// 0.12.5: also a join without a room home region whose fleet url would have stood: the
+  /// gateway's nearest region (gravixNearestJoinRegion).
   est,
+
+  /// 0.12.5: nothing measured after the join's wait, the run still sampling: the home
+  /// region (the gateway's nearest), which already answered warm in that run
+  /// (gravixHomeWarmJoinRegion). Only for a token without a room home region.
+  homeWarm,
+
+  /// 0.13.0: nothing measured after the join's full wait, the run still sampling: this
+  /// network's stored anchor, still within its life, on another region than the home
+  /// region (gravixAnchorJoinRegion). It beats [homeWarm] and the nearest pick.
+  anchor,
 }
+
+// 0.12.5: the urls the lookup chose lately (not the token's own url), each with the
+// media it was chosen for. A raw Room.connect with one of them, for the same media, dials
+// it as it is: the app asked gravixJoinUrl / gravixJoinUrlAsync and connects with the
+// answer, and a second lookup there would not know the room's home region or the standby
+// that answer took into account.
+final Map<String, DateTime> _recentChoices = <String, DateTime>{};
+const _recentChoiceLife = Duration(minutes: 2);
+
+String _choiceKey(String url, GravixRoomMedia? media) => '${media?.name ?? '-'} ${gravixNormalizeRegionUrl(url)}';
+
+void _noteChoice(GravixJoinUrlChoice c, GravixRoomMedia? media) {
+  if (c.source == GravixJoinUrlSource.token) return;
+  final n = _choiceKey(c.url, media);
+  _recentChoices.remove(n);
+  _recentChoices[n] = DateTime.now();
+  while (_recentChoices.length > 16) {
+    _recentChoices.remove(_recentChoices.keys.first);
+  }
+}
+
+/// 0.12.5: [url] is a pick [gravixJoinUrl] / [gravixJoinUrlAsync] returned in the last
+/// 2 minutes (not a token's own url) for a lookup with the same [media]: a raw
+/// `Room.connect` dials it as it is. Never for a region that does not take the join's
+/// media, unknown ([media] null) counting as video: a lookup without media may have
+/// answered with an audio-only region, which a connect that may carry video never takes.
+bool gravixIsRecentJoinUrlChoice(String url, {GravixRoomMedia? media}) {
+  final at = _recentChoices[_choiceKey(url, media)];
+  if (at == null || DateTime.now().difference(at) >= _recentChoiceLife) return false;
+  return gravixUrlAllowsMedia(url, media ?? GravixRoomMedia.video);
+}
+
+/// 0.13.0: [url] is a pick a lookup WITHOUT media returned in the last 2 minutes (the join
+/// may carry video: an audio-only [url] is not proof of an audio join).
+bool gravixIsRecentUnknownMediaChoice(String url) {
+  final at = _recentChoices[_choiceKey(url, null)];
+  return at != null && DateTime.now().difference(at) < _recentChoiceLife;
+}
+
+@visibleForTesting
+void gravixClearRecentJoinUrlChoices() => _recentChoices.clear();
 
 /// The url a join dials, and why.
 @immutable
@@ -82,7 +138,13 @@ class GravixJoinUrlChoice {
   /// dac1, ~300 ms from a Doha viewer), and a cold WebSocket once is cheaper than that for the
   /// whole call.
   GravixJoinUrlChoice withStandby({required String? standbyUrl, required bool pickedOpen, required bool standbyOpen}) {
-    if (source == GravixJoinUrlSource.home || source == GravixJoinUrlSource.est) return this;
+    if (source == GravixJoinUrlSource.home ||
+        source == GravixJoinUrlSource.est ||
+        source == GravixJoinUrlSource.homeWarm ||
+        // 0.13.0: nor this network's stored anchor (the same trade as est / homeWarm)
+        source == GravixJoinUrlSource.anchor) {
+      return this;
+    }
     if (standbyUrl == null || standbyUrl == url || pickedOpen || !standbyOpen) return this;
     // 2026-10-21: a standby opened by an audio warm at an audio-only region
     // (doh1) must not take a video join there.
@@ -114,9 +176,9 @@ class GravixJoinUrlChoice {
 ///  - everyone else joins the region the measurement holds: the token's url is
 ///    not an anchor (for a host's own token it is just the region list's first);
 ///  - the candidates are the token's region list, else the measured regions when
-///    the token's url is one of them; a url outside the measured fleet is never
-///    redirected;
-///  - no measurement yet: the token's url;
+///    the token's url is one of them or (0.12.5) any fleet url ([gravixIsFleetUrl]); a url
+///    outside the fleet is never redirected;
+///  - no measurement yet: the token's url ([gravixJoinUrlAsync] goes on from there);
 ///  - [media] (2026-10-21): only regions that allow it (gravix_region_media.dart);
 ///    a token url on a region that does not is replaced by the best measured
 ///    region that does, else the first shortlist region that does, even with
@@ -125,8 +187,11 @@ class GravixJoinUrlChoice {
 ///    filter.
 ///
 /// A lookup: it never waits for a measurement in flight. A join uses [gravixJoinUrlAsync].
-GravixJoinUrlChoice gravixJoinUrl(GravixJoinCredentials credentials, {DateTime? now, GravixRoomMedia? media}) =>
-    _joinUrl(credentials, now: now, media: media).choice;
+GravixJoinUrlChoice gravixJoinUrl(GravixJoinCredentials credentials, {DateTime? now, GravixRoomMedia? media}) {
+  final choice = _joinUrl(credentials, now: now, media: media).choice;
+  _noteChoice(choice, media);
+  return choice;
+}
 
 ({GravixJoinUrlChoice choice, List<String> skipped, bool mediaIgnored}) _joinUrl(
   GravixJoinCredentials credentials, {
@@ -205,25 +270,56 @@ GravixJoinUrlChoice gravixJoinUrl(GravixJoinCredentials credentials, {DateTime? 
 /// 3. still nothing measured, the token's url a fleet url and the join a viewer's
 ///    (`homeRegion` set): the gateway's `est_rtt_ms` decides between home and the
 ///    best estimated region allowing [media] ([gravixEstJoinRegion]),
-///    [GravixJoinUrlSource.est]. No directory or estimate: the token url.
+///    [GravixJoinUrlSource.est]. No directory or estimate: the token url;
+/// 4. 0.12.5: still the token url, no `homeRegion`, the run still sampling and home (the
+///    gateway's nearest) already answered warm in it with no rival ahead: home
+///    ([gravixHomeWarmJoinRegion], [GravixJoinUrlSource.homeWarm]). No extra wait.
+/// 5. 0.12.5 ([GravixRegionHomeGuard.fleetUrlIsFallback]): still the token url, a fleet
+///    url, no `homeRegion`: the gateway's nearest region allowing [media]
+///    ([gravixNearestJoinRegion], [GravixJoinUrlSource.est]). The url is the last
+///    fallback: it stands only with no measurement and no `/v1/regions` answer.
 ///
-/// Hosts wait too (a measured pick is as good for them); the est fallback is for
-/// viewers only: a host's token url is its own choice. Writes one
+/// [earlySignal] (0.12.5, GravixFirstJoin.earlySignalConnect): during the wait, home's first
+/// warm sample opens the signalling connection to home (TCP + TLS only, no join); with
+/// [settleEarlySignal] it is kept for a pick on home and closed at once for any other
+/// (false: the caller settles it, `GravixEarlySignal.settle`, with the same
+/// [earlySignalOwner], and calls `GravixEarlySignal.release(owner)` when its join is over).
+/// A warm-up passes `earlySignal: false`. The same flag lets a warm, fast home end the
+/// wait early (0.13.0, `GravixFirstJoin.homeFastPick`, log `cause=home-fast`).
+///
+/// Hosts wait too (a measured pick is as good for them); the est fallback (3) is for
+/// viewers only. A url outside the fleet is dialled as given. Writes one
 /// `[GravixRegion] pick join` line with the cause. Never throws.
 Future<GravixJoinUrlChoice> gravixJoinUrlAsync(
   GravixJoinCredentials credentials, {
   GravixRoomMedia? media,
   Duration wait = kGravixJoinMeasureWait,
+  bool earlySignal = true,
+  bool settleEarlySignal = true,
+  Object? earlySignalOwner,
 }) async {
+  // (the speculative connection belongs to this lookup unless the caller owns it)
+  final owner = earlySignalOwner ?? Object();
   GravixJoinMeasureWait w;
   try {
-    w = await gravixAwaitRegionForJoin(bound: wait);
+    w = await gravixAwaitRegionForJoin(
+      bound: wait,
+      url: credentials.url,
+      candidates: credentials.regionEntries,
+      earlySignal: earlySignal,
+      earlySignalOwner: owner,
+      // 0.13.0: home warm and fast ends the wait (a warm-up has no hurry)
+      homeFast: earlySignal,
+      homeRegion: credentials.homeRegion,
+      media: media,
+    );
   } catch (_) {
     w = const GravixJoinMeasureWait(before: 'error');
   }
   final r = _joinUrl(credentials, media: media, log: false);
   var choice = r.choice;
   String? est;
+  var anchored = false;
   try {
     if (choice.source == GravixJoinUrlSource.token && !(gravixRegionMeasurement()?.best?.ok ?? false)) {
       final e = gravixEstJoinRegion(
@@ -245,6 +341,67 @@ Future<GravixJoinUrlChoice> gravixJoinUrlAsync(
             ' best=${e.pick.bestRegion}:${e.pick.bestEstMs}ms)';
       } else if (credentials.homeRegion != null) {
         est = ' est-fallback(none)';
+      }
+    }
+    // 0.13.0: no room home, the run still sampling, the wait ran its full length: this
+    // network's stored anchor on another region than home beats the warm home and the
+    // nearest region
+    if (choice.source == GravixJoinUrlSource.token && w.homeFast == null) {
+      final a = gravixAnchorJoinRegion(
+        credentials.url,
+        credentials.regionEntries,
+        homeRegion: credentials.homeRegion,
+        media: media,
+      );
+      if (a != null) {
+        final same = gravixNormalizeRegionUrl(a.entry.url) == gravixNormalizeRegionUrl(credentials.url);
+        choice = GravixJoinUrlChoice(
+          url: a.entry.url,
+          source: same ? GravixJoinUrlSource.token : GravixJoinUrlSource.anchor,
+          region: a.entry.region,
+          rttMs: a.rttMs,
+          media: media,
+        );
+        est = ' anchor(stored ${a.entry.region}, run in flight)';
+        anchored = true;
+      }
+    }
+    // 0.12.5: no room home, the run still sampling: home when it already answered warm
+    if (!anchored && choice.source == GravixJoinUrlSource.token) {
+      final h = gravixHomeWarmJoinRegion(
+        credentials.url,
+        credentials.regionEntries,
+        homeRegion: credentials.homeRegion,
+        media: media,
+      );
+      if (h != null) {
+        choice = GravixJoinUrlChoice(
+          url: h.entry.url,
+          source: GravixJoinUrlSource.homeWarm,
+          region: h.entry.region,
+          rttMs: h.rttMs,
+          media: media,
+        );
+        est = ' home-warm(run in flight)';
+      }
+    }
+    // 0.12.5 (fleetUrlIsFallback): still the token url, a fleet url, no room home: the
+    // gateway's nearest region; the url is only the last fallback
+    if (!anchored && choice.source == GravixJoinUrlSource.token) {
+      final n = gravixNearestJoinRegion(
+        credentials.url,
+        credentials.regionEntries,
+        homeRegion: credentials.homeRegion,
+        media: media,
+      );
+      if (n != null) {
+        choice = GravixJoinUrlChoice(
+          url: n.entry.url,
+          source: GravixJoinUrlSource.est,
+          region: n.entry.region,
+          media: media,
+        );
+        est = ' nearest(${n.cause}) token-url=fallback';
       }
     }
   } catch (_) {
@@ -269,6 +426,9 @@ Future<GravixJoinUrlChoice> gravixJoinUrlAsync(
         '${r.mediaIgnored ? ' mediaIgnored' : ''}'
         ' ${w.cause}${est ?? ''}',
   );
+  // 0.12.5: the connection opened to home during the wait stays for a pick on home, else closes
+  if (earlySignal && settleEarlySignal) GravixEarlySignal.settle(choice.url, owner: owner);
+  _noteChoice(choice, media);
   return choice;
 }
 
@@ -283,6 +443,7 @@ bool gravixRefreshAfterJoin(GravixJoinUrlSource source, {DateTime? now}) {
   final unmeasured =
       source == GravixJoinUrlSource.token ||
       source == GravixJoinUrlSource.est ||
+      source == GravixJoinUrlSource.homeWarm ||
       gravixJoinMeasureState(now: now) != 'fresh';
   if (!unmeasured) return false;
   return gravixRefreshAfter('join-source=${source.name}', now: now);

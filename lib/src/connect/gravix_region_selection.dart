@@ -139,13 +139,43 @@ abstract final class GravixRegionHomeGuard {
   static Duration inCallRttLimit = const Duration(milliseconds: 800);
   static Duration inCallRttFor = const Duration(seconds: 30);
 
+  /// 0.12.5: a join whose wait for the run in flight ran out
+  /// (gravix_region_join_wait.dart, 800 ms) with nothing measured dials HOME at once when
+  /// home already answered warm in that run and no sampled rival leads it by the keep
+  /// margin, instead of the token's url. No extra wait. Only for a token without a room
+  /// home region (the est fallback decides for the others). Field 2026-12-05 (Dhaka LTE,
+  /// first start after an install): the run ended 75-190 ms after the wait in 3 of 4
+  /// starts and the join took the token's region (blr1, 113 ms) although dac1 had
+  /// answered twice (42 ms). False = 0.12.4 and before (the token's url).
+  static bool homeWarmJoin = true;
+
+  /// 0.12.5 (owner 2026-12-06): the SDK chooses the region. A fleet url handed over by the
+  /// app or its token server (a production region: gravixIsFleetUrl -- a region of the last
+  /// `/v1/regions` answer / the measurement: [gravixIsFleetUrl]) is only the LAST fallback:
+  ///  - a join without a token region list whose url was not measured (outside the
+  ///    shortlist) takes the measured pick all the same;
+  ///  - a measured pick is not held back by the url's 30 ms / 20 % keep rule, and a
+  ///    connect / restart race gives the url no 15 ms tie-break;
+  ///  - nothing measured (or home held without a number): the gateway's nearest region
+  ///    allowing the join's media, the url as the last rung;
+  ///  - a standby opened at the token's url while nothing was known does not beat a later
+  ///    pick; a raw `Room.connect(url, token)` runs the same lookup first.
+  /// A url on any other host is dialled as given, and a token with a room `homeRegion`
+  /// keeps the home rule. Independent of [enabled]. False = 0.12.4 and before (the url
+  /// keeps the join on each of those paths).
+  static bool fleetUrlIsFallback = true;
+
   /// Every option above at its 0.12.3 value ([enabled] stays as it is).
   static void rollbackTo0123() {
+    fleetUrlIsFallback = false;
+    homeWarmJoin = false;
     rivalCapFloor = Duration.zero;
     confirmWithoutAnchor = false;
     everyPath = false;
     awayAnchorLife = kGravixRegionAnchorLife;
     clearAwayAnchorOnHighRtt = false;
+    // 0.13.0: and the first-join additions (snapshot sampling, early signalling, home-fast)
+    GravixFirstJoin.rollback();
   }
 
   /// Every option at its default (tests).
@@ -159,6 +189,9 @@ abstract final class GravixRegionHomeGuard {
     clearAwayAnchorOnHighRtt = true;
     inCallRttLimit = const Duration(milliseconds: 800);
     inCallRttFor = const Duration(seconds: 30);
+    homeWarmJoin = true;
+    fleetUrlIsFallback = true;
+    GravixFirstJoin.restoreDefaults();
   }
 
   /// The cap for a home with [homeEstMs] (`est_rtt_ms`), or null when the cap is off.
@@ -167,6 +200,53 @@ abstract final class GravixRegionHomeGuard {
     if (floor <= 0) return null;
     final byEst = homeEstMs == null ? 0 : (homeEstMs * rivalCapHomeEstRatio).round();
     return math.max(floor, byEst);
+  }
+}
+
+/// 0.12.5: two first-join speed-ups for apps whose users join a room seconds after the
+/// app opens (field 2026-12-05, LTE, fresh install: directory fetch 425 ms + measurement
+/// wait ~390 ms + signalling connect ~450 ms + ICE/DTLS ~410 ms = 1.69 s). Each has its
+/// own rollback; both are read when a run / a join starts.
+abstract final class GravixFirstJoin {
+  /// The first measurement run of an install samples the regions of the compiled-in
+  /// snapshot (gravix_region_snapshot.dart) from t=0, in parallel with the `/v1/regions`
+  /// fetch, instead of after it. The live directory still decides everything: which
+  /// regions count, home, the selection, the anchor. Only while nothing is persisted.
+  /// False = 0.12.4 (fetch first, then sample).
+  static bool directorySnapshot = true;
+
+  /// A join waiting for the measurement opens the signalling connection to the home
+  /// region (TCP + TLS only: a host standby, no join request) as soon as home's first
+  /// warm sample is in. The pick lands on home: the join's upgrade goes over it. Elsewhere:
+  /// it is closed at once. One at a time, fleet hosts only (gravix_early_signal.dart).
+  /// False = 0.12.4 (the connection starts after the pick).
+  static bool earlySignalConnect = true;
+
+  /// A join waiting for the measurement stops waiting and takes the home region as soon
+  /// as home has [homeFastSamples] warm samples at or under [homeFastMaxRtt] and no sampled
+  /// rival is ahead by the keep margin -- from [homeFastFrom] after the wait began (log
+  /// `cause=home-fast`). Field 2026-12-06 (Redmi, LTE): home warm at 244 ms with 34 ms,
+  /// but the run was still out, so the pick waited the full 800 ms (first join 1.78 s).
+  /// Needs [GravixRegionHomeGuard.homeWarmJoin]. False = wait for the run or the bound.
+  static bool homeFastPick = true;
+  static Duration homeFastMaxRtt = const Duration(milliseconds: 80);
+  static Duration homeFastFrom = const Duration(milliseconds: 300);
+  static const homeFastSamples = 2;
+
+  /// All three off: the 0.12.4 first join.
+  static void rollback() {
+    directorySnapshot = false;
+    earlySignalConnect = false;
+    homeFastPick = false;
+  }
+
+  /// All at their defaults (tests).
+  static void restoreDefaults() {
+    directorySnapshot = true;
+    earlySignalConnect = true;
+    homeFastPick = true;
+    homeFastMaxRtt = const Duration(milliseconds: 80);
+    homeFastFrom = const Duration(milliseconds: 300);
   }
 }
 

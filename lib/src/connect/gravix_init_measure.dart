@@ -45,6 +45,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../rtc_core/src/exceptions.dart' show RetiredServerException;
 import '../rtc_core/src/support/http_client.dart';
 import 'gravix_analytics.dart' show gravixNetworkTypeFrom;
 import 'gravix_region_cache.dart';
@@ -55,6 +56,7 @@ import 'gravix_region_report.dart';
 import 'gravix_region_sampler_isolate.dart';
 import 'gravix_region_selection.dart';
 import 'gravix_region_shortlist.dart';
+import 'gravix_region_snapshot.dart';
 
 /// Requests per region: one cold (dropped) + up to two warm. Was 4 until the
 /// shortlist change (2026-10-02): the third warm sample rarely moved the minimum
@@ -181,6 +183,41 @@ class GravixRegionMeasurementResult {
 
   /// The region a [media] join should prefer: [bestByMedia], else [best].
   GravixRegionMeasurement? bestFor(GravixRoomMedia? media) => (media == null ? null : bestByMedia[media]) ?? best;
+
+  /// 0.12.5 (in-call clear of a per-media anchor): this answer without the picks of [media],
+  /// each marked as held ([mediaHomeHeld]) so a join of it takes no measured pick.
+  GravixRegionMeasurementResult _withoutMediaPicks(Set<GravixRoomMedia> media) => GravixRegionMeasurementResult(
+    measuredAt: measuredAt,
+    regions: regions,
+    best: best,
+    error: error,
+    elapsed: elapsed,
+    bestSource: bestSource,
+    mode: mode,
+    budget: budget,
+    budgetHit: budgetHit,
+    earlyExit: earlyExit,
+    networkKey: networkKey,
+    ttl: ttl,
+    selectReason: selectReason,
+    challenger: challenger,
+    bestByMedia: {
+      for (final e in bestByMedia.entries)
+        if (!media.contains(e.key)) e.key: e.value,
+    },
+    mediaSelectReason: {
+      for (final e in mediaSelectReason.entries)
+        if (!media.contains(e.key)) e.key: e.value,
+    },
+    mediaChallenger: {
+      for (final e in mediaChallenger.entries)
+        if (!media.contains(e.key)) e.key: e.value,
+    },
+    homeHeld: homeHeld,
+    home: home,
+    anchor: anchor,
+    mediaHomeHeld: {...mediaHomeHeld, ...media},
+  );
 
   /// How the hysteresis chose [best] (gravix_region_selection.dart). Null when
   /// nothing was measured `ok`, or for an answer seeded from the cache.
@@ -351,9 +388,16 @@ class _NetworkState {
   final Map<GravixRoomMedia, ({_RegionRtt rtt, DateTime at})> mediaAnchors;
   final Map<GravixRoomMedia, GravixRegionChallenger> mediaChallengers;
 
-  _RegionRtt? liveMediaAnchor(GravixRoomMedia m, DateTime now) {
+  /// The anchor of [m], while it is within its life: [kGravixRegionAnchorLife], or [awayLife]
+  /// for one on a region other than [home], the medium's own home (0.12.5, as [liveAnchor];
+  /// null [home] = the 12 h life for any).
+  _RegionRtt? liveMediaAnchor(GravixRoomMedia m, DateTime now, {String? home, Duration? awayLife}) {
     final a = mediaAnchors[m];
-    return a != null && now.difference(a.at) <= kGravixRegionAnchorLife ? a.rtt : null;
+    if (a == null) return null;
+    final life = home != null && awayLife != null && a.rtt.region != home && awayLife < kGravixRegionAnchorLife
+        ? awayLife
+        : kGravixRegionAnchorLife;
+    return now.difference(a.at) <= life ? a.rtt : null;
   }
 
   final int cursor;
@@ -379,7 +423,7 @@ class _NetworkState {
 
   _NetworkState withVideo({
     required List<_RegionRtt> extra,
-    required DateTime extraAt,
+    required DateTime? extraAt,
     required Map<GravixRoomMedia, ({_RegionRtt rtt, DateTime at})> anchors,
     required Map<GravixRoomMedia, GravixRegionChallenger> challengers,
   }) => _NetworkState(
@@ -409,13 +453,17 @@ class _NetworkState {
   }
 
   /// A copy with the anchor, its votes and the fresh answer dropped (0.12.4 in-call clear).
-  _NetworkState withoutAnchor() => _NetworkState(
+  /// 0.12.5: [anchors] / [challengers] = the per-media ones to keep (default: all, as 0.12.4).
+  _NetworkState withoutAnchor({
+    Map<GravixRoomMedia, ({_RegionRtt rtt, DateTime at})>? anchors,
+    Map<GravixRoomMedia, GravixRegionChallenger>? challengers,
+  }) => _NetworkState(
     known: known,
     cursor: cursor,
     measuredAt: DateTime.fromMillisecondsSinceEpoch(0),
     ttl: ttl,
-    mediaAnchors: mediaAnchors,
-    mediaChallengers: mediaChallengers,
+    mediaAnchors: anchors ?? mediaAnchors,
+    mediaChallengers: challengers ?? mediaChallengers,
     videoExtra: videoExtra,
     videoExtraAt: videoExtraAt,
   );
@@ -527,8 +575,46 @@ bool gravixClearAwayAnchor(String region, {String reason = 'in-call-rtt'}) {
     final state = _memoryStates[sKey];
     final held = gravixRegionMeasurement();
     _clearedAway[sKey] = (region: region, until: DateTime.now().add(GravixRegionHomeGuard.awayAnchorLife));
-    if (state != null && (state.anchor?.region == region || state.best?.region == region)) {
-      final next = state.withoutAnchor();
+    // 0.12.5: the per-media anchors on [region] too (0.12.4 kept them, so a video join went
+    // straight back). Never one on its medium's own home: in the Gulf split the video home
+    // (blr1) is not the main home (doh1, audio-only). `everyPath = false` = 0.12.4.
+    final mediaOn = GravixRegionHomeGuard.enabled && GravixRegionHomeGuard.everyPath;
+    final dir = GravixRegionDirectory(regions: gravixLastRegionDirectory(), shortlist: gravixLastRegionShortlist());
+    final awayFor = <GravixRoomMedia>{
+      if (mediaOn)
+        for (final m in GravixRoomMedia.values)
+          if (gravixFallbackRegion(dir, media: m)?.entry.region != region) m,
+    };
+    final dropAnchors = <GravixRoomMedia>{
+      if (state != null)
+        for (final m in awayFor)
+          if (state.mediaAnchors[m]?.rtt.region == region) m,
+    };
+    final dropVotes = <GravixRoomMedia>{
+      ...dropAnchors,
+      if (state != null)
+        for (final m in awayFor)
+          if (state.mediaChallengers[m]?.region == region) m,
+    };
+    final mainHit = state != null && (state.anchor?.region == region || state.best?.region == region);
+    if (state != null && (mainHit || dropAnchors.isNotEmpty || dropVotes.isNotEmpty)) {
+      final anchors = {
+        for (final e in state.mediaAnchors.entries)
+          if (!dropAnchors.contains(e.key)) e.key: e.value,
+      };
+      final challengers = {
+        for (final e in state.mediaChallengers.entries)
+          if (!dropVotes.contains(e.key)) e.key: e.value,
+      };
+      // a media-only hit keeps the main anchor and the fresh main answer as they are
+      final next = mainHit
+          ? state.withoutAnchor(anchors: anchors, challengers: challengers)
+          : state.withVideo(
+              extra: state.videoExtra,
+              extraAt: state.videoExtraAt,
+              anchors: anchors,
+              challengers: challengers,
+            );
       _memoryStates[sKey] = next;
       try {
         _lastStateStore?.write(sKey, next.encode());
@@ -536,10 +622,23 @@ bool gravixClearAwayAnchor(String region, {String reason = 'in-call-rtt'}) {
         // the memory copy still serves this process
       }
     }
-    if (held != null && held.best?.region == region) _held = null;
+    final heldMedia = <GravixRoomMedia>{
+      if (held != null)
+        for (final m in awayFor)
+          if (held.bestByMedia[m]?.region == region) m,
+    };
+    if (held != null && held.best?.region == region) {
+      _held = null;
+    } else if (held != null && heldMedia.isNotEmpty) {
+      // The main answer is on another region: only the media picks on [region] go. A join of
+      // that medium then takes no measured pick (mediaHomeHeld's rule), not the fastest.
+      _held = held._withoutMediaPicks(heldMedia);
+    }
+    final mediaCleared = {...dropAnchors, ...heldMedia};
     GravixRegionLog.step(
       'guard',
-      'clear anchor=$region home=$home cause=$reason held=${held?.best?.region == region ? 'dropped' : 'kept'}',
+      'clear anchor=$region home=$home cause=$reason held=${held?.best?.region == region ? 'dropped' : 'kept'}'
+          '${mediaCleared.isEmpty ? '' : ' media=${mediaCleared.map((m) => m.name).join(',')}'}',
     );
     return true;
   } catch (e) {
@@ -550,6 +649,12 @@ bool gravixClearAwayAnchor(String region, {String reason = 'in-call-rtt'}) {
 
 @visibleForTesting
 void gravixClearRegionMeasurement() {
+  _homeWarmInRun = null;
+  _homeFirstWarmInRun = null;
+  _homeFirstWarmListeners.clear();
+  _homeFastInRun = null;
+  _awayAnchorInRun = null;
+  _runSampleListeners.clear();
   _held = null;
   _memoryStates.clear();
   _clearedAway.clear();
@@ -579,6 +684,78 @@ Stream<GravixRegionMeasurementResult> get gravixRegionMeasurementRuns => _runs.s
 /// 0.9.0: the last answer held, fresh or not (a join tells `stale` from
 /// `no-measurement` by it). Joins use [gravixRegionMeasurement].
 GravixRegionMeasurementResult? gravixHeldRegionMeasurement() => _held;
+
+/// 0.12.5: the run under way answers "home, warm and not led" here (null: no run sampling).
+/// Owned by [gravixMeasureRegions]: set once its tracks exist, dropped when sampling ends.
+({GravixRegionUrl entry, int rttMs})? Function()? _homeWarmInRun;
+
+/// 0.12.5 (GravixFirstJoin.earlySignalConnect): home's first warm sample of the run under
+/// way (null: no run sampling, or home has none yet), and who is told when it comes in.
+({GravixRegionUrl entry, int rttMs})? _homeFirstWarmInRun;
+final _homeFirstWarmListeners = <void Function(GravixRegionUrl home, int rttMs)>[];
+
+/// 0.12.5: the home region (the guard's home, probed this run) and its first warm sample,
+/// while a measurement run is sampling and home has answered warm. Unlike
+/// [gravixRegionRunHomeWarm] a rival ahead does not matter. Null otherwise.
+({GravixRegionUrl entry, int rttMs})? gravixRegionRunHomeFirstWarm() => _homeFirstWarmInRun;
+
+({GravixRegionUrl entry, int rttMs})? Function(GravixRoomMedia? media)? _homeFastInRun;
+final _runSampleListeners = <void Function()>[];
+
+/// 0.13.0 (GravixFirstJoin.homeFastPick): a measurement run is sampling now, its home
+/// region has [GravixFirstJoin.homeFastSamples] warm samples, the best of them at or under
+/// [GravixFirstJoin.homeFastMaxRtt], and no sampled rival is ahead of it by the keep
+/// margin ([gravixRegionRunHomeWarm]): home and that rtt. Null otherwise.
+///
+/// Null too while this network's stored anchor (the main one, or the one of [media];
+/// unknown = video) is on another region than home: the anchor wins, the run decides.
+({GravixRegionUrl entry, int rttMs})? gravixRegionRunHomeFast({GravixRoomMedia? media}) {
+  try {
+    return _homeFastInRun?.call(media);
+  } catch (_) {
+    return null;
+  }
+}
+
+({String region, String url, int rttMs})? Function(GravixRoomMedia? media)? _awayAnchorInRun;
+
+/// 0.13.0: while a measurement run is sampling: this network's stored anchor (the one of
+/// [media], unknown = video; else the main one), still within its life, when it is on
+/// another region than the home region. Null otherwise.
+({String region, String url, int rttMs})? gravixRegionRunAwayAnchor({GravixRoomMedia? media}) {
+  try {
+    return _awayAnchorInRun?.call(media);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 0.13.0: [listener] is called after every sample of the measurement run under way.
+void gravixAddRegionRunSampleListener(void Function() listener) => _runSampleListeners.add(listener);
+
+void gravixRemoveRegionRunSampleListener(void Function() listener) => _runSampleListeners.remove(listener);
+
+/// 0.12.5: [listener] is called once per measurement run, when home's first warm sample
+/// comes in. Remove it with [gravixRemoveHomeFirstWarmListener].
+void gravixAddHomeFirstWarmListener(void Function(GravixRegionUrl home, int rttMs) listener) =>
+    _homeFirstWarmListeners.add(listener);
+
+void gravixRemoveHomeFirstWarmListener(void Function(GravixRegionUrl home, int rttMs) listener) =>
+    _homeFirstWarmListeners.remove(listener);
+
+/// 0.12.5: a measurement run is sampling now, its home region (the guard's home: the
+/// gateway's nearest region, probed this run) already has a warm sample, and no other
+/// region sampled so far beats home's best by the keep margin ([gravixSwitchMargin]).
+/// The entry and home's best warm sample so far, for a join whose wait ran out
+/// (gravixHomeWarmJoinRegion). Null with the guard off, no run sampling, home not
+/// answered yet, or a rival ahead. Never throws.
+({GravixRegionUrl entry, int rttMs})? gravixRegionRunHomeWarm() {
+  try {
+    return _homeWarmInRun?.call();
+  } catch (_) {
+    return null;
+  }
+}
 
 /// The current answer, when fresh.
 GravixRegionMeasurementResult? gravixRegionMeasurement({DateTime? now}) {
@@ -649,7 +826,11 @@ String gravixRegionNetworkKeyFrom(List<ConnectivityResult> results) {
   return results.contains(ConnectivityResult.vpn) ? '$type+vpn' : type;
 }
 
-GravixRegionMeasurementResult? _resultFromState(_NetworkState s, String networkKey) {
+GravixRegionMeasurementResult? _resultFromState(
+  _NetworkState s,
+  String networkKey, {
+  bool Function(GravixRoomMedia media)? mediaLive,
+}) {
   final b = s.best;
   if (b == null) return null;
   GravixRegionMeasurement toM(_RegionRtt r) => GravixRegionMeasurement(
@@ -670,11 +851,166 @@ GravixRegionMeasurementResult? _resultFromState(_NetworkState s, String networkK
     measuredAt: s.measuredAt,
     regions: [m, ...others],
     best: m,
-    bestByMedia: {for (final e in s.mediaAnchors.entries) e.key: toM(e.value.rtt)},
+    // 0.12.5: not a per-media anchor that ran out of its away life ([mediaLive])
+    bestByMedia: {
+      for (final e in s.mediaAnchors.entries)
+        if (mediaLive == null || mediaLive(e.key)) e.key: toM(e.value.rtt),
+    },
     bestSource: GravixRegionBestSource.cache,
     networkKey: networkKey,
     ttl: s.ttl,
   );
+}
+
+/// 0.12.5 ([GravixFirstJoin.directorySnapshot]): samples of the snapshot's regions taken
+/// while the `/v1/regions` fetch is out. Events are kept until the run, with the live
+/// directory in hand, attaches its tracks ([attach]); then they flow through. The same
+/// samplers as the run: the helper isolate when it can be used, else this isolate.
+class _EarlySampling {
+  _EarlySampling._(this.regions);
+  final List<GravixRegionUrl> regions;
+  final _buffer = <GravixRegionSampleEvent>[];
+  void Function(GravixRegionSampleEvent e)? _listener;
+  GravixRegionSamplingRun? _iso;
+  final _clients = <GravixRegionProbeClient>[];
+  bool _stopped = false;
+  bool _ended = false;
+  String via = 'main';
+  final watch = Stopwatch()..start();
+
+  static _EarlySampling start(
+    List<GravixRegionUrl> regions, {
+    GravixRegionSampler? sampler,
+    GravixRegionSamplerFactory? samplerFor,
+  }) {
+    final e = _EarlySampling._(List.unmodifiable(regions));
+    final isolate =
+        sampler == null &&
+        samplerFor == null &&
+        GravixRegionMeasureIsolate.enabled &&
+        gravixRegionIsolateUnavailable() == null;
+    if (isolate) {
+      e.via = 'isolate';
+      unawaited(
+        gravixStartRegionSamplingIsolate(
+          regions: e.regions,
+          samples: kGravixMeasureSamples,
+          timeout: kGravixMeasureTimeout,
+          concurrency: e.regions.length,
+          budget: kGravixMeasureBudgetCellular,
+          onEvent: e._emit,
+          onExit: () => e._emit(const GravixRegionSampleEvent(-1, GravixRegionSampleEventKind.complete)),
+        ).then(
+          (run) {
+            if (e._stopped) {
+              run.stop();
+            } else {
+              e._iso = run;
+            }
+          },
+          onError: (Object _) {
+            // the isolate could not start: this isolate samples instead
+            e.via = 'main';
+            if (!e._stopped) e._runMain(sampler, samplerFor);
+          },
+        ),
+      );
+    } else {
+      e._runMain(sampler, samplerFor);
+    }
+    return e;
+  }
+
+  void _runMain(GravixRegionSampler? sampler, GravixRegionSamplerFactory? samplerFor) {
+    Future<void> one(int i) async {
+      final client = sampler == null ? GravixRegionProbeClient() : null;
+      if (client != null) _clients.add(client);
+      try {
+        final sample = sampler ?? (samplerFor ?? gravixDefaultRegionSampler)(client!);
+        var got = 0;
+        var retried = false;
+        for (var n = 0; n < kGravixMeasureSamples && !_stopped; n++) {
+          Duration? d;
+          try {
+            d = await sample(regions[i]);
+          } catch (_) {
+            d = null;
+          }
+          if (_stopped) return;
+          if (d == null) {
+            if (got == 0 && !retried) {
+              retried = true;
+              n--;
+              _emit(GravixRegionSampleEvent(i, GravixRegionSampleEventKind.retry));
+              continue;
+            }
+            _emit(GravixRegionSampleEvent(i, GravixRegionSampleEventKind.failed));
+            return;
+          }
+          got++;
+          _emit(GravixRegionSampleEvent(i, GravixRegionSampleEventKind.sample, elapsed: d));
+        }
+        _emit(GravixRegionSampleEvent(i, GravixRegionSampleEventKind.done));
+      } catch (_) {
+        _emit(GravixRegionSampleEvent(i, GravixRegionSampleEventKind.failed));
+      }
+    }
+
+    unawaited(
+      Future.wait([
+        for (var i = 0; i < regions.length; i++) one(i),
+      ]).then((_) => _emit(const GravixRegionSampleEvent(-1, GravixRegionSampleEventKind.complete))),
+    );
+  }
+
+  void _emit(GravixRegionSampleEvent e) {
+    if (_stopped || _ended) return;
+    if (e.index < 0) _ended = true;
+    final l = _listener;
+    if (l != null) {
+      l(e);
+    } else {
+      _buffer.add(e);
+    }
+  }
+
+  /// The index of the snapshot region that is [live]: the same url and the same probe
+  /// endpoint (a sample timed elsewhere is not that entry's sample), or -1.
+  int indexOf(GravixRegionUrl live) {
+    final n = gravixNormalizeRegionUrl(live.url);
+    return regions.indexWhere(
+      (r) => gravixNormalizeRegionUrl(r.url) == n && (r.probeUrl ?? '') == (live.probeUrl ?? ''),
+    );
+  }
+
+  /// What was sampled so far, then every later event to [listener].
+  List<GravixRegionSampleEvent> attach(void Function(GravixRegionSampleEvent e) listener) {
+    _listener = listener;
+    final kept = List<GravixRegionSampleEvent>.of(_buffer);
+    _buffer.clear();
+    return kept;
+  }
+
+  void stop() {
+    if (_stopped) return;
+    _stopped = true;
+    _iso?.stop();
+    for (final c in _clients) {
+      c.close();
+    }
+  }
+}
+
+// When the directory saved under [key] was saved (0.12.5); the epoch when unknown (a copy
+// saved by an older SDK: as old as can be).
+DateTime _savedDirectoryAt(GravixRegionListStore st, String key) {
+  try {
+    final ms = int.tryParse(st.read('$key:at') ?? '');
+    if (ms != null) return DateTime.fromMillisecondsSinceEpoch(ms);
+  } catch (_) {
+    // unknown
+  }
+  return DateTime.fromMillisecondsSinceEpoch(0);
 }
 
 class _Track {
@@ -738,12 +1074,31 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
       : connF.then((c) => c == null ? 'unknown' : gravixRegionNetworkKeyFrom(c));
 
   GravixRegionDirectory dir;
+  DateTime? dirAt; // null: answered now
+  _EarlySampling? early;
   try {
     if (regionUrls != null) {
       dir = GravixRegionDirectory(regions: regionUrls, shortlist: shortlist);
     } else if (regionsUrl != null) {
       final st = store ?? _defaultStore;
       final key = 'gravix.regions:$regionsUrl';
+      // 0.12.5 (GravixFirstJoin.directorySnapshot): nothing persisted and nothing known
+      // (the first run of an install): the snapshot's regions are sampled from now, while
+      // the fetch below is out. The live answer still decides everything.
+      try {
+        if (GravixFirstJoin.directorySnapshot && gravixLastRegionDirectory().isEmpty && st.read(key) == null) {
+          final snap = gravixRegionSnapshotFor(regionsUrl);
+          if (snap != null && snap.isNotEmpty) {
+            early = _EarlySampling.start(snap, sampler: sampler, samplerFor: samplerFor);
+            GravixRegionLog.step(
+              'snapshot',
+              'sampling ${snap.map((r) => r.region).join(',')} before the directory cause=nothing-persisted via=${early.via}',
+            );
+          }
+        }
+      } catch (_) {
+        early = null;
+      }
       // 0.9.0: a repeat launch knows the last directory (its `est_rtt_ms`, `media`)
       // before the fetch answers: a join that stops waiting for this run still has
       // the estimates for its fallback (gravix_region_join_wait.dart).
@@ -751,7 +1106,14 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
         try {
           final saved = st.read(key);
           final d = saved == null ? null : GravixRegionDirectory.fromJson(json.decode(saved));
-          if (d != null) gravixNoteRegionDirectory(d.regions, shortlist: d.shortlist);
+          if (d != null) {
+            gravixNoteRegionDirectory(
+              d.regions,
+              shortlist: d.shortlist,
+              at: _savedDirectoryAt(st, key),
+              console: gravixIsConsoleRegionsUrl(regionsUrl),
+            );
+          }
         } catch (_) {
           // a bad saved copy: the fetch decides
         }
@@ -763,19 +1125,29 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
           dir = await (fetchDirectory ?? _defaultFetchDirectory)(regionsUrl);
         }
         // The whole answer (shortlist, budget, ttl), so an offline start plans the same way.
-        if (dir.regions.isNotEmpty) st.write(key, json.encode(dir.toJson()));
+        if (dir.regions.isNotEmpty) {
+          st.write(key, json.encode(dir.toJson()));
+          // 0.12.5: when, so a copy read back later is not taken for a fresh answer
+          st.write('$key:at', '${DateTime.now().millisecondsSinceEpoch}');
+        }
       } catch (e) {
         // Gateway unreachable: the list this device saw last. Never on the join path.
         final saved = st.read(key);
         final d = saved == null ? null : GravixRegionDirectory.fromJson(json.decode(saved));
         if (d == null || d.regions.isEmpty) rethrow;
         dir = d;
+        dirAt = _savedDirectoryAt(st, key);
+        early?.stop();
+        early = null;
       }
     } else {
       throw ArgumentError('gravixMeasureRegions needs regionUrls or regionsUrl');
     }
   } catch (e) {
     final msg = e.toString();
+    // the snapshot is never the directory: its samples are dropped with the run
+    if (early != null) GravixRegionLog.step('snapshot', 'dropped cause=no-live-directory(${e.runtimeType})');
+    early?.stop();
     GravixRegionLog.step('select', '-> none reason=no-directory cause=${e.runtimeType}');
     return GravixRegionMeasurementResult(
       measuredAt: DateTime.now(),
@@ -786,7 +1158,12 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
 
   // What each region allows (`media`), for the join's media filter: a lookup
   // there, never a fetch (gravix_region_media.dart).
-  gravixNoteRegionDirectory(dir.regions, shortlist: dir.shortlist);
+  gravixNoteRegionDirectory(
+    dir.regions,
+    shortlist: dir.shortlist,
+    at: dirAt,
+    console: regionsUrl != null && gravixIsConsoleRegionsUrl(regionsUrl),
+  );
   final mediaLimited = [
     for (final r in dir.regions)
       if (r.media != null) '${r.region}(${r.media!.join('+')})',
@@ -804,13 +1181,6 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   final ttl = dir.shortlistTtl ?? kGravixRegionMeasurementTtl;
   final stateFresh = state != null && state.freshAt(DateTime.now());
 
-  // Never block a join on this run: a fresh answer for THIS network is used now.
-  final heldNow = gravixRegionMeasurement();
-  if (stateFresh && (heldNow == null || heldNow.networkKey != netKey)) {
-    final seeded = _resultFromState(state, netKey);
-    if (seeded != null) _held = seeded;
-  }
-  final heldSame = gravixRegionMeasurement();
   // The anchor: the region joins use now on this network. Kept for hours, not
   // just while the answer is fresh (gravix_region_selection.dart).
   final nowAtStart = DateTime.now();
@@ -822,9 +1192,35 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   // (1 h), not 12 h; an in-call clear (gravixClearAwayAnchor) drops it at once.
   final awayLife = GravixRegionHomeGuard.awayAnchorLife;
   final awayLifeOn = homeFb != null && awayLife < kGravixRegionAnchorLife;
+  // 0.12.5: the same life for a per-media anchor on another region than that medium's home
+  // (the nearest region taking it), where the per-media guard is on. 0.12.4 kept 12 h,
+  // refreshed by every run. Rollback: `awayAnchorLife = kGravixRegionAnchorLife` (or
+  // `everyPath = false`, the per-media guard as a whole).
+  final mediaAwayLifeOn =
+      GravixRegionHomeGuard.enabled && GravixRegionHomeGuard.everyPath && awayLife < kGravixRegionAnchorLife;
+  final mediaGuardOn = GravixRegionHomeGuard.enabled && GravixRegionHomeGuard.everyPath;
+  String? mediaHomeFb(GravixRoomMedia media) =>
+      mediaGuardOn ? gravixFallbackRegion(dir, media: media)?.entry.region : null;
+  String? mediaHomeOf(GravixRoomMedia media) => mediaAwayLifeOn ? mediaHomeFb(media) : null;
   final cleared = _clearedAway[sKey];
   final clearedRegion = cleared != null && nowAtStart.isBefore(cleared.until) ? cleared.region : null;
   if (cleared != null && clearedRegion == null) _clearedAway.remove(sKey);
+  // An in-call clear's region is not a per-media anchor either until the clear ends (a run or
+  // a video probe in flight when the watch fired writes its anchor back).
+  bool mediaCleared(_RegionRtt? a, GravixRoomMedia media) =>
+      a != null && mediaGuardOn && a.region == clearedRegion && a.region != mediaHomeFb(media);
+  _RegionRtt? liveMediaAnchor(GravixRoomMedia media) {
+    final a = state?.liveMediaAnchor(media, nowAtStart, home: mediaHomeOf(media), awayLife: awayLife);
+    return mediaCleared(a, media) ? null : a;
+  }
+
+  // Never block a join on this run: a fresh answer for THIS network is used now.
+  final heldNow = gravixRegionMeasurement();
+  if (stateFresh && (heldNow == null || heldNow.networkKey != netKey)) {
+    final seeded = _resultFromState(state, netKey, mediaLive: mediaGuardOn ? (m) => liveMediaAnchor(m) != null : null);
+    if (seeded != null) _held = seeded;
+  }
+  final heldSame = gravixRegionMeasurement();
   final anchorIn12h = state?.liveAnchor(nowAtStart);
   var liveAnchor = state?.liveAnchor(nowAtStart, home: homeFb, awayLife: awayLifeOn ? awayLife : null);
   if (liveAnchor != null && liveAnchor.region == clearedRegion) liveAnchor = null;
@@ -873,6 +1269,87 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   final end = Completer<String>();
   void finish(String why) {
     if (!end.isCompleted) end.complete(why);
+  }
+
+  // 0.12.5: for a join whose wait ran out (gravixHomeWarmJoinRegion).
+  ({GravixRegionUrl entry, int rttMs})? homeWarm() {
+    if (home == null) return null;
+    _Track? h;
+    for (final t in tracks) {
+      if (t.entry.region == home) h = t;
+    }
+    if (h == null || h.failed || h.samples.length < 2) return null;
+    final hMs = h.samples.skip(1).reduce(math.min);
+    for (final t in tracks) {
+      if (identical(t, h) || t.samples.length < 2) continue;
+      final m = t.samples.skip(1).reduce(math.min);
+      if (hMs - m > gravixSwitchMargin(hMs)) return null;
+    }
+    return (entry: h.entry, rttMs: hMs);
+  }
+
+  _homeWarmInRun = homeWarm;
+  // 0.12.5 (GravixFirstJoin.earlySignalConnect): home's first warm sample, told once
+  _homeFirstWarmInRun = null;
+  var homeFirstWarmTold = false;
+  ({GravixRegionUrl entry, int rttMs})? homeFast(GravixRoomMedia? media) {
+    final w = homeWarm();
+    if (w == null || w.rttMs > GravixFirstJoin.homeFastMaxRtt.inMilliseconds) return null;
+    // a stored anchor of this network on another region wins: the run decides, not home
+    final a = liveAnchor;
+    if (a != null && a.region != home) return null;
+    final ma = liveMediaAnchor(media ?? GravixRoomMedia.video);
+    if (ma != null && ma.region != home) return null;
+    for (final t in tracks) {
+      if (t.entry.region == home) {
+        // + the cold one; and the LATEST warm sample is fast too, not only the best
+        return t.samples.length > GravixFirstJoin.homeFastSamples &&
+                t.samples.last <= GravixFirstJoin.homeFastMaxRtt.inMilliseconds
+            ? w
+            : null;
+      }
+    }
+    return null;
+  }
+
+  _homeFastInRun = homeFast;
+  // 0.13.0: this network's stored anchor on another region than home (the main one, or
+  // the medium's), for a join whose wait ran out before this run did
+  // The newer of the two decides (a newer medium anchor on home means: no away anchor),
+  // and an away anchor older than 1 h is never dialled, whatever the guard's options say
+  // (with everyPath off a medium's anchor lives 12 h).
+  _awayAnchorInRun = (media) {
+    final m = media ?? GravixRoomMedia.video;
+    final ma = liveMediaAnchor(m);
+    final maAt = ma == null ? null : state?.mediaAnchors[m]?.at;
+    final a = liveAnchor;
+    final aAt = a == null ? null : state?.anchorAt;
+    final useMedia = ma != null && maAt != null && (a == null || aAt == null || !maAt.isBefore(aAt));
+    final pick = useMedia ? ma : a;
+    final at = useMedia ? maAt : aAt;
+    if (pick == null || at == null || pick.region == home) return null;
+    if (nowAtStart.difference(at) > kGravixAwayAnchorLife) return null;
+    return (region: pick.region, url: pick.url, rttMs: pick.rttMs);
+  };
+  final awayAnchorOfRun = _awayAnchorInRun;
+  void noteHomeFirstWarm(_Track t) {
+    for (final l in List.of(_runSampleListeners)) {
+      try {
+        l();
+      } catch (_) {
+        // a listener never fails the run
+      }
+    }
+    if (homeFirstWarmTold || home == null || t.entry.region != home || t.samples.length < 2) return;
+    homeFirstWarmTold = true;
+    _homeFirstWarmInRun = (entry: t.entry, rttMs: t.samples[1]);
+    for (final l in List.of(_homeFirstWarmListeners)) {
+      try {
+        l(t.entry, t.samples[1]);
+      } catch (_) {
+        // a listener never fails the run
+      }
+    }
   }
 
   final budgetTimer = Timer(runBudget, () => finish('budget'));
@@ -937,6 +1414,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
           break;
         }
         t.samples.add(d.inMilliseconds);
+        noteHomeFirstWarm(t);
         if (t.samples.length >= 2 && shouldStop()) {
           finish('early');
           return;
@@ -949,26 +1427,128 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     }
   }
 
+  // What one sampling event does to its track ([check]: the early stop after it).
+  void onTrackEvent(_Track t, GravixRegionSampleEvent e, {bool check = true}) {
+    if (e.connections != null) t.isolateConnections = e.connections;
+    switch (e.kind) {
+      case GravixRegionSampleEventKind.sample:
+        t.samples.add(e.elapsed!.inMilliseconds);
+        noteHomeFirstWarm(t);
+        if (check && t.samples.length >= 2 && shouldStop()) finish('early');
+      case GravixRegionSampleEventKind.retry:
+        t.retried = true;
+      case GravixRegionSampleEventKind.failed:
+        t.failed = true;
+        t.done = true;
+        if (check && shouldStop()) finish('early');
+      case GravixRegionSampleEventKind.done:
+        t.done = true;
+        if (check && shouldStop()) finish('early');
+      case GravixRegionSampleEventKind.budget:
+      case GravixRegionSampleEventKind.complete:
+        break;
+    }
+  }
+
+  // The run is complete when every sampling session is (one, or with early samples two).
+  var sessions = 0;
+  void sessionEnded({bool budget = false}) {
+    if (budget) {
+      finish('budget');
+    } else if (--sessions <= 0) {
+      finish('complete');
+    }
+  }
+
+  var via = 'main';
+  // 0.12.5 (GravixFirstJoin.directorySnapshot): the samples taken while the directory
+  // fetch was out go to the tracks of the LIVE plan; a snapshot region that plan does not
+  // probe is ignored, a planned region the snapshot lacks is sampled now, as before.
+  var runTracks = tracks;
+  final earlyRun = early;
+  if (earlyRun != null) {
+    final byIndex = <int, _Track>{};
+    for (final t in tracks) {
+      final i = earlyRun.indexOf(t.entry);
+      if (i >= 0) byIndex[i] = t;
+    }
+    if (byIndex.isEmpty) {
+      earlyRun.stop();
+      GravixRegionLog.step('snapshot', 'dropped cause=no-planned-region-in-snapshot');
+    } else {
+      runTracks = [
+        for (final t in tracks)
+          if (!byIndex.containsValue(t)) t,
+      ];
+      via = 'early-${earlyRun.via}';
+      sessions++;
+      final kept = earlyRun.attach((e) {
+        if (end.isCompleted) return;
+        if (e.index < 0) {
+          sessionEnded(budget: e.kind == GravixRegionSampleEventKind.budget);
+          return;
+        }
+        final t = byIndex[e.index];
+        if (t != null) onTrackEvent(t, e);
+      });
+      // every sample already in first, then ONE early-stop check
+      var earlyEnd = false;
+      var earlyBudget = false;
+      for (final e in kept) {
+        if (e.index < 0) {
+          earlyEnd = true;
+          earlyBudget = e.kind == GravixRegionSampleEventKind.budget;
+          continue;
+        }
+        final t = byIndex[e.index];
+        if (t != null) onTrackEvent(t, e, check: false);
+      }
+      GravixRegionLog.step(
+        'snapshot',
+        'used regions=${byIndex.values.map((t) => '${t.entry.region}:${t.samples.length}').join(',')}'
+            ' head-start=${earlyRun.watch.elapsedMilliseconds}ms'
+            '${runTracks.isEmpty ? '' : ' not-in-snapshot=${runTracks.map((t) => t.entry.region).join(',')}'}',
+      );
+      if (earlyEnd) {
+        // (with planned regions the snapshot lacks, their session below ends the run)
+        if (earlyBudget || runTracks.isEmpty) {
+          sessionEnded(budget: earlyBudget);
+        } else {
+          sessions--;
+        }
+      }
+      if (!end.isCompleted && byIndex.values.any((t) => t.samples.length >= 2 || t.done) && shouldStop()) {
+        finish('early');
+      }
+    }
+  }
+
   var next = 0;
   Future<void> worker() async {
-    while (!end.isCompleted && next < tracks.length) {
-      await measureOne(tracks[next++]);
+    while (!end.isCompleted && next < runTracks.length) {
+      await measureOne(runTracks[next++]);
     }
   }
 
   // 0.9.1: the default sampler times its requests in a helper isolate, so a busy app
   // isolate (start-up) does not add its event-loop delay to every sample. The budget,
   // the early stop and the choice stay here (gravix_region_sampler_isolate.dart).
-  var via = 'main';
   GravixRegionSamplingRun? isoRun;
-  if (sampler == null && samplerFor == null && GravixRegionMeasureIsolate.enabled && tracks.isNotEmpty) {
+  if (sampler == null &&
+      samplerFor == null &&
+      GravixRegionMeasureIsolate.enabled &&
+      runTracks.isNotEmpty &&
+      !end.isCompleted) {
     final unavailable = gravixRegionIsolateUnavailable();
     if (unavailable != null) {
       if (unavailable != 'web') GravixRegionLog.step('sampler', 'via=main cause=$unavailable');
     } else {
       try {
+        final isoTracks = runTracks;
+        var isoEnded = false;
+        sessions++;
         isoRun = await gravixStartRegionSamplingIsolate(
-          regions: [for (final t in tracks) t.entry],
+          regions: [for (final t in isoTracks) t.entry],
           samples: kGravixMeasureSamples,
           timeout: kGravixMeasureTimeout,
           concurrency: kGravixMeasureConcurrency,
@@ -976,49 +1556,46 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
           onEvent: (e) {
             if (end.isCompleted) return; // an answer after the end is not part of this run
             if (e.index < 0) {
-              finish(e.kind == GravixRegionSampleEventKind.budget ? 'budget' : 'complete');
+              if (isoEnded) return;
+              isoEnded = true;
+              sessionEnded(budget: e.kind == GravixRegionSampleEventKind.budget);
               return;
             }
-            final t = tracks[e.index];
-            if (e.connections != null) t.isolateConnections = e.connections;
-            switch (e.kind) {
-              case GravixRegionSampleEventKind.sample:
-                t.samples.add(e.elapsed!.inMilliseconds);
-                if (t.samples.length >= 2 && shouldStop()) finish('early');
-              case GravixRegionSampleEventKind.retry:
-                t.retried = true;
-              case GravixRegionSampleEventKind.failed:
-                t.failed = true;
-                t.done = true;
-                if (shouldStop()) finish('early');
-              case GravixRegionSampleEventKind.done:
-                t.done = true;
-                if (shouldStop()) finish('early');
-              case GravixRegionSampleEventKind.budget:
-              case GravixRegionSampleEventKind.complete:
-                break;
-            }
+            onTrackEvent(isoTracks[e.index], e);
           },
           onExit: () {
+            if (isoEnded) return;
+            isoEnded = true;
             // an isolate gone mid-run: what it sent stands
             if (!end.isCompleted) GravixRegionLog.step('sampler', 'isolate-exit before the end of the run');
-            finish('complete');
+            sessionEnded();
           },
         );
-        via = 'isolate';
+        if (earlyRun == null) via = 'isolate';
       } catch (e) {
+        sessions--;
         GravixRegionLog.step('sampler', 'via=main cause=isolate-failed(${e.runtimeType})');
       }
     }
   }
-  if (isoRun == null) {
-    final workers = [for (var i = 0; i < tracks.length && i < kGravixMeasureConcurrency; i++) worker()];
-    unawaited(Future.wait(workers).then((_) => finish('complete')));
+  if (isoRun == null && runTracks.isNotEmpty) {
+    sessions++;
+    final workers = [for (var i = 0; i < runTracks.length && i < kGravixMeasureConcurrency; i++) worker()];
+    unawaited(Future.wait(workers).then((_) => sessionEnded()));
+  } else if (isoRun == null && sessions <= 0) {
+    finish('complete');
   }
   final why = await end.future;
+  if (identical(_homeWarmInRun, homeWarm)) {
+    _homeWarmInRun = null;
+    _homeFirstWarmInRun = null;
+    _homeFastInRun = null;
+  }
+  if (identical(_awayAnchorInRun, awayAnchorOfRun)) _awayAnchorInRun = null;
   budgetTimer.cancel();
   final elapsed = sw.elapsed;
   isoRun?.stop(); // aborts what is in flight there; the isolate exits
+  early?.stop();
   for (final t in tracks) {
     t.client?.close(); // aborts a request still in flight
   }
@@ -1204,7 +1781,32 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     ];
     final audioOnlySeen = takes.length != measured.length + (media == GravixRoomMedia.video ? extraNow.length : 0);
     if (!audioOnlySeen || takes.isEmpty) continue;
-    final mAnchor = state?.liveMediaAnchor(media, nowAtStart);
+    final mAnchor = liveMediaAnchor(media);
+    // 0.12.5: an away media anchor that ran out of its life is not the anchor any more; like
+    // the main one it keeps one vote (with the confirm run on), so a region that really is
+    // faster comes back after one clean run. The votes cast against it go with it. One an
+    // in-call clear dropped keeps no vote.
+    final mAwayHome = mediaHomeOf(media);
+    final mIn12h = mAnchor == null ? state?.liveMediaAnchor(media, nowAtStart) : null;
+    final mCleared = mediaCleared(mIn12h, media);
+    final mExpired = mIn12h != null && (mCleared || (mAwayHome != null && mIn12h.region != mAwayHome))
+        ? mIn12h.region
+        : null;
+    final mExpiredVote = mExpired != null && !mCleared && GravixRegionHomeGuard.confirmWithoutAnchor
+        ? GravixRegionChallenger(mExpired, 1)
+        : null;
+    if (mExpired != null) {
+      mediaAnchorsNext.remove(media);
+      if (mExpiredVote != null) {
+        mediaChallengersNext[media] = mExpiredVote;
+      } else {
+        mediaChallengersNext.remove(media);
+      }
+      GravixRegionLog.step(
+        'guard',
+        'media=${media.name} anchor=$mExpired home=${mediaHomeFb(media) ?? '-'} dropped cause=${mCleared ? 'in-call-rtt' : 'away-life(${awayLife.inMinutes}m)'}',
+      );
+    }
     // 0.12.4 (GravixRegionHomeGuard.everyPath): the same guard, with the nearest region that
     // takes [media] as its home. A video region the background probe measured (no warm list
     // kept) counts with its number twice: it passed that probe's guard; the cap still applies.
@@ -1221,7 +1823,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
           GravixRegionSample(region: m.region, status: m.state.name, rttMs: m.rttMs),
       ],
       anchor: mAnchor?.region,
-      challenger: state?.mediaChallengers[media],
+      challenger: mExpired != null ? mExpiredVote : state?.mediaChallengers[media],
       anchorKnown: mAnchor != null,
       home: mHome,
       warmMs: mHome == null
@@ -1279,7 +1881,16 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     } else {
       mediaChallengersNext.remove(media);
     }
-    mediaAnchorsNext[media] = (rtt: (region: chosen.region, url: chosen.url, rttMs: chosen.rttMs!), at: DateTime.now());
+    // 0.12.5: an away media anchor's age is NOT refreshed while it stays the anchor, so its
+    // life means something (0.12.4 refreshed it every run: it never ran out).
+    final mKeptAt =
+        mAnchor != null && mAwayHome != null && chosen.region == mAnchor.region && chosen.region != mAwayHome
+        ? state?.mediaAnchors[media]?.at
+        : null;
+    mediaAnchorsNext[media] = (
+      rtt: (region: chosen.region, url: chosen.url, rttMs: chosen.rttMs!),
+      at: mKeptAt ?? DateTime.now(),
+    );
     GravixRegionLog.step(
       'select',
       'media=${media.name} -> ${chosen.region} rtt=${chosen.rttMs} reason=${sel.reason.name}'
@@ -1392,7 +2003,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
         netKey: netKey,
         store: store,
         budget: runBudget,
-        priorAnchor: state?.liveMediaAnchor(GravixRoomMedia.video, nowAtStart),
+        priorAnchor: liveMediaAnchor(GravixRoomMedia.video),
         sampler: sampler,
         samplerFor: samplerFor,
       ).whenComplete(() => _videoProbing.remove(sKey));
@@ -1602,7 +2213,20 @@ Future<void> _gravixProbeOtherVideoRegions({
         challenger.remove(media);
         challengers.remove(media);
       }
-      anchors[media] = (rtt: (region: chosen.region, url: chosen.url, rttMs: chosen.rttMs!), at: now);
+      // 0.12.5: no refresh of an away video anchor that stays (as the measurement run)
+      final prev = state.mediaAnchors[media];
+      final keepAt =
+          guardOn &&
+          GravixRegionHomeGuard.awayAnchorLife < kGravixRegionAnchorLife &&
+          priorAnchor != null &&
+          vHomeFb != null &&
+          chosen.region == priorAnchor.region &&
+          chosen.region != vHomeFb &&
+          prev?.rtt.region == chosen.region;
+      anchors[media] = (
+        rtt: (region: chosen.region, url: chosen.url, rttMs: chosen.rttMs!),
+        at: keepAt ? prev!.at : now,
+      );
       GravixRegionLog.step(
         'select',
         'media=video -> ${chosen.region} rtt=${chosen.rttMs} reason=${sel.reason.name} source=videoProbe'
@@ -1948,6 +2572,9 @@ GravixRegionPick? _pickMeasured(
   }
 
   if (_normUrl(picked.url) == _normUrl(pinnedUrl)) return answer(picked, GravixRegionPickReason.measured);
+  // 0.12.5: a pinned url that is offered and measured is a fleet url; it does not hold the
+  // measured pick back (the measurement's own anchor is the keep rule)
+  if (GravixRegionHomeGuard.fleetUrlIsFallback) return answer(picked, GravixRegionPickReason.measured);
   final pinnedM = m.regions.where((r) => r.ok && _normUrl(r.url) == _normUrl(pinnedUrl)).firstOrNull;
   final pinned = candidates.where((c) => _normUrl(c.url) == _normUrl(pinnedUrl)).firstOrNull;
   if (pinnedM == null || pinned == null) return answer(picked, GravixRegionPickReason.measured);
@@ -1959,6 +2586,125 @@ GravixRegionPick? _pickMeasured(
   return gain > needed
       ? answer(picked, GravixRegionPickReason.measured)
       : answer(pinned, GravixRegionPickReason.pinned);
+}
+
+/// 0.12.5: [url] is a region of the Gravix production fleet, one the SDK may replace by its
+/// own region pick ([GravixRegionHomeGuard.fleetUrlIsFallback]): a server of the compiled-in
+/// production list (gravix_region_snapshot.dart), or a region of the last `/v1/regions`
+/// answer when that answer is the Gravix console's ([gravixLastRegionDirectoryIsConsole]).
+///
+/// Any other url is dialled as given: an app's own server -- also one its own directory or
+/// its own `regionUrls` measurement lists -- and any other Gravix-domain
+/// host (a separate or test fleet has its own keys: a token for it is
+/// refused by the production regions). A retired host
+/// ([RetiredServerException.retiredHosts]) is never one, so its connect still fails with
+/// the typed error. A lookup. Never throws.
+bool gravixIsFleetUrl(String url, {DateTime? now}) {
+  try {
+    if (RetiredServerException.retiredHostOf(url) != null) return false;
+    // the same server whatever the scheme (wss / https), an explicit default port or a path
+    final n = _serverOf(url);
+    if (n == null) return false;
+    if (gravixLastRegionDirectoryIsConsole() && gravixLastRegionDirectory().any((e) => _serverOf(e.url) == n)) {
+      return true;
+    }
+    // ignore: invalid_use_of_visible_for_testing_member
+    final testSuffixes = gravixTestFleetHostSuffixes;
+    if (testSuffixes.isNotEmpty) {
+      final host = n.substring(0, n.lastIndexOf(':'));
+      if (testSuffixes.any(host.endsWith)) {
+        if (gravixLastRegionDirectory().any((e) => _serverOf(e.url) == n)) return true;
+        final m = gravixRegionMeasurement(now: now);
+        if (m != null && m.regions.any((r) => _serverOf(r.url) == n)) return true;
+      }
+    }
+    final production = gravixRegionSnapshotFor(kGravixDefaultRegionsUrl) ?? const <GravixRegionUrl>[];
+    return production.any((e) => _serverOf(e.url) == n);
+  } catch (_) {
+    return false;
+  }
+}
+
+/// 0.12.5: a join to [url] takes part in the SDK's region choice: [gravixIsFleetUrl], or a
+/// Gravix-domain host while no console directory is known yet (the
+/// measurement is started and waited for; only then is it known whether the directory
+/// lists that host -- if it does not, the url is dialled as given). Never a retired host,
+/// never an app's own server.
+bool gravixIsFleetJoinUrl(String url) {
+  if (gravixIsFleetUrl(url)) return true;
+  final known =
+      gravixLastRegionDirectoryIsConsole() ||
+      // ignore: invalid_use_of_visible_for_testing_member
+      (gravixTestFleetHostSuffixes.isNotEmpty && gravixLastRegionDirectory().isNotEmpty);
+  return !known && gravixIsFleetHost(url) && RetiredServerException.retiredHostOf(url) == null;
+}
+
+// host:port of [url] (the scheme's default port when none is given); null: no host.
+String? _serverOf(String url) {
+  final u = Uri.tryParse(url.trim());
+  if (u == null || u.host.isEmpty) return null;
+  final secure = u.scheme == 'wss' || u.scheme == 'https';
+  return '${u.host.toLowerCase()}:${u.hasPort ? u.port : (secure ? 443 : 80)}';
+}
+
+/// 0.12.5: [url]'s host is [kGravixDomain] / [kGravixTestDomain] or under one of them (any
+/// scheme; a look-alike with the domain in the middle is not). Never throws.
+bool gravixIsFleetHost(String url) {
+  try {
+    var host = (Uri.tryParse(url.trim())?.host ?? '').toLowerCase();
+    while (host.endsWith('.')) {
+      host = host.substring(0, host.length - 1);
+    }
+    for (final d in const [kGravixDomain, kGravixTestDomain]) {
+      if (host == d || host.endsWith('.$d')) return true;
+    }
+  } catch (_) {
+    // not a url
+  }
+  return false;
+}
+
+/// 0.12.5: the regions url the SDK measures with when the app never called
+/// [gravixStartRegionMeasurement].
+const kGravixDefaultRegionsUrl = 'https://console.gravixcloud.com/v1/regions';
+
+/// 0.12.5 (owner 2026-12-06: an app cannot pin the region by leaving the measurement
+/// out): a connect / join with a fleet url starts the region measurement itself when
+/// none is running ([gravixEnsureRegionMeasurement]), with [kGravixDefaultRegionsUrl].
+/// An app's own [gravixStartRegionMeasurement] call (its url) replaces it. False: only
+/// the app starts it (0.12.4 and before); also off with
+/// `GravixRegionHomeGuard.fleetUrlIsFallback = false`.
+bool gravixAutoRegionMeasurement = true;
+
+/// Replaces the start of the SDK's own measurement (tests: nothing may reach the network).
+@visibleForTesting
+GravixRegionMeasurementHandle? Function(String regionsUrl)? gravixAutoRegionMeasurementStart;
+
+/// 0.12.5: the measurement handle in use; when there is none and
+/// [gravixAutoRegionMeasurement] is on, the SDK starts one with
+/// [kGravixDefaultRegionsUrl] (periodic refresh and network watch as an app's own).
+/// Called by a connect / join whose url is a fleet url; an app may call it at start-up
+/// instead of [gravixStartRegionMeasurement]. Null: off, or the start failed. Never throws.
+GravixRegionMeasurementHandle? gravixEnsureRegionMeasurement() {
+  final active = _activeHandle;
+  if (active != null) return active;
+  if (!gravixAutoRegionMeasurement || !GravixRegionHomeGuard.fleetUrlIsFallback) return null;
+  try {
+    final start = gravixAutoRegionMeasurementStart;
+    final h = start != null
+        ? start(kGravixDefaultRegionsUrl)
+        : gravixStartRegionMeasurement(regionsUrl: kGravixDefaultRegionsUrl);
+    if (h == null) return null;
+    h._startedBySdk = true;
+    GravixRegionLog.step(
+      'measure',
+      'started by the SDK cause=no-app-start url=${Uri.tryParse(kGravixDefaultRegionsUrl)?.host}',
+    );
+    return h;
+  } catch (e) {
+    GravixRegionLog.step('measure', 'SDK start failed (${e.runtimeType})');
+    return null;
+  }
 }
 
 /// The measured regions as join candidates, for a connect whose token came with
@@ -1989,6 +2735,29 @@ List<GravixRegionUrl> gravixMeasuredCandidates(
   String norm(String u) => u.replaceAll(RegExp(r'/+$'), '');
   if (m != null && m.regions.any((r) => norm(r.url) == norm(connectUrl))) {
     return [for (final r in m.regions) r.entry];
+  }
+  // 0.12.5 (GravixRegionHomeGuard.fleetUrlIsFallback): a fleet url that was not measured
+  // (outside the shortlist, or a fleet host the directory does not list) does not keep the
+  // join: the measured regions plus the directory are the candidates, for a host too.
+  // (a directory region that does not take [media] keeps the media rule below, and its log)
+  final fleetDirEntry = gravixLastRegionDirectory()
+      .where((c) => gravixNormalizeRegionUrl(c.url) == gravixNormalizeRegionUrl(connectUrl))
+      .firstOrNull;
+  final mediaRule = media != null && fleetDirEntry != null && !gravixRegionAllowsMedia(fleetDirEntry, media, now: now);
+  if (GravixRegionHomeGuard.fleetUrlIsFallback &&
+      !mediaRule &&
+      m != null &&
+      (m.best?.ok ?? false) &&
+      gravixIsFleetUrl(connectUrl)) {
+    final out = <GravixRegionUrl>[for (final r in m.regions) r.entry];
+    for (final c in gravixLastRegionDirectory()) {
+      if (!out.any((o) => o.region == c.region || norm(o.url) == norm(c.url))) out.add(c);
+    }
+    GravixRegionLog.step(
+      'candidates',
+      'fleet-url=${Uri.tryParse(connectUrl)?.host ?? '?'} unmeasured -> directory+measured${homeRegion == null || homeRegion.isEmpty ? '' : ' home=$homeRegion'}',
+    );
+    return out;
   }
   if (homeRegion != null && homeRegion.isNotEmpty && m != null && (m.best?.ok ?? false)) {
     final dir = gravixLastRegionDirectory();
@@ -2036,6 +2805,17 @@ class GravixRegionMeasurementHandle {
   final DateTime? Function() _lastEnded;
   late final Future<GravixRegionMeasurementResult> ready;
 
+  /// 0.12.5: the `/v1/regions` url this handle fetches (null: a fixed region list).
+  String? get regionsUrl => _regionsUrl;
+  String? _regionsUrl;
+
+  /// 0.12.5: the SDK started this handle itself ([gravixEnsureRegionMeasurement]): the
+  /// app never called [gravixStartRegionMeasurement].
+  bool get startedBySdk => _startedBySdk;
+  bool _startedBySdk = false;
+  // started with a regions url and nothing else: a repeated start is a no-op
+  bool _plain = false;
+
   /// Measure again now (joins the run in flight, if any).
   Future<GravixRegionMeasurementResult> refresh() => _run();
 
@@ -2078,6 +2858,35 @@ GravixRegionMeasurementHandle gravixStartRegionMeasurement({
   GravixRegionNetworkReader? networkKey,
   GravixRegionNetworkReader? networkType,
 }) {
+  // 0.12.5: a second start is a no-op (the same regions url, nothing else given), and an
+  // app's start replaces the one the SDK made itself (the app's url wins).
+  final plain =
+      regionsUrl != null &&
+      regionUrls == null &&
+      store == null &&
+      sampler == null &&
+      samplerFor == null &&
+      fetchList == null &&
+      fetchDirectory == null &&
+      shortlist == null &&
+      budget == null &&
+      currentRegion == null &&
+      networkKey == null &&
+      networkType == null &&
+      watchNetwork &&
+      refresh == kGravixRegionMeasurementRefresh;
+  final active = _activeHandle;
+  if (active != null) {
+    if (GravixRegionHomeGuard.fleetUrlIsFallback && plain && active._plain && active.regionsUrl == regionsUrl) {
+      if (active._startedBySdk) GravixRegionLog.step('measure', "app start: the SDK's run kept (the same url)");
+      active._startedBySdk = false;
+      return active;
+    }
+    if (active._startedBySdk) {
+      GravixRegionLog.step('measure', "app start replaces the SDK's");
+      active.stop();
+    }
+  }
   Future<GravixRegionMeasurementResult>? running;
   DateTime? lastEnded;
   // The list store matters only when the list is fetched.
@@ -2140,6 +2949,9 @@ GravixRegionMeasurementHandle gravixStartRegionMeasurement({
     () => running,
     () => lastEnded,
   );
+  handle
+    .._regionsUrl = regionUrls == null ? regionsUrl : null
+    .._plain = plain;
   // 0.9.0: registered first, so a join made while the first run is out waits for it
   _activeHandle = handle;
   handle.ready = runAndConfirm();

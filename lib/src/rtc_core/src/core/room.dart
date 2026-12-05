@@ -74,9 +74,23 @@ import '../../../connect/gravix_init_measure.dart'
         gravixMediaMoveTarget,
         gravixMediaMoveWhy,
         gravixRegionMeasurementRuns;
+import '../../../connect/gravix_early_signal.dart'; // GRAVIX (0.13.0)
+import '../../../connect/gravix_init_measure.dart' show gravixIsFleetJoinUrl; // GRAVIX (0.12.5)
 import '../../../connect/gravix_region_join_wait.dart' show gravixRefreshAfter; // GRAVIX (0.9.0)
 import '../../../connect/gravix_region_selection.dart'
-    show GravixLatencyMoveReason, gravixLatencyMoveDecision, gravixLatencyMoveMinGain; // GRAVIX (0.9.0)
+    show
+        GravixLatencyMoveReason,
+        GravixRegionHomeGuard,
+        gravixLatencyMoveDecision,
+        gravixLatencyMoveMinGain; // GRAVIX (0.9.0)
+import '../../../backend/gravix_token_provider.dart' show GravixJoinCredentials; // GRAVIX (0.12.5)
+import '../../../join/gravix_join_url.dart'
+    show
+        GravixJoinUrlSource,
+        gravixIsRecentJoinUrlChoice,
+        gravixIsRecentUnknownMediaChoice,
+        gravixJoinUrl,
+        gravixJoinUrlAsync; // GRAVIX (0.12.5)
 import '../../../connect/gravix_region_media.dart'; // GRAVIX (2026-10-21)
 import '../../../connect/gravix_region_report.dart' show GravixRegionUrl; // GRAVIX (0.4.15)
 import '../publication/local.dart';
@@ -225,6 +239,30 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   /// known. GravixJoin and GravixRoomService set it. The latency move keeps a
   /// viewer whose home region is within the home margin of the better region.
   String? gravixHomeRegion;
+
+  /// GRAVIX (0.12.5, owner 2026-12-06: the SDK chooses the region): the url [connect] is
+  /// given was already chosen by the SDK (GravixJoin / GravixPrejoin and GravixRoomService
+  /// set it, and the connection checkers, which test the url they are given), so [connect]
+  /// dials it as it is. False (an app calling [connect] itself): a production fleet url
+  /// (gravixIsFleetUrl: a region of the `/v1/regions` directory) is only the last fallback:
+  ///  - [connect] first runs the join's region lookup (gravixJoinUrlAsync: the measured
+  ///    region, else the gateway's nearest; with [gravixHomeRegion] the room-home rule).
+  ///    [gravixJoinMedia] null counts as video: an audio-only region is never picked;
+  ///  - that lookup WAITS like any join's: with nothing fresh measured, up to 800 ms
+  ///    (kGravixJoinMeasureWait) for the measurement run -- which the SDK starts itself when
+  ///    the app never called gravixStartRegionMeasurement (gravixEnsureRegionMeasurement).
+  ///    A fresh measurement: no wait;
+  ///  - the pick is dialled; when it fails to connect, or answers 401, the given url is
+  ///    dialled once (log `rawConnect ... -> given url`).
+  /// Dialled as given, at once: a url on any host outside that directory (an app's own
+  /// server, a separate / test fleet on a Gravix-domain host once the directory is known), and
+  /// a url gravixJoinUrl / gravixJoinUrlAsync returned in the last 2 minutes. Rollback:
+  /// `GravixRegionHomeGuard.fleetUrlIsFallback = false`, or set this to true.
+  bool gravixUrlChosen = false;
+
+  // GRAVIX (0.12.5): the url a raw connect was given, when the lookup dials another one
+  // first (the last fallback of that connect's dial).
+  String? _gravixGivenUrl;
 
   /// GRAVIX (0.9.0): the latency move of this session was claimed (one per session).
   bool _gravixLatencyMoveDone = false;
@@ -1035,7 +1073,10 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     if (track == null) return;
     if (!lkPlatformIs(PlatformType.android)) return; // as in RN: the stall was seen on Android
     final base = gravixDebugPublishStallConfig ?? const GravixPublishStallConfig();
-    final config = base.withEarlyTrigger(recovery.publishStallEarlyTrigger);
+    // publishStallConservative false: 0.12.4 exactly (2 reconnects, no link gate)
+    final config = (recovery.publishStallConservative ? base : base.asV0124()).withEarlyTrigger(
+      recovery.publishStallEarlyTrigger,
+    );
     _gravixPubStallWatch?.stop();
     final gen = _gravixSessionGen;
     late final GravixPublishStallWatch watch;
@@ -1236,6 +1277,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     preConnectAudioBuffer = PreConnectAudioBuffer(this);
 
     onDispose(() async {
+      GravixEarlySignal.release(this, why: 'dispose'); // GRAVIX (0.13.0)
       _gravixLeaving = true;
       _gravixLeaves++; // GRAVIX (2026-11-30): see connect()
       _gravixWakeJoinRetry();
@@ -1337,6 +1379,26 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     // particular before isCloudUrl below, which would fetch the retired
     // server's (missing) region list. See RetiredServerException.
     RetiredServerException.check(url);
+    // GRAVIX (0.12.5): a raw connect with a fleet url: the SDK's pick first, the url last
+    _gravixGivenUrl = null;
+    if (!gravixUrlChosen &&
+        GravixRegionHomeGuard.fleetUrlIsFallback &&
+        gravixIsFleetJoinUrl(url) &&
+        !gravixIsRecentJoinUrlChoice(url, media: gravixJoinMedia) &&
+        // (media not set counts as video: a pick a video lookup returned is that pick)
+        !(gravixJoinMedia == null && gravixIsRecentJoinUrlChoice(url, media: GravixRoomMedia.video))) {
+      final leaves = _gravixLeaves;
+      final picked = await _gravixPickRawUrl(url, token);
+      if (_gravixLeaves != leaves || isDisposed) {
+        GravixEarlySignal.release(this, why: 'leave');
+        logger.info('connect() dropped: left while it looked the region up');
+        return;
+      }
+      if (picked != null) {
+        _gravixGivenUrl = url;
+        url = picked;
+      }
+    }
     var effectiveRoomOptions = roomOptions ?? this.roomOptions;
     if (lkPlatformIs(PlatformType.web) &&
         (effectiveRoomOptions.networkOptions.certificatePinning?.isEnabled ?? false)) {
@@ -1808,8 +1870,59 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     }();
   }
 
+  // GRAVIX (0.12.5): the region a raw connect dials instead of the fleet [url] it was
+  // given, or null (the url as given). Never throws.
+  Future<String?> _gravixPickRawUrl(String url, String token) async {
+    try {
+      final credentials = GravixJoinCredentials(
+        token: token,
+        url: url,
+        homeRegion: gravixHomeRegion,
+        fetchedAt: DateTime.now(),
+      );
+      var choice = await gravixJoinUrlAsync(
+        credentials,
+        // unknown media counts as video: an audio-only region (doh1) is never the pick
+        media: gravixJoinMedia ?? GravixRoomMedia.video,
+        earlySignalOwner: this,
+      );
+      // ...unless the app itself points at an audio-only region (the doh1 url): that join
+      // is an audio join, as it always was, and stays valid there. Known only once the
+      // directory is in (the lookup above waited for it).
+      // (not a url a lookup without media handed out: that join may carry video)
+      if (gravixJoinMedia == null &&
+          !gravixIsRecentUnknownMediaChoice(url) &&
+          !gravixUrlAllowsMedia(url, GravixRoomMedia.video) &&
+          gravixUrlAllowsMedia(url, GravixRoomMedia.audio)) {
+        GravixRegionLog.step(
+          'rawConnect',
+          'given=${Uri.tryParse(url)?.host ?? '?'} is audio-only, media unknown -> an audio join cause=audio-only-url',
+        );
+        choice = gravixJoinUrl(credentials, media: GravixRoomMedia.audio);
+      }
+      if (choice.source == GravixJoinUrlSource.token) return null;
+      if (gravixNormalizeRegionUrl(choice.url) == gravixNormalizeRegionUrl(url)) return null;
+      final region = choice.region;
+      if (region != null && !gravixRegionHints.any((e) => e.region == region)) {
+        gravixRegionHints = [...gravixRegionHints, GravixRegionUrl(region: region, url: choice.url)];
+      }
+      GravixRegionLog.step(
+        'rawConnect',
+        'given=${Uri.tryParse(url)?.host ?? '?'} -> ${region ?? Uri.tryParse(choice.url)?.host ?? '?'}'
+            ' source=${choice.source.name} given-url=fallback',
+      );
+      return choice.url;
+    } catch (e) {
+      GravixRegionLog.step('rawConnect', 'lookup failed (${e.runtimeType}), the url as given');
+      return null;
+    }
+  }
+
   /// One join attempt: the url (or the region the provider picked), and on a
   /// cloud url one other region when that refuses (the core's own fallback).
+  ///
+  /// GRAVIX (0.12.5): a raw connect whose lookup replaced the given fleet url
+  /// ([gravixUrlChosen]) dials the given url when no other region is left to try.
   Future<void> _gravixConnectAttempt(
     String url,
     String token,
@@ -1817,19 +1930,60 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     RoomOptions roomOptions,
     FastConnectOptions? fastConnectOptions,
   ) async {
+    final leaves = _gravixLeaves;
+    // GRAVIX (0.13.0): a leave or dispose since this attempt began: no further dial
+    // (not engine.isClosed: a failed dial's own clean-up must not stop the fallback)
+    bool left() => _gravixLeaves != leaves || _gravixLeaving || isDisposed;
     try {
-      await engine.connect(
-        _regionUrl ?? url,
-        token,
-        connectOptions: connectOptions,
-        roomOptions: roomOptions,
-        fastConnectOptions: fastConnectOptions,
-        regionUrlProvider: _regionUrlProvider,
-      );
+      try {
+        await engine.connect(
+          _regionUrl ?? url,
+          token,
+          connectOptions: connectOptions,
+          roomOptions: roomOptions,
+          fastConnectOptions: fastConnectOptions,
+          regionUrlProvider: _regionUrlProvider,
+        );
+      } finally {
+        // the dial is over: a speculative connection it did not take is closed
+        GravixEarlySignal.release(this);
+      }
     } catch (e) {
       logger.warning('could not connect to $url $e');
-      if (_regionUrlProvider != null &&
-          (e is WebSocketException || (e is ConnectException && e.reason != ConnectionErrorReason.NotAllowed))) {
+      final dialFailed =
+          e is WebSocketException || (e is ConnectException && e.reason != ConnectionErrorReason.NotAllowed);
+      // GRAVIX (0.12.5): the SDK's pick failed to connect, or answered 401 (the token is for
+      // another fleet's keys): the url the raw connect was given, once
+      final given = _gravixGivenUrl;
+      final unauthorized = e is ConnectException && e.statusCode == 401;
+      if (given != null && (dialFailed || unauthorized)) {
+        // (the given url stays armed for the join's next attempt: each attempt dials the
+        // pick, then the given url once)
+        if (left()) {
+          GravixRegionLog.step('rawConnect', 'no fallback dial cause=left-during-the-pick-dial');
+          rethrow;
+        }
+        GravixRegionLog.step(
+          'rawConnect',
+          'pick=${Uri.tryParse(_regionUrl ?? url)?.host ?? '?'} failed'
+              ' cause=${unauthorized ? 'unauthorized(401)' : 'connect(${e.runtimeType})'}'
+              ' -> given url ${Uri.tryParse(given)?.host ?? '?'} once',
+        );
+        if (engine.gravixDeferJoinFailure) await _gravixCleanUpFailedJoinAttempt();
+        if (left()) rethrow;
+        await _gravixRenewJoinMicForFallback();
+        if (left()) rethrow;
+        await engine.connect(
+          given,
+          token,
+          connectOptions: connectOptions,
+          roomOptions: roomOptions,
+          fastConnectOptions: fastConnectOptions,
+          regionUrlProvider: _regionUrlProvider,
+        );
+        return;
+      }
+      if (_regionUrlProvider != null && dialFailed) {
         String? nextUrl;
         try {
           nextUrl = await _regionUrlProvider!.getNextBestRegionUrl(
@@ -1852,7 +2006,9 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
           logger.fine('Initial connection failed with ConnectionError: $e. Retrying with another region: ${nextUrl}');
           // a deferred failure was not cleaned up by the event handler
           if (engine.gravixDeferJoinFailure) await _gravixCleanUpFailedJoinAttempt();
+          if (left()) rethrow;
           await _gravixRenewJoinMicForFallback();
+          if (left()) rethrow;
           await engine.connect(
             nextUrl,
             token,
@@ -2495,6 +2651,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
   /// Disconnects from the room, notifying server of disconnection.
   Future<void> disconnect() async {
+    GravixEarlySignal.release(this, why: 'leave'); // GRAVIX (0.13.0): no speculative socket outlives the leave
     _gravixSettleRoomVideoMemory();
     _gravixLeaving = true;
     _gravixPubStallWatch?.stop(); // GRAVIX (2026-12-05): no stall reconnect during a leave

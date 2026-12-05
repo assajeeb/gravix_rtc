@@ -14,6 +14,7 @@ import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_join_wait.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_media.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_report.dart';
+import 'package:gravix_rtc/src/connect/gravix_region_selection.dart' show GravixRegionHomeGuard;
 import 'package:gravix_rtc/src/connect/gravix_region_shortlist.dart';
 import 'package:gravix_rtc/src/join/gravix_join.dart';
 import 'package:gravix_rtc/src/join/gravix_join_url.dart';
@@ -172,12 +173,17 @@ void main() {
       gate.complete();
     });
 
-    test('a host (no home region) keeps the token url with nothing measured', () async {
+    test('a host (no home region) with nothing measured: the nearest region (0.12.5); rollback: its url', () async {
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
       final gate = Completer<void>();
       start(gate: gate);
       final c = await gravixJoinUrlAsync(viewer(home: null), wait: const Duration(milliseconds: 100));
-      expect(c.source, GravixJoinUrlSource.token);
-      expect(c.url, dac.url);
+      expect(c.source, GravixJoinUrlSource.est);
+      expect(c.url, isNot(dac.url));
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
+      final before = await gravixJoinUrlAsync(viewer(home: null), wait: const Duration(milliseconds: 100));
+      expect(before.source, GravixJoinUrlSource.token);
+      expect(before.url, dac.url);
       gate.complete();
     });
 

@@ -22,5 +22,9 @@ abstract final class GravixSignalStandby {
 
   static Future<void> closeAll() async {}
 
+  static Future<void> close(String url, String token) async {}
+
+  static bool get poolFull => false;
+
   static Future<void> reopenAll() async {}
 }

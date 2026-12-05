@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../rtc_core/src/core/engine.dart' show GravixRestartRegionStrategy;
 import 'gravix_region_cache.dart';
+import 'gravix_region_join_wait.dart' show gravixRacePinnedUrl;
 import 'gravix_region_media.dart' show GravixRegionLog, GravixRoomMedia, gravixRegionAllowsMedia;
 import 'gravix_region_prober.dart';
 import 'gravix_region_report.dart';
@@ -60,7 +61,9 @@ class GravixProbeRestartStrategy implements GravixRestartRegionStrategy {
     // Fresh, never from the cache: whatever it holds was decided before
     // whatever just broke the session.
     final candidates = _candidates();
-    final outcome = gravixRestartUndoUnansweredHome(await _prober.raceEntries(candidates, pinnedUrl: pinnedUrl));
+    final outcome = gravixRestartUndoUnansweredHome(
+      await _prober.raceEntries(candidates, pinnedUrl: gravixRacePinnedUrl(pinnedUrl)),
+    );
     _cache?.record(pinnedUrl, outcome, candidates: candidates);
     final winner = outcome.winner;
     _ladder = List.of(

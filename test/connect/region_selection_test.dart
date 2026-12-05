@@ -275,6 +275,10 @@ void main() {
       final held = gravixRegionMeasurement()!;
       expect(held.bestSource, GravixRegionBestSource.cache);
       expect(held.regions.map((r) => r.region), ['sgp1', 'blr1', 'fra1']);
+      // 0.12.5: the measured region; the pinned url's keep rule is the rollback
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
+      expect(gravixPickMeasuredRegion(blr.url, [sgp, blr, fra])?.region, 'sgp1');
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
       // pinned blr1 (2 ms slower) is kept; with only the best seeded it was not.
       expect(gravixPickMeasuredRegion(blr.url, [sgp, blr, fra])?.region, 'blr1');
     });
@@ -299,6 +303,10 @@ void main() {
     });
 
     test('home not measured, or not offered: as if none were given', () {
+      // 0.12.5: no keep rule for the token url; the rollback has it
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
+      expect(gravixPickRegion(blr.url, [sgp, blr, fra], homeRegion: 'nyc1')?.reason, GravixRegionPickReason.measured);
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
       expect(gravixPickRegion(blr.url, [sgp, blr, fra], homeRegion: 'nyc1')?.reason, GravixRegionPickReason.pinned);
       expect(gravixPickRegion(sgp.url, [sgp, fra], homeRegion: 'blr1')?.entry.region, 'sgp1');
     });

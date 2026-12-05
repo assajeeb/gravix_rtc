@@ -29,8 +29,12 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../backend/gravix_token_provider.dart';
+import '../connect/gravix_early_signal.dart';
+import '../connect/gravix_init_measure.dart' show gravixIsFleetUrl;
+import '../connect/gravix_region_failover.dart' show gravixNormalizeRegionUrl;
 import '../connect/gravix_region_join_wait.dart' show kGravixJoinMeasureWait;
-import '../connect/gravix_region_media.dart' show gravixJoinMedia;
+import '../connect/gravix_region_selection.dart' show GravixRegionHomeGuard;
+import '../connect/gravix_region_media.dart' show GravixRegionLog, gravixJoinMedia;
 import '../connect/gravix_standby.dart';
 import '../rtc_core/src/core/gravix_join_camera.dart';
 import '../rtc_core/src/core/gravix_join_mic.dart';
@@ -214,6 +218,11 @@ class GravixJoin {
   // token -> the url its standby is open at (the standby override)
   final Map<String, String> _standbyUrlByToken = <String, String>{};
 
+  // 0.12.5 (GravixRegionHomeGuard.fleetUrlIsFallback): the tokens whose last warm found
+  // nothing better than the token's own url (nothing measured, no directory). A standby
+  // opened at such a fleet url is not a region choice: it does not beat a later pick.
+  final Set<String> _tokenUrlWarm = <String>{};
+
   GravixPrejoin? _current;
 
   /// The session this GravixJoin started last, while it is live (not ended,
@@ -245,16 +254,53 @@ class GravixJoin {
     GravixJoinCredentials c,
     GravixTokenRequest request, {
     bool camera = false,
+    bool warm = false,
   }) async {
     final media = gravixJoinMedia(declared: request.media, enableVideo: camera, token: c.token);
-    var choice = await gravixJoinUrlAsync(c, media: media, wait: regionWait);
+    // (a warm-up opens its own standby: no speculative connection for it; a join settles
+    // its one below, after the standby override)
+    var choice = await gravixJoinUrlAsync(
+      c,
+      media: media,
+      wait: regionWait,
+      earlySignal: !warm,
+      settleEarlySignal: false,
+      earlySignalOwner: this,
+    );
+    final picked = choice;
     final sb = _standbyUrlByToken[c.token];
     if (sb != null) {
-      choice = choice.withStandby(
-        standbyUrl: sb,
-        pickedOpen: _standbyState(choice.url, c.token).isOpen,
-        standbyOpen: _standbyState(sb, c.token).isOpen,
-      );
+      final tokenUrlStandby =
+          GravixRegionHomeGuard.fleetUrlIsFallback &&
+          picked.source != GravixJoinUrlSource.token &&
+          _tokenUrlWarm.contains(c.token) &&
+          gravixIsFleetUrl(c.url) &&
+          gravixNormalizeRegionUrl(sb) == gravixNormalizeRegionUrl(c.url) &&
+          gravixNormalizeRegionUrl(sb) != gravixNormalizeRegionUrl(picked.url);
+      if (tokenUrlStandby) {
+        GravixRegionLog.step(
+          'standbySkip',
+          'standby=${GravixJoinLog.host(sb)} cause=token-url-warm keep=${picked.region ?? '?'} source=${picked.source.name}',
+        );
+      } else {
+        choice = choice.withStandby(
+          standbyUrl: sb,
+          pickedOpen: _standbyState(choice.url, c.token).isOpen,
+          standbyOpen: _standbyState(sb, c.token).isOpen,
+        );
+      }
+    }
+    if (!warm) GravixEarlySignal.settle(choice.url, owner: this);
+    if (warm) {
+      // what THIS warm's standby stands for: the token's url only, or a pick
+      if (picked.source == GravixJoinUrlSource.token) {
+        _tokenUrlWarm.add(c.token);
+        while (_tokenUrlWarm.length > 16) {
+          _tokenUrlWarm.remove(_tokenUrlWarm.first);
+        }
+      } else if (choice.source != GravixJoinUrlSource.standby) {
+        _tokenUrlWarm.remove(c.token);
+      }
     }
     return choice;
   }
@@ -290,7 +336,7 @@ class GravixJoin {
     try {
       final c = await tokenProvider.getCredentials(request);
       _clearRefused(request);
-      final choice = await _choose(c, request);
+      final choice = await _choose(c, request, warm: true);
       final id = roomId ?? request.room;
       switch (role) {
         case GravixStandbyRole.touched:
@@ -548,10 +594,17 @@ class GravixJoin {
     // 0.9.0: a join that landed on a url no fresh measurement chose kicks a refresh, so the
     // room's latency move can act within seconds (gravixRefreshAfterJoin)
     unawaited(
-      handle.connected.then((ok) {
-        final c = chosen;
-        if (ok && c != null) gravixRefreshAfterJoin(c.source);
-      }, onError: (Object _) {}),
+      handle.connected.then(
+        (ok) {
+          // 0.13.0: a connection kept for this join that its dial did not take is closed
+          GravixEarlySignal.release(this);
+          final c = chosen;
+          if (ok && c != null) gravixRefreshAfterJoin(c.source);
+        },
+        onError: (Object _) {
+          GravixEarlySignal.release(this);
+        },
+      ),
     );
     if (isSwitch) {
       handle.mark(GravixJoinEventKind.switchStart);
@@ -793,6 +846,7 @@ class GravixJoin {
     tokenProvider.invalidate();
     standbyPool.forgetAll();
     _standbyUrlByToken.clear();
+    _tokenUrlWarm.clear();
     _refusedRooms.clear();
   }
 }

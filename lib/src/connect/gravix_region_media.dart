@@ -137,8 +137,21 @@ final Map<String, Map<GravixRoomMedia, DateTime>> _refused = <String, Map<Gravix
 
 /// Remembers what each region of a fresh (or stored) `/v1/regions` answer
 /// allows. Called by the start-up measurement; apps do not need to.
-void gravixNoteRegionDirectory(List<GravixRegionUrl> regions, {List<String>? shortlist}) {
+///
+/// [at] (0.12.5): when the gateway gave this answer (default: now). A copy read back from
+/// the device passes the time it was saved, so a stale shortlist is not taken for a fresh one.
+///
+/// [console] (0.13.0): the answer is the Gravix console's (the production fleet), not an
+/// app's own directory. Only a console directory makes its regions fleet urls.
+void gravixNoteRegionDirectory(
+  List<GravixRegionUrl> regions, {
+  List<String>? shortlist,
+  DateTime? at,
+  bool console = false,
+}) {
   if (regions.isEmpty) return;
+  _lastDirectoryAt = at ?? DateTime.now();
+  _lastDirectoryConsole = console;
   _mediaBySlug.clear();
   for (final r in regions) {
     _mediaBySlug.putIfAbsent(r.region, () => r.media);
@@ -146,6 +159,16 @@ void gravixNoteRegionDirectory(List<GravixRegionUrl> regions, {List<String>? sho
   _lastRegions = List.unmodifiable(regions);
   _lastShortlist = List.unmodifiable(shortlist ?? const <String>[]);
 }
+
+DateTime? _lastDirectoryAt;
+bool _lastDirectoryConsole = false;
+
+/// 0.13.0: the last region directory is the Gravix console's (see [gravixNoteRegionDirectory]).
+bool gravixLastRegionDirectoryIsConsole() => _lastRegions.isNotEmpty && _lastDirectoryConsole;
+
+/// 0.12.5: when the gateway gave the last region directory (a saved copy: when it was
+/// saved; the epoch when that is unknown). Null: no directory.
+DateTime? gravixLastRegionDirectoryAt() => _lastRegions.isEmpty ? null : _lastDirectoryAt;
 
 /// The last region directory's entries (see [gravixNoteRegionDirectory]).
 List<GravixRegionUrl> gravixLastRegionDirectory() => _lastRegions;
@@ -297,6 +320,8 @@ bool gravixIsMediaNotAllowed(Object? errorOrReason) {
 
 /// Forgets every media note (tests; [gravixClearRegionMeasurement] calls it).
 void gravixClearRegionMedia() {
+  _lastDirectoryAt = null;
+  _lastDirectoryConsole = false;
   _mediaBySlug.clear();
   _lastRegions = const [];
   _lastShortlist = const [];

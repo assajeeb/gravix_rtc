@@ -455,6 +455,43 @@ abstract final class GravixSignalStandby {
     }
   }
 
+  /// GRAVIX (0.12.5, GravixEarlySignal): closes the standby connection of exactly this
+  /// (url, token), open or still opening (that one is closed when it lands). The other
+  /// connections stay, also those to the same host. Never throws.
+  static Future<void> close(String url, String token) async {
+    if (GravixSignalIsolateRuntime.enabled) return GravixSignalIsolateRuntime.standbyClose(url, token);
+    try {
+      final key = _key(url, token);
+      final sb = _open.remove(key);
+      if (sb != null) _close(sb);
+      _dead.remove(key);
+      final opening = _opening.remove(key);
+      if (opening != null) {
+        unawaited(
+          opening.future.then((sb) {
+            if (sb == null) return;
+            if (identical(_open[sb.key], sb)) _open.remove(sb.key);
+            _dead.remove(sb.key);
+            _close(sb);
+          }, onError: (Object _) {}),
+        );
+      }
+    } catch (e) {
+      logger.fine('[standby] close failed: $e');
+    }
+  }
+
+  /// GRAVIX (0.12.5): the pool holds its limit of connections (open or opening): one more
+  /// would close another one.
+  static bool get poolFull {
+    final snap = GravixSignalIsolateRuntime.enabled ? GravixSignalIsolateRuntime.standbySnapshot : snapshot();
+    var n = 0;
+    for (final e in snap.values) {
+      if (e[0] != null || e[1] == 1) n++;
+    }
+    return n >= kGravixStandbyMaxOpen;
+  }
+
   /// Closes every standby connection (tests; an app going to the background).
   static Future<void> closeAll() async {
     if (GravixSignalIsolateRuntime.enabled) return GravixSignalIsolateRuntime.standbyCloseAll();

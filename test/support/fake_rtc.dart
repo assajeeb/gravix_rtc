@@ -651,6 +651,9 @@ Future<Room> connectedFakeRoom(
     peerConnection: peerConnection,
     serverRegion: serverRegion,
   );
+  // 0.12.5: the url is the one to dial, as when GravixJoin / GravixRoomService chose it (a raw
+  // connect with a fleet url is redirected to the SDK's pick: fleet_url_fallback_test.dart)
+  room.gravixUrlChosen = true;
   await room.connect(
     url,
     'tok',

@@ -1,0 +1,39 @@
+{
+  "_about": "The fleet's regions as GET https://console.gravixcloud.com/v1/regions lists them: region, url, probe_url, media only (shortlist and est_rtt_ms are per caller). Written by `dart run tool/region_snapshot.dart --fetch`. test/connect/region_snapshot_test.dart compares lib/src/connect/gravix_region_snapshot.dart to it.",
+  "_source": "2026-12-06: live capture of https://console.gravixcloud.com/v1/regions (probe_url as the coordinator verified it)",
+  "regions": [
+    {
+      "region": "blr1",
+      "url": "wss://blr1.gravixcloud.com",
+      "probe_url": "https://blr1.gravixcloud.com/v1/region-probe"
+    },
+    {
+      "region": "doh1",
+      "url": "wss://scratch-doh1.gravixcloud.com",
+      "probe_url": "https://scratch-doh1.gravixcloud.com/v1/region-probe",
+      "media": [
+        "audio"
+      ]
+    },
+    {
+      "region": "fra1",
+      "url": "wss://fra1.gravixcloud.com",
+      "probe_url": "https://fra1.gravixcloud.com/v1/region-probe"
+    },
+    {
+      "region": "nyc1",
+      "url": "wss://nyc1.gravixcloud.com",
+      "probe_url": "https://nyc1.gravixcloud.com/v1/region-probe"
+    },
+    {
+      "region": "sgp1",
+      "url": "wss://scratch-sgp1.gravixcloud.com",
+      "probe_url": "https://scratch-sgp1.gravixcloud.com/v1/region-probe"
+    },
+    {
+      "region": "dac1",
+      "url": "wss://dac1.gravixcloud.com",
+      "probe_url": "https://dac1.gravixcloud.com/v1/region-probe"
+    }
+  ]
+}

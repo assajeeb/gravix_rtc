@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.13.0 — 2026-12-06
+
+### Changed
+- **The SDK chooses the region.** A Gravix fleet url in a token or a connect call is now only the
+  fallback: the SDK dials the region it measured, the room's home region, this network's stored
+  region, a warm home region, or the nearest region, in that order. A url outside the fleet is
+  dialled as given. The SDK starts the region measurement itself when the app did not.
+- **Faster first join.** A built-in region list lets the measurement start before the directory
+  fetch (`GravixFirstJoin.directorySnapshot`); the signalling connection to the home region opens
+  while the join still waits (`earlySignalConnect`); and a home region that answers warm at
+  80 ms or less ends the wait early (`homeFastPick`, log `cause=home-fast`).
+- **A `GravixRegionReport` for every connect.** New reasons: `home-warm`, `home-fast`, `anchor`,
+  `nearest`, `est`, `token`, `connect-ladder` (`standby` is reserved). The existing reasons are
+  unchanged.
+- **Camera off closes the camera** (`GravixRoomService.setCameraEnabled(false)`); camera on opens
+  it again on the same publication, so the top video layer starts at once. A video effect
+  attaches to the new capture and `cameraFacing` is written again.
+- **Publish stall recovery is conservative (Android).** At most 1 full reconnect per call, and
+  only when the whole low window is a clean link; a link that stays low is marked narrow. Every
+  `[GravixPubStall]` line ends with `cause=...`.
+- **Per-media anchors** (the audio / video split) on a region other than that medium's home live
+  1 h and are not refreshed by a run; the in-call high-RTT watch clears them too.
+
+### Fixed
+- Camera frame rate: `CameraCaptureOptions.maxFrameRate` reaches Android and iOS as a plain
+  number. `{'max': 24}` was ignored there and the camera was asked for 30 fps.
+
+### Breaking
+- `GravixJoinUrlSource` has two new values, `homeWarm` and `anchor`, and
+  `GravixRegionChoiceReason` has eight new values. A `switch` over either enum without a default
+  needs cases for them.
+- Raw `Room.connect` with a fleet url: the SDK may dial another region than the url's. Set
+  `room.gravixJoinMedia` for an audio-only join.
+
+### Rollback (one line each, at app start)
+- `GravixRegionHomeGuard.rollbackTo0123()`: the 0.12.3 region choice, everything below off.
+- `GravixRegionHomeGuard.fleetUrlIsFallback = false`: a fleet url is dialled as given.
+- `GravixRegionHomeGuard.homeWarmJoin = false`: no warm-home pick.
+- `GravixFirstJoin.rollback()`, or `directorySnapshot` / `earlySignalConnect` / `homeFastPick`
+  `= false` one by one.
+- `GravixRoomService.stopCameraCaptureOnMute = false`: the camera stays open while off.
+- `GravixRecoveryOptions(publishStallConservative: false)`: the 0.12.4 stall watch.
+- `GravixRegionHomeGuard.awayAnchorLife = kGravixRegionAnchorLife` and
+  `clearAwayAnchorOnHighRtt = false`: the 0.12.4 per-media anchors.
+
 ## 0.12.4 — 2026-12-05
 
 ### Added
@@ -38,10 +83,8 @@
     in the current measurement); a home that failed or never answered keeps the winner, and
     such a guard-chosen winner is not stored in the race decision cache.
     The full-reconnect re-probe never credits home from the measurement taken before the break.
-  - Known gap: per-media home anchors (doh1 video/audio split) keep the 12 h anchor life and are
-    not cleared by the in-call high-RTT watch; the main anchor is (1 h). Tracked for 0.12.5. The video probe
-    also dropped `homeHeld` when it rebuilt the held answer, so a later join took the fastest
-    region anyway. The same applies per medium: when a media home is held without a number, a join
+    The video probe also dropped `homeHeld` when it rebuilt the held answer, so a later join took
+    the fastest region anyway. The same applies per medium: when a media home is held without a number, a join
     of that medium does not take the fastest region either. Rollback: `everyPath = false`.
   - New in-call watch: when a call is on a region other than home and the media round trip stays
     above 800 ms for 30 s, that region's anchor, the held answer and the remembered race decisions

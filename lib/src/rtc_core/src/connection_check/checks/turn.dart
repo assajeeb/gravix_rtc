@@ -60,6 +60,7 @@ class TURNCheck extends Checker {
     }
     if (connectOptions?.rtcConfiguration.iceServers != null || hasTURN) {
       final baseOptions = connectOptions ?? const ConnectOptions();
+      room.gravixUrlChosen = true; // GRAVIX (0.12.5): a check tests the url it is given
       await room.connect(
         url,
         token,

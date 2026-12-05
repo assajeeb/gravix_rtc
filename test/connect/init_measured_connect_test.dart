@@ -94,9 +94,19 @@ void main() {
     final video = <String>[];
     expect(await service(video).connect(url: doh.url, token: 'opaque', media: GravixRoomMedia.video), isTrue);
     expect(video, [blr.url]);
+    // 0.12.5 (owner 2026-12-06): the SDK chooses for the audio join too; an unmeasured
+    // fleet url does not keep it. Rollback: it stays on the token url.
+    addTearDown(GravixRegionHomeGuard.restoreDefaults);
     final audio = <String>[];
     expect(await service(audio).connect(url: doh.url, token: 'opaque', media: GravixRoomMedia.audio), isTrue);
-    expect(audio, [doh.url]);
+    expect(audio, [blr.url]);
+    GravixRegionHomeGuard.fleetUrlIsFallback = false;
+    final audioBefore = <String>[];
+    expect(await service(audioBefore).connect(url: doh.url, token: 'opaque', media: GravixRoomMedia.audio), isTrue);
+    expect(audioBefore, [doh.url]);
+    final videoBefore = <String>[];
+    expect(await service(videoBefore).connect(url: doh.url, token: 'opaque', media: GravixRoomMedia.video), isTrue);
+    expect(videoBefore, [blr.url]);
     expect(probes, isEmpty);
   });
 
@@ -175,12 +185,19 @@ void main() {
       final viewer = <String>[];
       expect(await waiting(viewer, Duration.zero).connect(url: dac.url, token: 'opaque', homeRegion: 'dac1'), isTrue);
       expect(viewer, [doh.url]);
+      // 0.12.5 (owner 2026-12-06): a host too; its fleet url is only the last fallback
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
       final host = <String>[];
       expect(await waiting(host, Duration.zero).connect(url: dac.url, token: 'opaque'), isTrue);
-      expect(host, [dac.url], reason: 'a host keeps its own url');
+      expect(host, [doh.url], reason: 'the measured best');
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
+      final hostBefore = <String>[];
+      expect(await waiting(hostBefore, Duration.zero).connect(url: dac.url, token: 'opaque'), isTrue);
+      expect(hostBefore, [dac.url], reason: 'rollback: a host keeps its own url');
     });
 
-    test('a host (no home region) keeps its url with nothing measured', () async {
+    test('a host (no home region) with nothing measured: the nearest region (0.12.5); rollback: its url', () async {
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
       final gate = Completer<void>();
       start(gate);
       final connected = <String>[];
@@ -188,7 +205,11 @@ void main() {
         await waiting(connected, const Duration(milliseconds: 150)).connect(url: dac.url, token: 'opaque'),
         isTrue,
       );
-      expect(connected, [dac.url]);
+      expect(connected, [doh.url]);
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
+      final before = <String>[];
+      expect(await waiting(before, const Duration(milliseconds: 150)).connect(url: dac.url, token: 'opaque'), isTrue);
+      expect(before, [dac.url]);
       gate.complete();
     });
   });

@@ -13,6 +13,7 @@ import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_failover.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_media.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_report.dart';
+import 'package:gravix_rtc/src/connect/gravix_region_selection.dart' show GravixRegionHomeGuard;
 import 'package:gravix_rtc/src/connect/gravix_region_shortlist.dart';
 import 'package:gravix_rtc/src/join/gravix_join_url.dart';
 
@@ -189,9 +190,16 @@ void main() {
           '[GravixRegion] candidates media=video pinned=doh1(audio-only) unmeasured -> directory+measured cause=media-not-allowed',
         ),
       );
+      // 0.12.5 (owner 2026-12-06): the SDK chooses for the audio join too; rollback: the
+      // unmeasured token url stays
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
       final audio = gravixJoinUrl(_creds('wss://doh1.example.test'), media: GravixRoomMedia.audio);
-      expect(audio.url, 'wss://doh1.example.test', reason: 'doh1 allows audio: the token url stays');
-      expect(audio.source, GravixJoinUrlSource.token);
+      expect(audio.url, 'wss://blr1.example.test');
+      expect(audio.source, GravixJoinUrlSource.measured);
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
+      final before = gravixJoinUrl(_creds('wss://doh1.example.test'), media: GravixRoomMedia.audio);
+      expect(before.url, 'wss://doh1.example.test', reason: 'doh1 allows audio: the token url stays');
+      expect(before.source, GravixJoinUrlSource.token);
     });
 
     test('an unmeasured audio-only token url, nothing measured: the first shortlist region allowing video', () async {
@@ -241,8 +249,14 @@ void main() {
       final video = gravixJoinUrl(creds, media: GravixRoomMedia.video);
       expect(video.url, 'wss://blr1.example.test');
       expect(video.source, GravixJoinUrlSource.measured);
+      // 0.12.5 (owner 2026-12-06): the SDK chooses for the audio join too (the measured
+      // region); rollback: the unmeasured token url keeps it
+      addTearDown(GravixRegionHomeGuard.restoreDefaults);
       final audio = gravixJoinUrl(creds, media: GravixRoomMedia.audio);
-      expect(audio.url, 'wss://doh1.example.test');
+      expect(audio.url, 'wss://blr1.example.test');
+      expect(audio.source, GravixJoinUrlSource.measured);
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
+      expect(gravixJoinUrl(creds, media: GravixRoomMedia.audio).url, 'wss://doh1.example.test');
     });
 
     test('a url outside the fleet is still never redirected', () async {

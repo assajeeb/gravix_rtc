@@ -21,6 +21,7 @@ import '../connect/gravix_join_phases.dart';
 import '../connect/gravix_join_timeline.dart';
 import '../connect/gravix_join_timeline_log.dart';
 import '../connect/gravix_prewarm.dart';
+import '../connect/gravix_early_signal.dart';
 import '../connect/gravix_init_measure.dart';
 import '../connect/gravix_region_cache.dart';
 import '../connect/gravix_region_failover.dart' show gravixNormalizeRegionUrl, gravixRegionOfUrl;
@@ -557,7 +558,7 @@ class GravixRoomService implements GravixAudioHost {
     if (_swapStale(room) || local == null || !_effect.enabled || _effectReleased) return;
     if (!isCameraEnabled.value || pub == null || _ownerCameraPublished()) return;
     final calls = _cameraCalls;
-    // the normal camera's off only mutes it (stopCameraCaptureOnMute: false): unpublish it, so the
+    // the normal camera's off only mutes it (it stays published): unpublish it, so the
     // effect opens a fresh camera instead of finding this publication
     await local.removePublishedTrack(pub.sid);
     await _effect.onCameraStopped();
@@ -589,14 +590,16 @@ class GravixRoomService implements GravixAudioHost {
   final Future<void> Function(Room room, String url, String token)? _connectRoomSeam;
   final Room Function(RoomOptions options)? _createRoomSeam;
 
-  Future<void> _connectRoom(Room room, String url, String token) =>
-      _connectRoomSeam?.call(room, url, token) ??
-      room.connect(
-        url,
-        token,
-        connectOptions: _attemptConnectOptions ?? connectOptions,
-        joinMicrophone: _attemptJoinMic,
-      );
+  Future<void> _connectRoom(Room room, String url, String token) {
+    room.gravixUrlChosen = true; // 0.12.5: [url] is this service's pick (or a ladder rung)
+    return _connectRoomSeam?.call(room, url, token) ??
+        room.connect(
+          url,
+          token,
+          connectOptions: _attemptConnectOptions ?? connectOptions,
+          joinMicrophone: _attemptJoinMic,
+        );
+  }
 
   /// GRAVIX (0.4.15): region failover, resume and rejoin behaviour of every room
   /// this service joins ([RoomOptions.recovery]). `GravixRecoveryOptions.legacy`
@@ -1445,6 +1448,8 @@ class GravixRoomService implements GravixAudioHost {
       var connectUrl = url;
       var connectLadder = const <String>[];
       GravixRegionRaceOutcome? raceOutcome;
+      // 0.13.0: the report's reason for a pick no probe of this connect made
+      var unprobedReason = GravixRegionChoiceReason.token;
       var fromCache = false;
       var remembered = regionProbe && regionDecisionCache && effectiveRegionUrls.isNotEmpty
           ? _regionCache.read(url, effectiveRegionUrls)
@@ -1467,7 +1472,17 @@ class GravixRoomService implements GravixAudioHost {
       // 0.9.0 (2026-11-08): nothing fresh measured for this network -> wait for the run in flight
       // (or start one), at most [regionWait]. Field, Tuki: a Doha viewer of a dac1 room joined
       // dac1 (~320 ms) while the start-up run that would have said doh1 (~20 ms) was still out.
-      final regionWaited = await gravixAwaitRegionForJoin(bound: regionWait);
+      final regionWaited = await gravixAwaitRegionForJoin(
+        bound: regionWait,
+        url: url,
+        candidates: _regionEntries,
+        earlySignal: true,
+        earlySignalOwner: this,
+        // 0.13.0: a warm, fast home ends the wait (cause=home-fast)
+        homeFast: true,
+        homeRegion: homeRegion,
+        media: joinMedia,
+      );
       if (regionWaited.waited > Duration.zero) {
         timeline?.notePath('svc:regionWait', detail: regionWaited.waited.inMilliseconds);
       }
@@ -1479,6 +1494,32 @@ class GravixRoomService implements GravixAudioHost {
       final estPick = measuredPick != null || (gravixRegionMeasurement()?.best?.ok ?? false)
           ? null
           : gravixEstJoinRegion(url, _regionEntries, homeRegion: homeRegion, media: joinMedia);
+      // 0.12.5: no room home and the wait ran out with the run still sampling: home (the
+      // gateway's nearest) when it already answered warm in that run. Not the pinned url itself.
+      // 0.13.0: after the FULL wait (not a home-fast end), this network's stored anchor on
+      // another region than home beats the warm home and the nearest region
+      final anchorHit = measuredPick != null || estPick != null || regionWaited.homeFast != null
+          ? null
+          : gravixAnchorJoinRegion(url, _regionEntries, homeRegion: homeRegion, media: joinMedia);
+      final homeWarmHit = measuredPick != null || estPick != null || anchorHit != null
+          ? null
+          : gravixHomeWarmJoinRegion(url, _regionEntries, homeRegion: homeRegion, media: joinMedia);
+      // 0.13.0: the wait ended on a warm, fast home: home is the pick, before the decision
+      // cache and the probe race (regionProbe) get a say
+      final homeFastHit = regionWaited.homeFast != null ? homeWarmHit : null;
+      final homeWarmPick =
+          homeWarmHit != null && gravixNormalizeRegionUrl(homeWarmHit.entry.url) != gravixNormalizeRegionUrl(url)
+          ? homeWarmHit
+          : null;
+      // 0.12.5 (GravixRegionHomeGuard.fleetUrlIsFallback): none of them decided and [url] is
+      // a fleet url without a room home: the gateway's nearest region, [url] the last rung
+      final nearestHit = measuredPick != null || estPick != null || homeWarmHit != null || anchorHit != null
+          ? null
+          : gravixNearestJoinRegion(url, _regionEntries, homeRegion: homeRegion, media: joinMedia);
+      final nearestPick =
+          nearestHit != null && gravixNormalizeRegionUrl(nearestHit.entry.url) != gravixNormalizeRegionUrl(url)
+          ? nearestHit
+          : null;
       var joinSource = 'token';
       if (measuredPick != null) {
         if (_regionEntries.isEmpty) _regionEntries = measuredList;
@@ -1503,6 +1544,13 @@ class GravixRoomService implements GravixAudioHost {
         report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: measuredPick.url);
         connectionReport.value = report;
         debugPrint('🌍 region: ${measuredPick.url} measured at start-up');
+      } else if (homeFastHit != null) {
+        connectUrl = homeFastHit.entry.url;
+        joinSource = 'home-warm';
+        unprobedReason = GravixRegionChoiceReason.homeFast;
+        if (gravixNormalizeRegionUrl(connectUrl) != gravixNormalizeRegionUrl(url)) connectLadder = [url];
+        report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
+        connectionReport.value = report;
       } else if (remembered != null) {
         // Repeat join: go now, and let the race run behind it. The background
         // race is never awaited and cannot fail this connect; it only decides
@@ -1513,7 +1561,7 @@ class GravixRoomService implements GravixAudioHost {
         final entries = _regionEntries;
         unawaited(
           _regionProber
-              .raceEntries(entries, pinnedUrl: url)
+              .raceEntries(entries, pinnedUrl: gravixRacePinnedUrl(url))
               .then((fresh) => _regionCache.record(url, fresh, candidates: entries), onError: (Object _) {}),
         );
         raceOutcome = GravixRegionRaceOutcome(
@@ -1548,7 +1596,7 @@ class GravixRoomService implements GravixAudioHost {
         // remainder is what `ms.regionProbe` reports - the tap-path cost.
         final outcome =
             await (_matchingEarlyRace(earlyRace, url, _regionEntries) ??
-                _regionProber.raceEntries(_regionEntries, pinnedUrl: url));
+                _regionProber.raceEntries(_regionEntries, pinnedUrl: gravixRacePinnedUrl(url)));
         timeline?.mark(GravixJoinStep.regionProbeEnd);
         raceOutcome = outcome;
         if (regionDecisionCache) _regionCache.record(url, outcome, candidates: _regionEntries);
@@ -1570,23 +1618,59 @@ class GravixRoomService implements GravixAudioHost {
               ? '🌍 region probe: no responder (${outcome.fallbackReason.name}), using pinned $url'
               : '🌍 region probe: ${outcome.winner} won in ${outcome.elapsed.inMilliseconds}ms',
         );
+      } else if (anchorHit != null) {
+        // 0.13.0: the stored anchor first, the pinned url as the last rung
+        connectUrl = anchorHit.entry.url;
+        joinSource = 'anchor';
+        unprobedReason = GravixRegionChoiceReason.anchor;
+        if (gravixNormalizeRegionUrl(connectUrl) != gravixNormalizeRegionUrl(url)) connectLadder = [url];
+        report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
+        connectionReport.value = report;
+      } else if (homeWarmPick != null) {
+        // 0.12.5: the run still sampling, home already answered warm: home first, the pinned
+        // url as the last rung
+        connectUrl = homeWarmPick.entry.url;
+        joinSource = 'home-warm';
+        unprobedReason = GravixRegionChoiceReason.homeWarm;
+        connectLadder = [url];
+        report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
+        connectionReport.value = report;
       } else if (estPick != null && gravixNormalizeRegionUrl(estPick.entry.url) != gravixNormalizeRegionUrl(url)) {
         // 0.9.0: the estimate's region first, the pinned url as the last rung
         connectUrl = estPick.entry.url;
         joinSource = 'est';
+        unprobedReason = GravixRegionChoiceReason.est;
         connectLadder = [url];
         report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
         connectionReport.value = report;
       } else if (estPick != null) {
         joinSource = 'est';
+        unprobedReason = GravixRegionChoiceReason.est;
+      } else if (nearestPick != null) {
+        connectUrl = nearestPick.entry.url;
+        joinSource = 'nearest';
+        unprobedReason = GravixRegionChoiceReason.nearest;
+        connectLadder = [url];
+        report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
+        connectionReport.value = report;
+      } else if (nearestHit != null) {
+        joinSource = 'nearest';
+        unprobedReason = GravixRegionChoiceReason.nearest;
+      } else if (homeWarmHit != null) {
+        joinSource = 'home-warm'; // the given url IS the warm home
+        unprobedReason = GravixRegionChoiceReason.homeWarm;
       }
       GravixRegionLog.step(
         'pick',
         'join -> ${gravixRegionOfUrl(connectUrl, known: [..._regionEntries, ...gravixLastRegionDirectory()]) ?? Uri.tryParse(connectUrl)?.host ?? '?'}'
             ' source=$joinSource media=${joinMedia.name}${homeRegion == null ? '' : ' home=$homeRegion'}'
             ' ${regionWaited.cause}'
+            '${anchorHit == null || joinSource != 'anchor' ? '' : ' anchor(stored ${anchorHit.entry.region}, run in flight)'}'
+            '${nearestHit != null && joinSource == 'nearest' ? ' nearest(${nearestHit.cause}) token-url=fallback' : ''}'
             '${estPick == null ? (measuredPick == null && homeRegion != null && joinSource == 'token' ? ' est-fallback(none)' : '') : ' est-fallback(${estPick.pick.reason.wire} home=$homeRegion:${estPick.pick.homeEstMs}ms best=${estPick.pick.bestRegion}:${estPick.pick.bestEstMs}ms)'}',
       );
+      // 0.12.5: the connection opened to home during the wait: kept for a pick on home
+      GravixEarlySignal.settle(connectUrl, owner: this);
 
       _url = url;
       _joinWatch = joinWatch;
@@ -1628,6 +1712,12 @@ class GravixRoomService implements GravixAudioHost {
         for (final e in _regionEntries) e,
         // 0.9.0: an estimate's region outside the token's list still names Room.connectedRegion
         if (estPick != null && !_regionEntries.any((e) => e.region == estPick.entry.region)) estPick.entry,
+        if (nearestPick != null && !_regionEntries.any((e) => e.region == nearestPick.entry.region)) nearestPick.entry,
+        // 0.12.5: and a warm home's
+        if (homeWarmPick != null && !_regionEntries.any((e) => e.region == homeWarmPick.entry.region))
+          homeWarmPick.entry,
+        if (anchorHit != null && !_regionEntries.any((e) => e.region == anchorHit.entry.region)) anchorHit.entry,
+        if (homeFastHit != null && !_regionEntries.any((e) => e.region == homeFastHit.entry.region)) homeFastHit.entry,
       ];
       // GRAVIX (2026-10-21): a failover tries regions taking this join's media first
       room.gravixJoinMedia = joinMedia;
@@ -1699,12 +1789,21 @@ class GravixRoomService implements GravixAudioHost {
             return _connectRoom(room, candidate, token);
           },
           isRetryable: (e) => !_joinLeaveRequested && gravixIsRegionRetryable(e),
+          // 0.12.5: the SDK's pick answered 401: the app's own url once (another fleet's keys)
+          // (only where the SDK replaced a fleet url: a pick from the app's own region list
+          // that answers 401 is a real refusal)
+          appUrl: GravixRegionHomeGuard.fleetUrlIsFallback && connectUrl != url && gravixIsFleetJoinUrl(url)
+              ? url
+              : null,
         );
       } catch (_) {
         // Whatever was remembered for this pin just refused; keep the refuser
         // out of the memory for a while (it will still pass its probe).
         if (regionDecisionCache) _regionCache.forget(url, refusedUrl: winnerUrl);
         rethrow;
+      } finally {
+        // 0.13.0: a connection kept for this join that its dial did not take is closed
+        GravixEarlySignal.release(this);
       }
       if (connectUrl != winnerUrl) {
         report = report.copyWith(connectedUrl: connectUrl);
@@ -1762,6 +1861,16 @@ class GravixRoomService implements GravixAudioHost {
       _connectedAt = DateTime.now();
       if (raceOutcome != null) {
         _emitRegionReport(pinnedUrl: url, chosenUrl: connectUrl, outcome: raceOutcome, cached: fromCache);
+        _armFirstAudioTimeout();
+      } else {
+        // 0.13.0 (JS parity): a report for every pick source. The pick refused and a
+        // later rung of the ladder carried the join: `connect-ladder`.
+        _emitRegionReport(
+          pinnedUrl: url,
+          chosenUrl: connectUrl,
+          outcome: null,
+          unprobedReason: connectUrl != winnerUrl ? GravixRegionChoiceReason.connectLadder : unprobedReason,
+        );
         _armFirstAudioTimeout();
       }
 
@@ -2148,7 +2257,7 @@ class GravixRoomService implements GravixAudioHost {
             chosenUrl = remembered.url;
           } else {
             regionFromCache = false;
-            final outcome = await _regionProber.raceEntries(entries, pinnedUrl: credentials.url);
+            final outcome = await _regionProber.raceEntries(entries, pinnedUrl: gravixRacePinnedUrl(credentials.url));
             _regionCache.record(credentials.url, outcome, candidates: entries);
             chosenUrl = outcome.winner ?? credentials.url;
           }
@@ -2323,7 +2432,7 @@ class GravixRoomService implements GravixAudioHost {
     if (stale == null || stale.regionEntries.isEmpty) return; // cold start
     // A remembered decision means the join will not race at all.
     if (decisionCache && _regionCache.read(stale.url, stale.regionUrls) != null) return;
-    final outcome = _regionProber.raceEntries(stale.regionEntries, pinnedUrl: stale.url);
+    final outcome = _regionProber.raceEntries(stale.regionEntries, pinnedUrl: gravixRacePinnedUrl(stale.url));
     // The join may never collect it (token error, list changed).
     outcome.ignore();
     _earlyRace = (pinnedUrl: stale.url, entries: stale.regionEntries, outcome: outcome);
@@ -3027,8 +3136,9 @@ class GravixRoomService implements GravixAudioHost {
   void _emitRegionReport({
     required String pinnedUrl,
     required String chosenUrl,
-    required GravixRegionRaceOutcome outcome,
+    required GravixRegionRaceOutcome? outcome,
     bool cached = false,
+    GravixRegionChoiceReason? unprobedReason,
   }) {
     final id = _connectionId;
     final startedAt = _connectStartedAt;
@@ -3040,8 +3150,13 @@ class GravixRoomService implements GravixAudioHost {
       candidates: _regionEntries,
       pinnedUrl: pinnedUrl,
       chosenUrl: chosenUrl,
-      anyResponder: outcome.winner != null,
-      results: {for (final r in outcome.results) r.url: (ok: r.ok, elapsed: r.elapsed)},
+      anyResponder: outcome?.winner != null,
+      results: {
+        if (outcome != null)
+          for (final r in outcome.results) r.url: (ok: r.ok, elapsed: r.elapsed),
+      },
+      unprobedReason: outcome == null ? (unprobedReason ?? GravixRegionChoiceReason.token) : null,
+      known: gravixLastRegionDirectory(),
       probeStartedAt: _probeStartedAt ?? startedAt,
       connectStartedAt: startedAt,
       connectedAt: connectedAt,
@@ -3417,6 +3532,15 @@ class GravixRoomService implements GravixAudioHost {
     return _setCameraEnabledNow(enabled);
   }
 
+  /// GRAVIX (0.13.0): camera off stops the capture (the camera closes, as in the React Native
+  /// SDK), and camera on opens it again on the same publication: a fresh capture starts the
+  /// top layer at once, where an unmute of a camera that kept running (sending black frames)
+  /// left viewers on the low layer for several seconds. A video effect is attached to the new
+  /// capture and the `cameraFacing` attribute is written again. Cost: one camera open per
+  /// camera on. False is the behaviour up to 0.12.5 and the rollback: off only disables the
+  /// track and the camera stays open.
+  static bool stopCameraCaptureOnMute = true;
+
   Future<bool> _setCameraEnabledNow(bool enabled) async {
     final wasReleased = enabled && _effectReleased;
     if (await _setOwnedCameraEnabled(enabled)) return isCameraEnabled.value == enabled;
@@ -3432,7 +3556,7 @@ class GravixRoomService implements GravixAudioHost {
           // 24, or the video effect's minFps hint when that is higher.
           maxFrameRate: _effect.captureFps(24),
           processor: null,
-          stopCameraCaptureOnMute: false,
+          stopCameraCaptureOnMute: stopCameraCaptureOnMute,
         ),
       );
       // turned off while the session moved: that call has the last word
@@ -3528,7 +3652,7 @@ class GravixRoomService implements GravixAudioHost {
             cameraPosition: cameraPosition,
             params: VideoParametersPresets.h540_169,
             maxFrameRate: _effect.captureFps(24),
-            stopCameraCaptureOnMute: false,
+            stopCameraCaptureOnMute: stopCameraCaptureOnMute,
           ),
         );
         _ownerTrackId = track.mediaStreamTrack.id;
@@ -3891,6 +4015,7 @@ class GravixRoomService implements GravixAudioHost {
   }
 
   Future<void> disconnect() async {
+    GravixEarlySignal.release(this, why: 'leave'); // 0.13.0: no speculative socket outlives the leave
     _effectIdleTimer?.cancel();
     _effectIdleTimer = null;
     // GRAVIX(0.4.12, field 2026-10-06): the leave is marked before anything
@@ -3990,6 +4115,7 @@ class GravixRoomService implements GravixAudioHost {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    GravixEarlySignal.release(this, why: 'dispose');
     // the leave first: the teardown below awaits a publication still running and
     // the audio session, and an app being disposed may not live that long
     _room?.engine.gravixLeaveBestEffort();

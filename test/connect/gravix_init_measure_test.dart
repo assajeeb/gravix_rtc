@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_report.dart';
+import 'package:gravix_rtc/src/connect/gravix_region_selection.dart' show GravixRegionHomeGuard;
 
 // Parity with React 0.4.0/0.5.0 (2026-09-27): the SDK measures the regions when the
 // app starts and joins the fastest directly -- no probe on the join path -- also
@@ -59,6 +60,11 @@ void main() {
   test('the pinned (token) region is kept unless the pick is clearly faster (field 2026-09-30)', () async {
     // first measurement of the process: nothing held, blr1 is the raw best
     await gravixMeasureRegions(regionUrls: [blr, sgp], sampler: fixed({'blr1': 167, 'sgp1': 180}));
+    // 0.12.5 (owner 2026-12-06): the SDK chooses; a fleet token url is not an anchor. The
+    // keep rule is the rollback (GravixRegionHomeGuard.fleetUrlIsFallback = false).
+    addTearDown(GravixRegionHomeGuard.restoreDefaults);
+    expect(gravixPickMeasuredRegion(sgp.url, [blr, sgp])?.region, 'blr1', reason: 'the measured region');
+    GravixRegionHomeGuard.fleetUrlIsFallback = false;
     expect(gravixPickMeasuredRegion(sgp.url, [blr, sgp])?.region, 'sgp1', reason: '13 ms is noise');
     expect(gravixPickMeasuredRegion(blr.url, [blr, sgp])?.region, 'blr1');
   });

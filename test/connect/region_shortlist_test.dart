@@ -62,8 +62,13 @@ void main() {
     // The React SDK has no home guard yet (2026-11-26, Flutter only): the shared fixture
     // states the rules both SDKs share, so it runs with the guard off. What the guard
     // changes in it is pinned in region_home_guard_test.dart.
-    setUp(() => GravixRegionHomeGuard.enabled = false);
-    tearDown(() => GravixRegionHomeGuard.enabled = true);
+    // 0.12.5 (owner 2026-12-06): the same for the token url's keep rule, which Flutter drops
+    // (GravixRegionHomeGuard.fleetUrlIsFallback; fleet_url_fallback_test.dart).
+    setUp(() {
+      GravixRegionHomeGuard.enabled = false;
+      GravixRegionHomeGuard.fleetUrlIsFallback = false;
+    });
+    tearDown(GravixRegionHomeGuard.restoreDefaults);
     for (final c in [for (final c in _fixture['cases'] as List) Map<String, dynamic>.from(c as Map)]) {
       test(c['name'] as String, () async {
         final store = GravixMemoryRegionListStore();

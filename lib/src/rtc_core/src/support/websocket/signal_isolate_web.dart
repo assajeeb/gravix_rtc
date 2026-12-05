@@ -44,5 +44,7 @@ abstract final class GravixSignalIsolateRuntime {
 
   static Future<void> standbyCloseAll() async {}
 
+  static Future<void> standbyClose(String url, String token) async {}
+
   static Map<String, List<int?>> get standbySnapshot => const {};
 }

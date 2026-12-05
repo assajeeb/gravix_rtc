@@ -216,6 +216,7 @@ abstract class Checker extends Disposable with EventsEmittable<CheckerEvent> {
     if (room.connectionState == ConnectionState.connected) {
       return room;
     }
+    room.gravixUrlChosen = true; // GRAVIX (0.12.5): a check tests the url it is given
     await room.connect(url ?? this.url, token, connectOptions: connectOptions);
     return room;
   }
