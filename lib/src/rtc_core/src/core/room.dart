@@ -85,6 +85,7 @@ import '../publication/track_publication.dart';
 import '../track/remote/audio.dart';
 import '../track/remote/video.dart';
 import 'gravix_media_watchdog.dart';
+import 'gravix_publish_stall_watch.dart';
 import 'gravix_uplink_watch.dart';
 import 'engine.dart';
 import 'participant_collection.dart';
@@ -1014,6 +1015,74 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     });
   }
 
+  /// GRAVIX (2026-12-05, GravixRecoveryOptions.publishStallRecovery): the reconnects of this call
+  /// (kept across its full reconnects, new at each connect()).
+  GravixPublishStallBudget _gravixPubStallBudget = GravixPublishStallBudget();
+  GravixPublishStallWatch? _gravixPubStallWatch;
+
+  /// Tests only: the watch's thresholds (null: the defaults; earlyTrigger comes from the options).
+  @visibleForTesting
+  static GravixPublishStallConfig? gravixDebugPublishStallConfig;
+
+  /// GRAVIX (2026-12-05, publishStallRecovery): a camera publish (the join's, the app's, or the
+  /// republish after a full reconnect) starts a watch of the publisher flow's send estimate; a
+  /// newer publish replaces the running watch. See gravix_publish_stall_watch.dart.
+  void _gravixWatchPublishStall(LocalTrackPublication pub) {
+    final recovery = roomOptions.recovery;
+    if (!recovery.publishStallRecovery) return;
+    if (pub.source != TrackSource.camera || pub.kind != TrackType.VIDEO) return;
+    final track = pub.track;
+    if (track == null) return;
+    if (!lkPlatformIs(PlatformType.android)) return; // as in RN: the stall was seen on Android
+    final base = gravixDebugPublishStallConfig ?? const GravixPublishStallConfig();
+    final config = base.withEarlyTrigger(recovery.publishStallEarlyTrigger);
+    _gravixPubStallWatch?.stop();
+    final gen = _gravixSessionGen;
+    late final GravixPublishStallWatch watch;
+    watch = _gravixPubStallWatch = GravixPublishStallWatch(
+      config: config,
+      budget: _gravixPubStallBudget,
+      enabled: () => roomOptions.recovery.publishStallRecovery,
+      log: (m) => logger.info('[GravixPubStall] ${pub.sid}: $m'),
+      signalRtt: () {
+        final sc = engine.signalClient;
+        return sc.rttCount > 0 && sc.rtt > 0 ? Duration(milliseconds: sc.rtt) : null;
+      },
+      blocked: () {
+        if (isDisposed || _gravixLeaving || gen != _gravixSessionGen || !identical(_gravixPubStallWatch, watch)) {
+          watch.stop();
+          return 'left or replaced';
+        }
+        if (connectionState != ConnectionState.connected) return 'session ${connectionState.name}';
+        if (engine.gravixReconnectInProgress || engine.gravixFullReconnectInProgress) return 'a reconnect runs';
+        if (_gravixMediaMove != null ||
+            _gravixMoveDeciding != null ||
+            _gravixVideoOnMove != null ||
+            _gravixRoomVideoMoving ||
+            _gravixLatencyMoving != null) {
+          return 'a region move runs';
+        }
+        final p = localParticipant?.trackPublications[pub.sid];
+        if (!identical(p, pub)) return 'camera unpublished';
+        if (pub.muted) return 'camera muted';
+        if (!track.isActive) return 'camera not active';
+        return null;
+      },
+      read: (prev) async {
+        final pc = engine.publisher?.pc;
+        if (pc == null) throw StateError('no publisher connection');
+        final stats = await pc.getStats();
+        return gravixPublishStallSampleOf(stats, prev, track.sender?.parameters.encodings);
+      },
+      reconnect: engine.gravixRequestPublishStallRejoin,
+    );
+    unawaited(
+      watch.run().then((_) {
+        if (identical(_gravixPubStallWatch, watch)) _gravixPubStallWatch = null;
+      }),
+    );
+  }
+
   /// Whether subscribed [pub] of [participant] should be receiving media now:
   /// the session connected, the publisher still in the room publishing it,
   /// subscribed, enabled (adaptiveStream disables an invisible one), unmuted,
@@ -1157,6 +1226,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     });
     // GRAVIX (2026-10-11, uplinkFeedbackStallFor)
     events.on<LocalTrackPublishedEvent>((event) => _gravixWatchUplink(event.publication));
+    // GRAVIX (2026-12-05, publishStallRecovery)
+    events.on<LocalTrackPublishedEvent>((event) => _gravixWatchPublishStall(event.publication));
 
     _setupRpcListeners();
 
@@ -1281,6 +1352,9 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     _gravixLatencyMoving = null;
     _gravixStopLatencyWatch();
     _gravixSessionGen++;
+    _gravixPubStallWatch?.stop(); // GRAVIX (2026-12-05): a new call, a new budget
+    _gravixPubStallWatch = null;
+    _gravixPubStallBudget = GravixPublishStallBudget();
     _gravixMoveDeciding = null;
     _gravixMediaMoves = 0;
     _gravixLastMoveUrl = null;
@@ -2423,6 +2497,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   Future<void> disconnect() async {
     _gravixSettleRoomVideoMemory();
     _gravixLeaving = true;
+    _gravixPubStallWatch?.stop(); // GRAVIX (2026-12-05): no stall reconnect during a leave
     _gravixLeaves++; // GRAVIX (2026-11-30): see connect()
     _gravixWakeJoinRetry();
     final bool isPendingReconnect = engine.isPendingReconnect;

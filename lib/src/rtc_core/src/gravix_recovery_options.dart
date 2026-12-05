@@ -64,6 +64,8 @@ class GravixRecoveryOptions {
     this.reconnectDialTimeout = const Duration(milliseconds: 3500),
     this.reconnectRetryDelayCap = const Duration(seconds: 2),
     this.reconnectGiveUpAfter = const Duration(seconds: 150),
+    this.publishStallRecovery = true,
+    this.publishStallEarlyTrigger = false,
   });
 
   /// GRAVIX (0.10.2): the 0.10.1 reconnect timing (dials wait out their timeout, the 7 s
@@ -136,6 +138,7 @@ class GravixRecoveryOptions {
     reconnectDialTimeout: Duration.zero,
     reconnectRetryDelayCap: Duration.zero,
     reconnectGiveUpAfter: Duration.zero,
+    publishStallRecovery: false,
   );
 
   /// Reconnect fixes ported from the upstream client SDK 2.13.0: a server
@@ -628,6 +631,23 @@ class GravixRecoveryOptions {
   /// RoomAttemptReconnectEvent.maxAttemptsRetry is then -1. Duration.zero: the 10-attempt limit.
   final Duration reconnectGiveUpAfter;
 
+  /// GRAVIX (2026-12-05, RN SDK 0.3.x parity): the camera publish stuck at the lowest layer (the
+  /// "180p stall", measured on a Redmi): the publisher connection's send estimate stays below
+  /// 400 kbps on a clean path (media round trip <= 300 ms, loss <= 2 %, signalling round trip not
+  /// slow) for 5 one-second samples after a 3 s grace, while the encodings want >= 500 kbps. The
+  /// flow itself is capped at ~190 kbps; an ICE restart or an estimator re-seed did not help, a new
+  /// connection always did. So: a full reconnect, at most 2 per call, none 60 s after the call's
+  /// first camera publish, none while the camera is muted or a reconnect / region move runs.
+  /// Android only, as in RN (the stall was seen there). See gravix_publish_stall_watch.dart.
+  /// Logs: `[GravixPubStall]`. False: off (the 0.12.3 behaviour).
+  final bool publishStallRecovery;
+
+  /// GRAVIX (2026-12-05): with [publishStallRecovery], also reconnect within the first 5 s of the
+  /// camera publish when the media round trip stays above max(500 ms, 5 x the signalling round
+  /// trip) for 2 samples (stuck joins: 0.7-3.7 s vs tens of ms). Unmeasured hypothesis, so off by
+  /// default; shares the cap of 2 and the 60 s window.
+  final bool publishStallEarlyTrigger;
+
   GravixRecoveryOptions copyWith({
     bool? upstreamReconnectFixes,
     bool? measuredRegionFailover,
@@ -692,6 +712,8 @@ class GravixRecoveryOptions {
     Duration? reconnectDialTimeout,
     Duration? reconnectRetryDelayCap,
     Duration? reconnectGiveUpAfter,
+    bool? publishStallRecovery,
+    bool? publishStallEarlyTrigger,
   }) => GravixRecoveryOptions(
     upstreamReconnectFixes: upstreamReconnectFixes ?? this.upstreamReconnectFixes,
     measuredRegionFailover: measuredRegionFailover ?? this.measuredRegionFailover,
@@ -756,5 +778,7 @@ class GravixRecoveryOptions {
     reconnectDialTimeout: reconnectDialTimeout ?? this.reconnectDialTimeout,
     reconnectRetryDelayCap: reconnectRetryDelayCap ?? this.reconnectRetryDelayCap,
     reconnectGiveUpAfter: reconnectGiveUpAfter ?? this.reconnectGiveUpAfter,
+    publishStallRecovery: publishStallRecovery ?? this.publishStallRecovery,
+    publishStallEarlyTrigger: publishStallEarlyTrigger ?? this.publishStallEarlyTrigger,
   );
 }

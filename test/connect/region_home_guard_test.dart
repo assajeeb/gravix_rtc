@@ -64,9 +64,9 @@ Future<GravixRegionMeasurementResult> _run(
 void main() {
   setUp(() {
     gravixClearRegionMeasurement();
-    GravixRegionHomeGuard.enabled = true;
+    GravixRegionHomeGuard.restoreDefaults();
   });
-  tearDown(() => GravixRegionHomeGuard.enabled = true);
+  tearDown(GravixRegionHomeGuard.restoreDefaults);
 
   // samples: [cold, warm, warm]
   const bdWeakLink = <String, List<int>?>{
@@ -121,14 +121,18 @@ void main() {
     });
 
     test('a genuinely faster far region on every sample still wins (Saudi: doh1 nearest, fra1 faster)', () async {
-      final r = await _run(
-        {
-          'doh1': [400, 215, 220],
-          'fra1': [380, 159, 165],
-        },
-        shortlist: const ['doh1', 'fra1'],
-      );
+      // 0.12.4: with no anchor the first run holds home and votes; the confirm run moves
+      final store = GravixMemoryRegionListStore();
+      final rtt = <String, List<int?>?>{
+        'doh1': [400, 215, 220],
+        'fra1': [380, 159, 165],
+      };
+      final first = await _run(rtt, shortlist: const ['doh1', 'fra1'], store: store);
+      expect(first.best?.region, 'doh1');
+      expect(first.selectReason, GravixRegionSelectReason.confirming);
+      final r = await _run(rtt, shortlist: const ['doh1', 'fra1'], store: store);
       expect(r.best?.region, 'fra1');
+      expect(r.selectReason, GravixRegionSelectReason.switched);
     });
 
     test('anchored on dac1: a lucky rival gets no vote either', () async {
@@ -188,6 +192,7 @@ void main() {
         'doh1': [400, 215, 220],
         'fra1': [380, 159, 165],
       };
+      await _run(rtt, shortlist: const ['doh1', 'fra1'], store: store); // 0.12.4: the vote
       expect((await _run(rtt, shortlist: const ['doh1', 'fra1'], store: store)).best?.region, 'fra1');
       final r = await _run(rtt, shortlist: const ['doh1', 'fra1'], store: store);
       expect(r.best?.region, 'fra1');

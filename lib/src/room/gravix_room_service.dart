@@ -29,7 +29,9 @@ import '../connect/gravix_region_media.dart';
 import '../connect/gravix_restart_strategy.dart';
 import '../connect/gravix_region_prober.dart';
 import '../connect/gravix_region_report.dart';
+import '../connect/gravix_region_selection.dart' show GravixAwayRttWatch, GravixRegionHomeGuard;
 import '../connect/gravix_standby.dart';
+import 'gravix_audio_first.dart' show audioFirstSampleFromStats;
 import '../music/gravix_music_controller.dart';
 import '../music/gravix_room_music.dart';
 import '../noise/gravix_noise_controller.dart' show GravixNoiseSuppression;
@@ -1768,6 +1770,7 @@ class GravixRoomService implements GravixAudioHost {
       _attemptConnectOptions = null;
       _endJoinMic();
       roomMusic.attach(room);
+      _startAwayRttWatch(room);
       if (regionProbe && regionReprobeOnRestart && effectiveRegionUrls.isNotEmpty) {
         room.engine.restartRegionStrategy = GravixProbeRestartStrategy(
           pinnedUrl: url,
@@ -3136,6 +3139,57 @@ class GravixRoomService implements GravixAudioHost {
   GravixRedMode _redMode = GravixRedMode.on;
   Timer? _redAutoTimer;
 
+  /// 0.12.4 (R4c, GravixRegionHomeGuard.clearAwayAnchorOnHighRtt): while the call is on a
+  /// region other than home (the last `/v1/regions` shortlist[0]), the media round trip
+  /// (the subscriber's selected candidate pair, else the publisher's) every 5 s. Above
+  /// [GravixRegionHomeGuard.inCallRttLimit] for [GravixRegionHomeGuard.inCallRttFor]: that
+  /// region's anchor, the held answer and the remembered race decisions are dropped, so the
+  /// NEXT join re-decides. The call is never moved by this. Once per call.
+  Timer? _awayRttTimer;
+
+  void _startAwayRttWatch(Room room) {
+    _awayRttTimer?.cancel();
+    _awayRttTimer = null;
+    if (!GravixRegionHomeGuard.enabled || !GravixRegionHomeGuard.clearAwayAnchorOnHighRtt) return;
+    final limit = GravixRegionHomeGuard.inCallRttLimit.inMilliseconds;
+    final watch = GravixAwayRttWatch(limitMs: limit, forMs: GravixRegionHomeGuard.inCallRttFor.inMilliseconds);
+    String? watched;
+    var busy = false;
+    _awayRttTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
+      if (busy || !identical(_room, room)) return;
+      final home = gravixLastRegionShortlist().firstOrNull;
+      final region = room.connectedRegion;
+      if (region != watched) {
+        watch.reset(); // a new region (a move, a reconnect elsewhere): its own 30 s
+        watched = region;
+      }
+      if (home == null || region == null || region == home) return;
+      busy = true;
+      try {
+        final pc = room.engine.subscriber?.pc ?? room.engine.publisher?.pc;
+        if (pc == null) return;
+        final stats = await pc.getStats();
+        final rtt = audioFirstSampleFromStats([
+          for (final r in stats) {...r.values.map((k, v) => MapEntry(k.toString(), v)), 'type': r.type},
+        ]).rttMs;
+        if (!watch.feed(rtt, DateTime.now().millisecondsSinceEpoch)) return;
+        GravixRegionLog.step(
+          'guard',
+          'in-call region=$region home=$home rtt=${rtt?.round()} above=$limit for>=${GravixRegionHomeGuard.inCallRttFor.inSeconds}s'
+              ' -> clear anchor (no move)',
+        );
+        gravixClearAwayAnchor(region);
+        _regionCache.clear();
+        _awayRttTimer?.cancel();
+        _awayRttTimer = null;
+      } catch (e) {
+        GravixRegionLog.step('guard', 'in-call rtt read failed reason=${e.runtimeType}');
+      } finally {
+        busy = false;
+      }
+    });
+  }
+
   /// The RED mode of the current call, and whether auto mode switched RED on.
   GravixRedMode get redMode => _redMode;
   bool get redAutoEnabled => _redAuto?.fired ?? false;
@@ -3858,6 +3912,8 @@ class GravixRoomService implements GravixAudioHost {
     }
     _redAutoTimer?.cancel();
     _redAutoTimer = null;
+    _awayRttTimer?.cancel();
+    _awayRttTimer = null;
     // the data saver first: its camera restore must not reopen the camera the
     // teardown below unpublishes
     _dataSaver.stop();
@@ -3901,6 +3957,8 @@ class GravixRoomService implements GravixAudioHost {
     } finally {
       _statsTimer?.cancel();
       _statsTimer = null;
+      _awayRttTimer?.cancel();
+      _awayRttTimer = null;
       _dataSaver.stop();
       _redAutoTimer?.cancel();
       _redAutoTimer = null;

@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../rtc_core/src/core/engine.dart' show GravixRestartRegionStrategy;
 import 'gravix_region_cache.dart';
-import 'gravix_region_media.dart' show GravixRoomMedia, gravixRegionAllowsMedia;
+import 'gravix_region_media.dart' show GravixRegionLog, GravixRoomMedia, gravixRegionAllowsMedia;
 import 'gravix_region_prober.dart';
 import 'gravix_region_report.dart';
 
@@ -60,7 +60,7 @@ class GravixProbeRestartStrategy implements GravixRestartRegionStrategy {
     // Fresh, never from the cache: whatever it holds was decided before
     // whatever just broke the session.
     final candidates = _candidates();
-    final outcome = await _prober.raceEntries(candidates, pinnedUrl: pinnedUrl);
+    final outcome = gravixRestartUndoUnansweredHome(await _prober.raceEntries(candidates, pinnedUrl: pinnedUrl));
     _cache?.record(pinnedUrl, outcome, candidates: candidates);
     final winner = outcome.winner;
     _ladder = List.of(
@@ -77,4 +77,26 @@ class GravixProbeRestartStrategy implements GravixRestartRegionStrategy {
 
   @override
   Future<String?> getNextUrl() async => _ladder.isEmpty ? null : _ladder.removeAt(0);
+}
+
+/// 0.12.4 (Fable review 2026-12-05): the home guard may name home over a slow rival on the
+/// strength of the warm measurement, which predates whatever broke the session. On a full
+/// reconnect a home that has not answered this race gets no such credit: the fastest
+/// responder wins again (home stays on the fallback ladder).
+@visibleForTesting
+GravixRegionRaceOutcome gravixRestartUndoUnansweredHome(GravixRegionRaceOutcome o) {
+  final w = o.winner;
+  if (w == null || o.results.any((r) => r.url == w && r.ok)) return o;
+  final ok = [
+    for (final r in o.results)
+      if (r.ok) r,
+  ]..sort((a, b) => a.elapsed.compareTo(b.elapsed));
+  if (ok.isEmpty) return o;
+  GravixRegionLog.step('guard', 'restart: home unanswered since the break, keeping ${ok.first.url}');
+  return GravixRegionRaceOutcome(
+    results: o.results,
+    elapsed: o.elapsed,
+    winner: ok.first.url,
+    fallbackReason: o.fallbackReason,
+  );
 }

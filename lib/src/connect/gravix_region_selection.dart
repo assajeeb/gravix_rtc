@@ -100,13 +100,86 @@ enum GravixRegionSelectReason { fastest, kept, confirming, switched, anchorFaile
 abstract final class GravixRegionHomeGuard {
   /// On by default. Read at the start of every measurement run.
   static bool enabled = true;
+
+  // 0.12.4 (2026-12-05, research R2/R4): the guard still let ONE run move a user off home
+  // (a home probe that never answered skipped it; with no anchor a rival with evidence won
+  // at once), the pick then stuck for 12 h, and the per-media / video-probe / race paths
+  // never passed home. Each option below has a rollback value that restores 0.12.3; see
+  // [rollbackTo0123]. All read at the start of every run (and by the race / in-call watch).
+
+  /// The absolute cap's floor: a rival whose SLOWEST warm sample is above
+  /// max([rivalCapFloor], [rivalCapHomeEstRatio] x home's `est_rtt_ms`) is a weak link,
+  /// not a better region: it never takes the user off home (nor wins a race over home).
+  /// [Duration.zero] = no cap (0.12.3).
+  static Duration rivalCapFloor = kGravixHomeRivalCapFloor;
+
+  /// The cap's multiple of home's `est_rtt_ms` (home without an estimate: the floor alone).
+  static double rivalCapHomeEstRatio = kGravixHomeRivalCapEstRatio;
+
+  /// With no anchor (first run on a network), a rival that beats home on repeated samples
+  /// gets a vote and the run holds home (`confirming`); the confirm run 20 s later may
+  /// switch. Only when a rival beats home: a healthy home costs nothing. False = 0.12.3
+  /// (the rival at once).
+  static bool confirmWithoutAnchor = true;
+
+  /// The guard on the per-media selection, the background video probe and the connect /
+  /// restart race (first-responder race: the cap only). False = 0.12.3 (main pick only).
+  static bool everyPath = true;
+
+  /// How long an anchor on a region OTHER than home lives, counted from when that region
+  /// became the anchor (no refresh while it stays). [kGravixRegionAnchorLife] (12 h,
+  /// refreshed by every run) = 0.12.3. An expired away anchor keeps one vote, so a region
+  /// that really is faster comes back after one clean run.
+  static Duration awayAnchorLife = kGravixAwayAnchorLife;
+
+  /// In-call: when the connected region is not home and the media round trip stays above
+  /// [inCallRttLimit] for [inCallRttFor], clear that region's anchor (and the held answer),
+  /// so the NEXT join re-decides. Never moves the call itself. False = 0.12.3 (no watch).
+  static bool clearAwayAnchorOnHighRtt = true;
+  static Duration inCallRttLimit = const Duration(milliseconds: 800);
+  static Duration inCallRttFor = const Duration(seconds: 30);
+
+  /// Every option above at its 0.12.3 value ([enabled] stays as it is).
+  static void rollbackTo0123() {
+    rivalCapFloor = Duration.zero;
+    confirmWithoutAnchor = false;
+    everyPath = false;
+    awayAnchorLife = kGravixRegionAnchorLife;
+    clearAwayAnchorOnHighRtt = false;
+  }
+
+  /// Every option at its default (tests).
+  static void restoreDefaults() {
+    enabled = true;
+    rivalCapFloor = kGravixHomeRivalCapFloor;
+    rivalCapHomeEstRatio = kGravixHomeRivalCapEstRatio;
+    confirmWithoutAnchor = true;
+    everyPath = true;
+    awayAnchorLife = kGravixAwayAnchorLife;
+    clearAwayAnchorOnHighRtt = true;
+    inCallRttLimit = const Duration(milliseconds: 800);
+    inCallRttFor = const Duration(seconds: 30);
+  }
+
+  /// The cap for a home with [homeEstMs] (`est_rtt_ms`), or null when the cap is off.
+  static int? rivalCapMs(double? homeEstMs) {
+    final floor = rivalCapFloor.inMilliseconds;
+    if (floor <= 0) return null;
+    final byEst = homeEstMs == null ? 0 : (homeEstMs * rivalCapHomeEstRatio).round();
+    return math.max(floor, byEst);
+  }
 }
+
+/// Defaults of [GravixRegionHomeGuard]'s 0.12.4 options.
+const kGravixHomeRivalCapFloor = Duration(milliseconds: 300);
+const kGravixHomeRivalCapEstRatio = 3.0;
+const kGravixAwayAnchorLife = Duration(hours: 1);
 
 /// Warm samples a rival needs before it can count as faster than the home region.
 const kGravixHomeEvidenceSamples = 2;
 
 class GravixRegionSelection {
-  const GravixRegionSelection({required this.region, required this.reason, this.challenger});
+  const GravixRegionSelection({required this.region, required this.reason, this.challenger, this.capped = const []});
 
   /// The region joins should use.
   final String region;
@@ -114,6 +187,9 @@ class GravixRegionSelection {
 
   /// The challenger state to keep for the next measurement (null = none).
   final GravixRegionChallenger? challenger;
+
+  /// 0.12.4: the rivals the absolute cap set aside this run (for the log).
+  final List<String> capped;
 }
 
 /// The keep-current margin against an anchor measured at [anchorMs]: max(30 ms,
@@ -161,6 +237,18 @@ double gravixAnchorMargin(int anchorMs) => math.max(
 /// - anchored on another region than home: home (`homeHeld`) when home has repeated
 ///   evidence of being no worse (every warm sample within the margin of the anchor's
 ///   best); else the rules above.
+///
+/// 0.12.4 (both null / false = exactly 0.12.3):
+/// - [rivalCapMs]: a rival (not home) whose slowest warm sample (its RTT when it has no
+///   warm list) is above the cap never counts: not against a measured home, not when home
+///   failed (then a rival also needs >= [kGravixHomeEvidenceSamples] warm samples; none
+///   left: null, the caller's fallback = home), not when the anchor failed. Anchored away on a capped region with home `ok` and faster:
+///   home (`homeHeld`) at once.
+/// - [confirmWithoutAnchor]: no anchor and a rival with evidence beats home: home
+///   (`confirming`, a vote for the rival, [challenger] counted as for an anchor); the
+///   rival only on its [kGravixRegionConfirmRuns]th consecutive win (`switched`). Home
+///   `unmeasured` gives a `confirming` selection on home with no number: the caller treats
+///   it as its fallback (home).
 GravixRegionSelection? gravixSelectRegion(
   List<GravixRegionSample> samples, {
   String? anchor,
@@ -169,18 +257,61 @@ GravixRegionSelection? gravixSelectRegion(
   String? home,
   Map<String, List<int>> warmMs = const {},
   int? homeColdMs,
+  int? rivalCapMs,
+  bool confirmWithoutAnchor = false,
 }) {
+  // The slowest warm sample of [s] (its RTT when there is no warm list).
+  int? slowest(GravixRegionSample s) {
+    final w = warmMs[s.region];
+    if (w != null && w.isNotEmpty) return w.reduce(math.max);
+    return s.ok ? s.rttMs : null;
+  }
+
+  final capped = <String>[
+    if (home != null && rivalCapMs != null)
+      for (final s in samples)
+        if (s.region != home && (slowest(s) ?? 0) > rivalCapMs) s.region,
+  ];
+  GravixRegionSelection withCapped(GravixRegionSelection sel) => capped.isEmpty
+      ? sel
+      : GravixRegionSelection(region: sel.region, reason: sel.reason, challenger: sel.challenger, capped: capped);
+  GravixRegionSelection? wc(GravixRegionSelection? sel) => sel == null ? null : withCapped(sel);
+  final uncapped = capped.isEmpty
+      ? samples
+      : [
+          for (final s in samples)
+            if (!capped.contains(s.region)) s,
+        ];
+
   if (home != null && (anchor == null || anchor == home)) {
     final h = samples.where((s) => s.region == home).firstOrNull;
     if (h != null && h.status != 'failed') {
-      return _gravixSelectHomeGuarded(
-        samples,
-        h,
-        anchor: anchor,
-        challenger: challenger,
-        anchorKnown: anchorKnown,
-        warmMs: warmMs,
-        homeColdMs: homeColdMs,
+      return wc(
+        _gravixSelectHomeGuarded(
+          uncapped,
+          h,
+          anchor: anchor,
+          challenger: challenger,
+          anchorKnown: anchorKnown,
+          warmMs: warmMs,
+          homeColdMs: homeColdMs,
+          confirmWithoutAnchor: confirmWithoutAnchor,
+          all: samples,
+        ),
+      );
+    }
+    if (h != null && rivalCapMs != null) {
+      // 0.12.4: home failed (no answer at all, after the measurement's one retry). Only a
+      // rival under the cap AND with repeated evidence (>= kGravixHomeEvidenceSamples warm
+      // samples) may take the user: one lucky sample then a timeout is a weak link too. None:
+      // no decision (the caller's fallback = home; its connect ladder covers a dead home).
+      final eligible = [
+        for (final s in uncapped)
+          if (s.region != home && s.ok && (warmMs[s.region]?.length ?? 0) >= kGravixHomeEvidenceSamples) s,
+      ];
+      if (eligible.isEmpty) return null;
+      return wc(
+        _gravixSelectRegion([h, ...eligible], anchor: anchor, challenger: challenger, anchorKnown: anchorKnown),
       );
     }
   }
@@ -199,10 +330,23 @@ GravixRegionSelection? gravixSelectRegion(
         a != null &&
         hw.length >= kGravixHomeEvidenceSamples &&
         hw.reduce(math.max) - a.rttMs! <= gravixAnchorMargin(a.rttMs!)) {
-      return GravixRegionSelection(region: home, reason: GravixRegionSelectReason.homeHeld);
+      return withCapped(GravixRegionSelection(region: home, reason: GravixRegionSelectReason.homeHeld));
+    }
+    // 0.12.4: the away anchor itself is above the cap (a weak link) and home answered
+    // faster: home at once.
+    if (h != null && a != null && capped.contains(anchor) && h.rttMs! < a.rttMs!) {
+      return withCapped(GravixRegionSelection(region: home, reason: GravixRegionSelectReason.homeHeld));
+    }
+    if (capped.isNotEmpty) {
+      // the anchor stays in the list (it is what a rival must beat); other capped rivals do not count
+      final list = [
+        for (final s in samples)
+          if (s.region == anchor || !capped.contains(s.region)) s,
+      ];
+      return wc(_gravixSelectRegion(list, anchor: anchor, challenger: challenger, anchorKnown: anchorKnown));
     }
   }
-  return _gravixSelectRegion(samples, anchor: anchor, challenger: challenger, anchorKnown: anchorKnown);
+  return wc(_gravixSelectRegion(samples, anchor: anchor, challenger: challenger, anchorKnown: anchorKnown));
 }
 
 GravixRegionSelection? _gravixSelectHomeGuarded(
@@ -213,12 +357,28 @@ GravixRegionSelection? _gravixSelectHomeGuarded(
   required bool anchorKnown,
   required Map<String, List<int>> warmMs,
   required int? homeColdMs,
+  required bool confirmWithoutAnchor,
+  required List<GravixRegionSample> all,
 }) {
   // A rival's evidence: its slowest warm sample, when it has enough of them.
   int? evidence(GravixRegionSample s) {
     final w = warmMs[s.region] ?? const <int>[];
     if (!s.ok || w.length < kGravixHomeEvidenceSamples) return null;
     return w.reduce(math.max);
+  }
+
+  // 0.12.4: no anchor, a rival with evidence beat home: a vote, home held until the
+  // rival's confirming run.
+  GravixRegionSelection confirmOrSwitch(GravixRegionSample rival) {
+    final wins = challenger != null && challenger.region == rival.region ? challenger.wins + 1 : 1;
+    if (wins >= kGravixRegionConfirmRuns) {
+      return GravixRegionSelection(region: rival.region, reason: GravixRegionSelectReason.switched);
+    }
+    return GravixRegionSelection(
+      region: h.region,
+      reason: GravixRegionSelectReason.confirming,
+      challenger: GravixRegionChallenger(rival.region, wins),
+    );
   }
 
   final rivals = [
@@ -228,7 +388,8 @@ GravixRegionSelection? _gravixSelectHomeGuarded(
   if (h.ok) {
     final beaten = rivals.where((s) => h.rttMs! - evidence(s)! > gravixAnchorMargin(h.rttMs!)).toList();
     if (beaten.isEmpty) {
-      final plainFastest = samples.every((s) => !s.ok || s.rttMs! >= h.rttMs!);
+      // over every sample: a capped rival that measured faster still makes this a hold
+      final plainFastest = all.every((s) => !s.ok || s.rttMs! >= h.rttMs!);
       return GravixRegionSelection(
         region: h.region,
         reason: anchor != null
@@ -238,6 +399,7 @@ GravixRegionSelection? _gravixSelectHomeGuarded(
     }
     if (anchor == null) {
       beaten.sort((a, b) => a.rttMs!.compareTo(b.rttMs!));
+      if (confirmWithoutAnchor) return confirmOrSwitch(beaten.first);
       return GravixRegionSelection(region: beaten.first.region, reason: GravixRegionSelectReason.fastest);
     }
     return _gravixSelectRegion([h, ...beaten], anchor: anchor, challenger: challenger, anchorKnown: anchorKnown);
@@ -255,6 +417,7 @@ GravixRegionSelection? _gravixSelectHomeGuarded(
   }
   if (anchor == null) {
     rivals.sort((a, b) => a.rttMs!.compareTo(b.rttMs!));
+    if (confirmWithoutAnchor) return confirmOrSwitch(rivals.first);
     return GravixRegionSelection(region: rivals.first.region, reason: GravixRegionSelectReason.fastest);
   }
   return _gravixSelectRegion([h, ...rivals], anchor: anchor, challenger: challenger, anchorKnown: anchorKnown);
@@ -476,4 +639,33 @@ GravixLatencyMoveReason gravixLatencyMoveDecision({
   if (connectedMs - targetRttMs < gravixLatencyMoveMinGain(connectedMs)) return GravixLatencyMoveReason.smallGain;
   if (publishing) return GravixLatencyMoveReason.publishing;
   return GravixLatencyMoveReason.move;
+}
+
+/// 0.12.4 (R4c): watches the media round trip of a call on a region other than home. Feed
+/// it one sample every few seconds; [feed] is true ONCE, when the RTT stayed above
+/// [limitMs] for at least [forMs] (every sample in between above it). A missing sample
+/// neither confirms nor resets. Pure: the clock is the caller's.
+class GravixAwayRttWatch {
+  GravixAwayRttWatch({required this.limitMs, required this.forMs});
+  final int limitMs;
+  final int forMs;
+  int? _highSince;
+  bool _fired = false;
+
+  bool get fired => _fired;
+
+  /// Starts over (the call moved, e.g. to home).
+  void reset() => _highSince = null;
+
+  bool feed(double? rttMs, int nowMs) {
+    if (_fired || rttMs == null) return false;
+    if (rttMs <= limitMs) {
+      _highSince = null;
+      return false;
+    }
+    final since = _highSince ??= nowMs;
+    if (nowMs - since < forMs) return false;
+    _fired = true;
+    return true;
+  }
 }

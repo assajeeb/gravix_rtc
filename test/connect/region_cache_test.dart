@@ -41,6 +41,12 @@ void main() {
   void record(String? winner, Map<String, int?> rtts) => cache.record(sgp, raced(winner, rtts), candidates: entries);
   void advance(Duration d) => now = now.add(d);
 
+  test('a guard-chosen winner with no answer of its own is not recorded (Fable review 2026-12-05)', () {
+    // the home guard named sgp (home) over blr above the cap; sgp itself had not answered
+    record(sgp, {blr: 900});
+    expect(cache.read(sgp, offered), isNull, reason: 'the capped rival must not be handed to the next join');
+  });
+
   test('a repeat join gets the previous decision without racing', () {
     record(blr, {sgp: 120, blr: 20});
     final hit = cache.read(sgp, offered);

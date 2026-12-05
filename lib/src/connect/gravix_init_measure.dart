@@ -39,6 +39,7 @@
 // then, as long as the connect url is one of them.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -140,8 +141,23 @@ class GravixRegionMeasurementResult {
     this.mediaSelectReason = const {},
     this.mediaChallenger = const {},
     this.homeHeld = false,
+    this.home,
+    this.anchor,
+    this.mediaHomeHeld = const {},
   });
   final DateTime measuredAt;
+
+  /// 0.12.4: the media whose guarded selection held its home without a number this run
+  /// (no [bestByMedia] entry): a join of that medium must not take the fastest measured
+  /// region either ([homeHeld]'s rule, per medium).
+  final Set<GravixRoomMedia> mediaHomeHeld;
+
+  /// 0.12.4 (R4): the home region the guard used this run (the gateway's `shortlist[0]`
+  /// when it was probed; null when the guard is off or home was not probed).
+  final String? home;
+
+  /// 0.12.4 (R4): the anchor the run's selection compared against (null = none).
+  final String? anchor;
 
   /// The home guard decided nothing this run (home answered too little to compare, no
   /// rival had repeated evidence), so [best] is the gateway's guess = home, not a measured
@@ -382,9 +398,27 @@ class _NetworkState {
     videoExtraAt: extraAt,
   );
 
-  /// The anchor, while it is within its life.
-  _RegionRtt? liveAnchor(DateTime now) =>
-      anchor != null && anchorAt != null && now.difference(anchorAt!) <= kGravixRegionAnchorLife ? anchor : null;
+  /// The anchor, while it is within its life: [kGravixRegionAnchorLife], or [awayLife] for an
+  /// anchor on a region other than [home] (0.12.4; null [home] = the 12 h life for any).
+  _RegionRtt? liveAnchor(DateTime now, {String? home, Duration? awayLife}) {
+    if (anchor == null || anchorAt == null) return null;
+    final life = home != null && awayLife != null && anchor!.region != home && awayLife < kGravixRegionAnchorLife
+        ? awayLife
+        : kGravixRegionAnchorLife;
+    return now.difference(anchorAt!) <= life ? anchor : null;
+  }
+
+  /// A copy with the anchor, its votes and the fresh answer dropped (0.12.4 in-call clear).
+  _NetworkState withoutAnchor() => _NetworkState(
+    known: known,
+    cursor: cursor,
+    measuredAt: DateTime.fromMillisecondsSinceEpoch(0),
+    ttl: ttl,
+    mediaAnchors: mediaAnchors,
+    mediaChallengers: mediaChallengers,
+    videoExtra: videoExtra,
+    videoExtraAt: videoExtraAt,
+  );
 
   String encode() => json.encode({
     'known': known,
@@ -468,10 +502,59 @@ class _NetworkState {
 
 final _memoryStates = <String, _NetworkState>{};
 
+/// 0.12.4: per network state key, a region whose anchor an in-call watch cleared, until when
+/// ([gravixClearAwayAnchor]). Runs before then do not take it back as the anchor through the
+/// fresh answer / held result; a run that picks it again by the guard's rules ends it.
+final _clearedAway = <String, ({String region, DateTime until})>{};
+
+/// The last run's state key and store, for [gravixClearAwayAnchor].
+String? _lastStateKey;
+GravixRegionListStore? _lastStateStore;
+
+/// 0.12.4 (R4c): the connected [region] is not home and its media round trip stayed high
+/// ([GravixRegionHomeGuard.clearAwayAnchorOnHighRtt]): drop it as this network's anchor, its
+/// votes and the fresh / held answer, so the NEXT join re-decides (home, by the guard). The
+/// call itself is not moved. [reason] goes into the log line. True when something was
+/// cleared. Never throws.
+bool gravixClearAwayAnchor(String region, {String reason = 'in-call-rtt'}) {
+  try {
+    final sKey = _lastStateKey;
+    final home = gravixLastRegionShortlist().firstOrNull;
+    if (sKey == null || home == null || region == home) {
+      GravixRegionLog.step('guard', 'clear anchor=$region skipped cause=${sKey == null ? 'no-run' : 'home'}');
+      return false;
+    }
+    final state = _memoryStates[sKey];
+    final held = gravixRegionMeasurement();
+    _clearedAway[sKey] = (region: region, until: DateTime.now().add(GravixRegionHomeGuard.awayAnchorLife));
+    if (state != null && (state.anchor?.region == region || state.best?.region == region)) {
+      final next = state.withoutAnchor();
+      _memoryStates[sKey] = next;
+      try {
+        _lastStateStore?.write(sKey, next.encode());
+      } catch (_) {
+        // the memory copy still serves this process
+      }
+    }
+    if (held != null && held.best?.region == region) _held = null;
+    GravixRegionLog.step(
+      'guard',
+      'clear anchor=$region home=$home cause=$reason held=${held?.best?.region == region ? 'dropped' : 'kept'}',
+    );
+    return true;
+  } catch (e) {
+    GravixRegionLog.step('guard', 'clear anchor=$region fail reason=${e.runtimeType}');
+    return false;
+  }
+}
+
 @visibleForTesting
 void gravixClearRegionMeasurement() {
   _held = null;
   _memoryStates.clear();
+  _clearedAway.clear();
+  _lastStateKey = null;
+  _lastStateStore = null;
   gravixClearRegionMedia();
   // 0.9.0: a test's handle must not make the next test's joins wait for it
   _activeHandle = null;
@@ -731,12 +814,37 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   // The anchor: the region joins use now on this network. Kept for hours, not
   // just while the answer is fresh (gravix_region_selection.dart).
   final nowAtStart = DateTime.now();
-  final liveAnchor = state?.liveAnchor(nowAtStart);
+  // The home guard (gravix_region_selection.dart, GravixRegionHomeGuard): the nearest
+  // region by the gateway's own ranking -- the region a run with nothing measured would
+  // use. Null when the guard is off.
+  final homeFb = GravixRegionHomeGuard.enabled ? gravixFallbackRegion(dir)?.entry.region : null;
+  // 0.12.4: an anchor on another region than home lives GravixRegionHomeGuard.awayAnchorLife
+  // (1 h), not 12 h; an in-call clear (gravixClearAwayAnchor) drops it at once.
+  final awayLife = GravixRegionHomeGuard.awayAnchorLife;
+  final awayLifeOn = homeFb != null && awayLife < kGravixRegionAnchorLife;
+  final cleared = _clearedAway[sKey];
+  final clearedRegion = cleared != null && nowAtStart.isBefore(cleared.until) ? cleared.region : null;
+  if (cleared != null && clearedRegion == null) _clearedAway.remove(sKey);
+  final anchorIn12h = state?.liveAnchor(nowAtStart);
+  var liveAnchor = state?.liveAnchor(nowAtStart, home: homeFb, awayLife: awayLifeOn ? awayLife : null);
+  if (liveAnchor != null && liveAnchor.region == clearedRegion) liveAnchor = null;
+  // The away anchor that just ran out of its 1 h (or was cleared in-call): not "current" through
+  // the fresh answer or the held result either, else it would come straight back.
+  final String? expiredAway = anchorIn12h != null && liveAnchor == null && anchorIn12h.region != homeFb
+      ? anchorIn12h.region
+      : clearedRegion;
+  if (expiredAway != null) {
+    GravixRegionLog.step(
+      'guard',
+      'anchor=$expiredAway home=${homeFb ?? '-'} dropped cause=${expiredAway == clearedRegion ? 'in-call-rtt' : 'away-life(${awayLife.inMinutes}m)'}',
+    );
+  }
+  String? notExpired(String? r) => r != null && r == expiredAway ? null : r;
   final current =
       currentRegion ??
       liveAnchor?.region ??
-      (stateFresh ? state.best?.region : null) ??
-      (heldSame?.networkKey == netKey && (heldSame?.best?.ok ?? false) ? heldSame?.best?.region : null);
+      notExpired(stateFresh ? state.best?.region : null) ??
+      notExpired(heldSame?.networkKey == netKey && (heldSame?.best?.ok ?? false) ? heldSame?.best?.region : null);
 
   final plan = gravixPlanRegionCandidates(
     dir,
@@ -759,10 +867,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   }
 
   final tracks = [for (final c in plan.candidates) _Track(c.entry, c.source)];
-  // The home guard (gravix_region_selection.dart, GravixRegionHomeGuard): the nearest
-  // region by the gateway's own ranking -- the region a run with nothing measured would
-  // use. Null when the guard is off or it is not probed this run.
-  final homeFb = GravixRegionHomeGuard.enabled ? gravixFallbackRegion(dir)?.entry.region : null;
+  // The home guard's home: [homeFb] when it is probed this run.
   final home = homeFb != null && tracks.any((t) => t.entry.region == homeFb) ? homeFb : null;
   final sw = Stopwatch()..start();
   final end = Completer<String>();
@@ -962,6 +1067,11 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
       state?.regions.where((r) => r.region == region).firstOrNull ??
       (state?.best?.region == region ? state?.best : null);
   final anchorLast = current == null ? null : lastKnown(current);
+  // 0.12.4: the absolute cap (from home's est_rtt_ms) and the no-anchor confirm run.
+  final rivalCap = home == null
+      ? null
+      : GravixRegionHomeGuard.rivalCapMs(dir.regions.where((r) => r.region == home).firstOrNull?.estRttMs);
+  final confirmOn = home != null && GravixRegionHomeGuard.confirmWithoutAnchor;
   final selection = gravixSelectRegion(
     [
       for (final m in measured)
@@ -977,24 +1087,54 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
         ),
     ],
     anchor: current,
-    // The votes belong to the anchor they were cast against.
-    challenger: current != null && (liveAnchor == null || current == liveAnchor.region) ? state?.challenger : null,
+    // The votes belong to the anchor they were cast against. 0.12.4, no anchor: the votes of
+    // the no-anchor confirm (an away anchor that ran out of its life keeps one, not an
+    // in-call clear's).
+    challenger: current != null
+        ? (liveAnchor == null || current == liveAnchor.region ? state?.challenger : null)
+        : (confirmOn
+              ? (expiredAway != null && expiredAway != clearedRegion
+                    ? GravixRegionChallenger(expiredAway, 1)
+                    : (state?.challenger?.region == clearedRegion ? null : state?.challenger))
+              : null),
     anchorKnown: anchorLast != null,
     home: home,
     warmMs: {for (final m in measured) m.region: m.samplesMs.skip(1).toList()},
     homeColdMs: measured.where((m) => m.region == home && m.samplesMs.isNotEmpty).firstOrNull?.samplesMs.first,
+    rivalCapMs: rivalCap,
+    confirmWithoutAnchor: confirmOn,
   );
+  if (selection != null && selection.capped.isNotEmpty) {
+    GravixRegionLog.step(
+      'guard',
+      'home=$home cap=$rivalCap capped=${selection.capped.join(',')} cause=slowest-warm-above-cap',
+    );
+  } else if (selection == null && rivalCap != null && home != null) {
+    final over = [
+      for (final m in measured)
+        if (m.region != home && m.ok && m.samplesMs.skip(1).reduce(math.max) > rivalCap) m.region,
+    ];
+    if (over.isNotEmpty) {
+      GravixRegionLog.step('guard', 'home=$home cap=$rivalCap capped=${over.join(',')} -> hold home (no decision)');
+    }
+  }
   GravixRegionMeasurement? best;
   GravixRegionBestSource? bestSource;
+  var noNumber = false;
   if (selection != null) {
     final m = measured.where((m) => m.region == selection.region).first;
     if (m.ok) {
+      best = m;
+    } else if (anchorLast == null) {
+      // 0.12.4: `confirming` on a home with no number this run (no anchor to stand in): the
+      // gateway's guess (home), as with no decision; the vote is kept for the confirm run.
+      noNumber = true;
       best = m;
     } else {
       // `confirming` with an unmeasured anchor: its last-known number stands in.
       best = GravixRegionMeasurement(
         entry: m.entry,
-        rttMs: anchorLast!.rttMs,
+        rttMs: anchorLast.rttMs,
         samplesMs: m.samplesMs,
         connections: m.connections,
         status: GravixRegionMeasurementStatus.ok,
@@ -1003,8 +1143,9 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
         retried: m.retried,
       );
     }
-    bestSource =
-        selection.reason == GravixRegionSelectReason.kept || selection.reason == GravixRegionSelectReason.confirming
+    bestSource = noNumber
+        ? GravixRegionBestSource.shortlist
+        : selection.reason == GravixRegionSelectReason.kept || selection.reason == GravixRegionSelectReason.confirming
         ? GravixRegionBestSource.kept
         : GravixRegionBestSource.measured;
   }
@@ -1031,6 +1172,8 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     'select',
     '-> ${best?.region ?? 'none'} rtt=${best?.rttMs ?? '-'} reason=${selection?.reason.name ?? 'fallback'}'
         ' source=${bestSource?.name ?? 'none'}${current == null ? '' : ' anchor=$current'}${home == null ? '' : ' home=$home'}'
+        '${rivalCap == null ? '' : ' cap=$rivalCap'}'
+        '${selection?.challenger == null ? '' : ' challenger=${selection!.challenger!.region}x${selection.challenger!.wins}'}'
         ' why=$why ms=${elapsed.inMilliseconds} budget=${runBudget.inMilliseconds}',
   );
 
@@ -1048,6 +1191,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
   final bestByMedia = <GravixRoomMedia, GravixRegionMeasurement>{};
   final mediaReason = <GravixRoomMedia, GravixRegionSelectReason>{};
   final mediaChallenger = <GravixRoomMedia, GravixRegionChallenger>{};
+  final mediaHomeHeld = <GravixRoomMedia>{};
   final mediaAnchorsNext = <GravixRoomMedia, ({_RegionRtt rtt, DateTime at})>{...?state?.mediaAnchors};
   final mediaChallengersNext = <GravixRoomMedia, GravixRegionChallenger>{...?state?.mediaChallengers};
   for (final media in GravixRoomMedia.values) {
@@ -1061,6 +1205,16 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     final audioOnlySeen = takes.length != measured.length + (media == GravixRoomMedia.video ? extraNow.length : 0);
     if (!audioOnlySeen || takes.isEmpty) continue;
     final mAnchor = state?.liveMediaAnchor(media, nowAtStart);
+    // 0.12.4 (GravixRegionHomeGuard.everyPath): the same guard, with the nearest region that
+    // takes [media] as its home. A video region the background probe measured (no warm list
+    // kept) counts with its number twice: it passed that probe's guard; the cap still applies.
+    final mHomeFb = GravixRegionHomeGuard.enabled && GravixRegionHomeGuard.everyPath
+        ? gravixFallbackRegion(dir, media: media)?.entry.region
+        : null;
+    final mHome = mHomeFb != null && measured.any((m) => m.region == mHomeFb) ? mHomeFb : null;
+    final mCap = mHome == null
+        ? null
+        : GravixRegionHomeGuard.rivalCapMs(dir.regions.where((r) => r.region == mHome).firstOrNull?.estRttMs);
     final sel = gravixSelectRegion(
       [
         for (final m in _sortedRegions(takes))
@@ -1069,9 +1223,45 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
       anchor: mAnchor?.region,
       challenger: state?.mediaChallengers[media],
       anchorKnown: mAnchor != null,
+      home: mHome,
+      warmMs: mHome == null
+          ? const {}
+          : {
+              for (final m in takes)
+                m.region: m.samplesMs.isEmpty && m.ok ? [m.rttMs!, m.rttMs!] : m.samplesMs.skip(1).toList(),
+            },
+      homeColdMs: mHome == null
+          ? null
+          : measured.where((m) => m.region == mHome && m.samplesMs.isNotEmpty).firstOrNull?.samplesMs.first,
+      rivalCapMs: mCap,
+      confirmWithoutAnchor: mHome != null && GravixRegionHomeGuard.confirmWithoutAnchor,
     );
-    if (sel == null) continue; // no evidence: the anchor and its votes stay
+    if (sel == null) {
+      // no evidence: the anchor and its votes stay. 0.12.4: a guarded hold (media home with no
+      // number, no rival with evidence) must not let a join take the fastest of [takes]
+      if (mHome != null && takes.any((t) => t.ok)) {
+        mediaHomeHeld.add(media);
+        GravixRegionLog.step('select', 'media=${media.name} -> none reason=homeHeld home=$mHome (no number)');
+      }
+      continue;
+    }
     final m = takes.where((t) => t.region == sel.region).first;
+    if (!m.ok && mAnchor == null) {
+      mediaHomeHeld.add(media);
+      // 0.12.4: `confirming` on a media home with no number: no media pick (joins of that
+      // medium use [best] / the failover order), the vote is kept for the next run.
+      mediaReason[media] = sel.reason;
+      if (sel.challenger != null) {
+        mediaChallenger[media] = sel.challenger!;
+        mediaChallengersNext[media] = sel.challenger!;
+      }
+      GravixRegionLog.step(
+        'select',
+        'media=${media.name} -> none reason=${sel.reason.name} home=$mHome (no number)'
+            '${sel.challenger == null ? '' : ' challenger=${sel.challenger!.region}x${sel.challenger!.wins}'}',
+      );
+      continue;
+    }
     final chosen = m.ok
         ? m
         : GravixRegionMeasurement(
@@ -1094,6 +1284,8 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
       'select',
       'media=${media.name} -> ${chosen.region} rtt=${chosen.rttMs} reason=${sel.reason.name}'
           '${mAnchor == null ? '' : ' anchor=${mAnchor.region}'}'
+          '${mHome == null ? '' : ' home=$mHome${mCap == null ? '' : ' cap=$mCap'}'}'
+          '${sel.capped.isEmpty ? '' : ' capped=${sel.capped.join(',')}'}'
           '${sel.challenger == null ? '' : ' challenger=${sel.challenger!.region}x${sel.challenger!.wins}'}',
     );
   }
@@ -1115,7 +1307,10 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     bestByMedia: bestByMedia,
     mediaSelectReason: mediaReason,
     mediaChallenger: mediaChallenger,
-    homeHeld: selection == null && home != null && measured.any((m) => m.ok),
+    homeHeld: (selection == null || noNumber) && home != null && measured.any((m) => m.ok),
+    home: home,
+    anchor: current,
+    mediaHomeHeld: mediaHomeHeld,
   );
 
   final measuredBest = best != null && best.ok ? best : null;
@@ -1144,7 +1339,17 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     anchor: measuredBest != null
         ? (region: measuredBest.region, url: measuredBest.url, rttMs: measuredBest.rttMs!)
         : liveAnchor,
-    anchorAt: measuredBest != null ? DateTime.now() : (liveAnchor != null ? state?.anchorAt : null),
+    // 0.12.4: an away anchor's age is NOT refreshed while it stays the anchor, so its 1 h
+    // life means something (0.12.3 refreshed it every run: it never ran out).
+    anchorAt: measuredBest != null
+        ? (awayLifeOn &&
+                  liveAnchor != null &&
+                  measuredBest.region == liveAnchor.region &&
+                  measuredBest.region != homeFb &&
+                  state?.anchorAt != null
+              ? state!.anchorAt
+              : DateTime.now())
+        : (liveAnchor != null ? state?.anchorAt : null),
     challenger: selection != null ? selection.challenger : state?.challenger,
     mediaAnchors: mediaAnchorsNext,
     mediaChallengers: mediaChallengersNext,
@@ -1152,6 +1357,11 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     videoExtraAt: state?.videoExtraAt,
   );
   _memoryStates[sKey] = newState;
+  _lastStateKey = sKey;
+  _lastStateStore = store;
+  if (clearedRegion != null && best != null && best.ok && best.region == clearedRegion) {
+    _clearedAway.remove(sKey); // picked again by the guard's own rules: a real decision
+  }
   try {
     store?.write(sKey, newState.encode());
   } catch (_) {
@@ -1323,18 +1533,55 @@ Future<void> _gravixProbeOtherVideoRegions({
         if (gravixRegionAllowsMedia(m.entry, GravixRoomMedia.video)) m,
     ];
     final media = GravixRoomMedia.video;
+    // 0.12.4 (GravixRegionHomeGuard.everyPath): the guard here too, home = the nearest
+    // region taking video. Warm lists: this probe's own samples, the run's for its regions.
+    // Evidence and the cap only, no confirm run: this probe runs once per shortlist ttl,
+    // after a measurement, and never on a join path (a vote here would wait 5 min).
+    final guardOn = GravixRegionHomeGuard.enabled && GravixRegionHomeGuard.everyPath;
+    final vDir = GravixRegionDirectory(regions: gravixLastRegionDirectory(), shortlist: gravixLastRegionShortlist());
+    final vHomeFb = guardOn ? gravixFallbackRegion(vDir, media: media)?.entry.region : null;
+    final vHome = vHomeFb != null && takes.any((m) => m.region == vHomeFb) ? vHomeFb : null;
+    final vCap = vHome == null
+        ? null
+        : GravixRegionHomeGuard.rivalCapMs(vDir.regions.where((r) => r.region == vHome).firstOrNull?.estRttMs);
+    final vWarm = <String, List<int>>{
+      if (vHome != null) ...{
+        for (final m in takes)
+          m.region: m.samplesMs.isEmpty && m.ok ? [m.rttMs!, m.rttMs!] : m.samplesMs.skip(1).toList(),
+        for (final t in tracks)
+          if (t.samples.length > 1) t.entry.region: t.samples.skip(1).toList(),
+      },
+    };
     final sel = gravixSelectRegion(
       [for (final m in takes) GravixRegionSample(region: m.region, status: m.state.name, rttMs: m.rttMs)],
       anchor: priorAnchor?.region,
       challenger: priorAnchor == null ? null : state.mediaChallengers[media],
       anchorKnown: priorAnchor != null,
+      home: vHome,
+      warmMs: vWarm,
+      rivalCapMs: vCap,
     );
+    final vNoNumber = sel != null && priorAnchor == null && !takes.firstWhere((t) => t.region == sel.region).ok;
     final anchors = {...state.mediaAnchors};
     final challengers = {...state.mediaChallengers};
     var bestByMedia = held.bestByMedia;
     var reasons = held.mediaSelectReason;
     var challenger = held.mediaChallenger;
-    if (sel != null) {
+    var vHeld = guardOn ? held.mediaHomeHeld : const <GravixRoomMedia>{};
+    if (vNoNumber) {
+      vHeld = {...vHeld, media};
+      // 0.12.4: `confirming` on a video home with no number: no video pick, the vote is kept
+      reasons = {...reasons, media: sel.reason};
+      if (sel.challenger != null) {
+        challenger = {...challenger, media: sel.challenger!};
+        challengers[media] = sel.challenger!;
+      }
+      GravixRegionLog.step(
+        'select',
+        'media=video -> none reason=${sel.reason.name} source=videoProbe home=$vHome (no number)',
+      );
+    } else if (sel != null) {
+      vHeld = {...vHeld}..remove(media);
       final m = takes.firstWhere((t) => t.region == sel.region);
       final chosen = m.ok
           ? m
@@ -1360,6 +1607,8 @@ Future<void> _gravixProbeOtherVideoRegions({
         'select',
         'media=video -> ${chosen.region} rtt=${chosen.rttMs} reason=${sel.reason.name} source=videoProbe'
             '${priorAnchor == null ? '' : ' anchor=${priorAnchor.region}'}'
+            '${vHome == null ? '' : ' home=$vHome${vCap == null ? '' : ' cap=$vCap'}'}'
+            '${sel.capped.isEmpty ? '' : ' capped=${sel.capped.join(',')}'}'
             '${sel.challenger == null ? '' : ' challenger=${sel.challenger!.region}x${sel.challenger!.wins}'}',
       );
     }
@@ -1388,6 +1637,12 @@ Future<void> _gravixProbeOtherVideoRegions({
       bestByMedia: bestByMedia,
       mediaSelectReason: reasons,
       mediaChallenger: challenger,
+      // 0.12.4: kept through the rebuild (0.12.3 dropped homeHeld here, so a join after the
+      // probe took the fastest measured region although the run had held home)
+      homeHeld: guardOn && held.homeHeld,
+      home: held.home,
+      anchor: held.anchor,
+      mediaHomeHeld: vHeld,
     );
   } catch (e) {
     GravixRegionLog.step('videoProbe', 'fail reason=${e.runtimeType}');
@@ -1435,6 +1690,10 @@ Map<String, Object?>? gravixRegionsMeasuredReport([GravixRegionMeasurementResult
     'best': r.best?.region,
     'best_source': r.bestSource?.name,
     if (r.selectReason != null) 'select_reason': r.selectReason!.name,
+    // 0.12.4 (R4): what the home guard decided from (additive keys)
+    if (r.home != null) 'home': r.home,
+    if (r.anchor != null) 'anchor': r.anchor,
+    'home_held': r.homeHeld,
     'regions': [
       for (final m in r.regions)
         {
@@ -1653,6 +1912,8 @@ GravixRegionPick? _pickMeasured(
   // Home guard held home without a measured number: no measured pick (the token url /
   // the est fallback decide, as with nothing measured).
   if (m.homeHeld && !first.ok) return null;
+  // 0.12.4: the same per medium (the guarded media selection held its home without a number)
+  if (media != null && m.mediaHomeHeld.contains(media) && !m.bestByMedia.containsKey(media)) return null;
   GravixRegionPick answer(GravixRegionUrl e, GravixRegionPickReason reason) =>
       GravixRegionPick(entry: e, reason: reason, media: media, skipped: skipped, mediaIgnored: ignored);
   GravixRegionUrl? offeredFor(GravixRegionMeasurement r) =>
@@ -1849,7 +2110,9 @@ GravixRegionMeasurementHandle gravixStartRegionMeasurement({
   Timer? confirm;
   var stopped = false;
   Future<GravixRegionMeasurementResult> runAndConfirm() => run().then((r) {
-    if (!stopped && r.selectReason == GravixRegionSelectReason.confirming && confirm == null) {
+    final mediaConfirming =
+        GravixRegionHomeGuard.everyPath && r.mediaSelectReason.values.contains(GravixRegionSelectReason.confirming);
+    if (!stopped && (r.selectReason == GravixRegionSelectReason.confirming || mediaConfirming) && confirm == null) {
       confirm = Timer(kGravixRegionConfirmDelay, () {
         confirm = null;
         if (!stopped) runAndConfirm();

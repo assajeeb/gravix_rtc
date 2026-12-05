@@ -852,6 +852,19 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     return true;
   }
 
+  /// GRAVIX (2026-12-05, GravixRecoveryOptions.publishStallRecovery): a full
+  /// rejoin now, because the camera's publisher flow is stuck at a low send
+  /// estimate on a clean path (a new connection is a new flow). Ignored unless
+  /// the session is connected with no reconnect pending or running.
+  @internal
+  bool gravixRequestPublishStallRejoin(String why) {
+    if (!_gravixCanRecover()) return false;
+    logger.warning('[GravixPubStall] full reconnect: $why');
+    fullReconnectOnNext = true;
+    unawaited(handleReconnect(ClientDisconnectReason.mediaStalled));
+    return true;
+  }
+
   /// GRAVIX (2026-10-14, GravixRecoveryOptions.iceTransportWatch): the selected
   /// candidate pair of each connected peer connection (Room.selectedTransport).
   late final GravixIceTransportWatch _gravixIceWatch = GravixIceTransportWatch(

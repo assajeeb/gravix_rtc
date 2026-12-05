@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.12.4 — 2026-12-05
+
+### Added
+- **Publish stall recovery (Android, on by default).** Port of the React Native SDK 0.3.x watcher for the
+  "180p stall": on some phones (a Redmi) a join's publisher flow stays capped at ~190 kbps, so the camera
+  stays at its lowest layer. An ICE restart or a bitrate re-seed did not help; a new connection always
+  did. When the camera's send estimate stays below 400 kbps on a clean path (media round trip <= 300 ms,
+  loss <= 2 %, signalling round trip not slow) for 5 one-second samples after a 3 s grace, while the
+  encodings want >= 500 kbps, the SDK does a full reconnect: at most 2 per call, none 60 s after the
+  call's first camera publish, none while the camera is muted or a reconnect / region move runs. Logs:
+  `[GravixPubStall]`. Rollback: `GravixRecoveryOptions(publishStallRecovery: false)`.
+  `publishStallEarlyTrigger` (off, unmeasured) also reconnects within the first 5 s when the media round
+  trip stays above max(500 ms, 5 x the signalling round trip).
+  Known limit: a clean uplink truly narrower than 400 kbps also triggers (up to 2 reconnects per call).
+
+### Fixed
+- **Region home guard holes (Bangladesh users still landing on blr1).** The 0.12.3 guard still let
+  one run move a user off home (`shortlist[0]`), and the pick then stuck. Options are on
+  `GravixRegionHomeGuard`. `GravixRegionHomeGuard.rollbackTo0123()` sets every one back to 0.12.3.
+  - A home that never answered skipped the guard, so the fastest region won on one sample. A rival
+    whose slowest warm sample is above the new cap, max(300 ms, 3 x home `est_rtt_ms`), never takes
+    the user off home now. When home failed, a rival must also have two warm samples. If no rival
+    qualifies, the run decides nothing and the join uses home. Rollback: `rivalCapFloor = Duration.zero`.
+  - With no anchor (new install, new network), a rival with two warm samples won at once. Now the
+    first win holds home (`confirming`) and the confirm run 20 s later may switch. This only
+    happens when a rival beats home, so a healthy home adds no wait. Rollback:
+    `confirmWithoutAnchor = false`.
+  - The pick stuck for 12 h, because every run refreshed the anchor. An anchor on a region other
+    than home now lives 1 h from when it became the anchor and is not refreshed. After it expires,
+    the region keeps one vote, so a region that really is faster (Saudi: fra1) comes back after one
+    clean run. Rollback: `awayAnchorLife = kGravixRegionAnchorLife`.
+  - The per-media selection, the background video probe and the first-responder race (connect,
+    early, prejoin, decision-cache and full-reconnect re-probe) did not use the guard. They do now.
+    The video probe uses the evidence rule and the cap, but no confirm run. The race uses the cap
+    only: a winner over the cap gives way to home when home answered (in this race, or warm
+    in the current measurement); a home that failed or never answered keeps the winner, and
+    such a guard-chosen winner is not stored in the race decision cache.
+    The full-reconnect re-probe never credits home from the measurement taken before the break.
+  - Known gap: per-media home anchors (doh1 video/audio split) keep the 12 h anchor life and are
+    not cleared by the in-call high-RTT watch; the main anchor is (1 h). Tracked for 0.12.5. The video probe
+    also dropped `homeHeld` when it rebuilt the held answer, so a later join took the fastest
+    region anyway. The same applies per medium: when a media home is held without a number, a join
+    of that medium does not take the fastest region either. Rollback: `everyPath = false`.
+  - New in-call watch: when a call is on a region other than home and the media round trip stays
+    above 800 ms for 30 s, that region's anchor, the held answer and the remembered race decisions
+    are cleared, so the next join decides again. The call is not moved. Rollback:
+    `clearAwayAnchorOnHighRtt = false`.
+  - `regions_measured` now also carries `home`, `anchor` and `home_held` (`select_reason` was
+    already there). These keys are additive.
+  - A first run on a new network where a rival is clearly faster now joins home for that first run
+    (up to the 20 s confirm run). Not yet ported to the JS, Android or React Native SDKs.
+
 ## 0.12.3 — 2026-12-05
 
 Beauty-effect fixes from the 2026-12-01 Infinix baseline, the 2026-11-30 device fixes for mute

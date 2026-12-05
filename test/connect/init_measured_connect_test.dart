@@ -79,13 +79,18 @@ void main() {
   // measured, no region list: a video join must not dial doh1.
   test('a video join with an unmeasured audio-only token url joins the measured video region', () async {
     const doh = GravixRegionUrl(region: 'doh1', url: 'wss://rtc-doh1.example.com', media: ['audio']);
-    await gravixMeasureRegions(
-      regionsUrl: 'https://gw.example.com/v1/regions',
-      fetchDirectory: (_) async => const GravixRegionDirectory(regions: [doh, sgp, blr], shortlist: ['sgp1', 'blr1']),
-      sampler: (r) async => Duration(milliseconds: r.region == 'blr1' ? 30 : 90),
-      store: GravixMemoryRegionListStore(),
-      networkType: () async => 'unknown',
-    );
+    // 0.12.4: blr1 beats home sgp1 with no anchor yet: the first run holds sgp1 (a vote), the
+    // confirm run moves (GravixRegionHomeGuard.confirmWithoutAnchor)
+    final store = GravixMemoryRegionListStore();
+    for (var i = 0; i < 2; i++) {
+      await gravixMeasureRegions(
+        regionsUrl: 'https://gw.example.com/v1/regions',
+        fetchDirectory: (_) async => const GravixRegionDirectory(regions: [doh, sgp, blr], shortlist: ['sgp1', 'blr1']),
+        sampler: (r) async => Duration(milliseconds: r.region == 'blr1' ? 30 : 90),
+        store: store,
+        networkType: () async => 'unknown',
+      );
+    }
     final video = <String>[];
     expect(await service(video).connect(url: doh.url, token: 'opaque', media: GravixRoomMedia.video), isTrue);
     expect(video, [blr.url]);

@@ -14,7 +14,10 @@ import '../rtc_core/src/support/region_url_provider.dart' show toHttpUrl;
 import '../rtc_core/src/exceptions.dart' show ConnectException, ConnectionErrorReason, RetiredServerException;
 import 'gravix_connection_report.dart';
 import 'gravix_region_probe_client.dart' show GravixRegionProbeClient;
+import 'gravix_init_measure.dart' show gravixRegionMeasurement;
+import 'gravix_region_media.dart' show GravixRegionLog, gravixLastRegionDirectory, gravixLastRegionShortlist;
 import 'gravix_region_report.dart';
+import 'gravix_region_selection.dart' show GravixRegionHomeGuard;
 
 /// Probes one region URL. Completes normally if the region answered, throws
 /// otherwise. Injected so the race is testable without a network.
@@ -179,11 +182,13 @@ class GravixRegionProber {
   /// than a slower one. An entry without one is probed exactly as [race] does.
   /// When no entry has one this IS [race], so a subclass overriding [race] still
   /// sees every call.
+  ///
+  /// 0.12.4: the outcome passes the home guard's race rule ([gravixHomeGuardRace]).
   Future<GravixRegionRaceOutcome> raceEntries(List<GravixRegionUrl> entries, {String? pinnedUrl}) {
-    if (entries.every((e) => e.probeUrl == null)) {
-      return race([for (final e in entries) e.url], pinnedUrl: pinnedUrl);
-    }
-    return _race([for (final e in entries) (url: e.url, run: () => _probeEntry(e))], pinnedUrl: pinnedUrl);
+    final Future<GravixRegionRaceOutcome> outcome = entries.every((e) => e.probeUrl == null)
+        ? race([for (final e in entries) e.url], pinnedUrl: pinnedUrl)
+        : _race([for (final e in entries) (url: e.url, run: () => _probeEntry(e))], pinnedUrl: pinnedUrl);
+    return outcome.then((o) => gravixHomeGuardRace(o, entries));
   }
 
   Future<void> _probeEntry(GravixRegionUrl entry) async {
@@ -473,4 +478,83 @@ Future<String> gravixConnectWithLadder({
     }
   }
   throw StateError('unreachable: the loop returns or rethrows');
+}
+
+/// 0.12.4 (GravixRegionHomeGuard.everyPath): the home guard on a first-responder race (the
+/// connect race, the early race, prejoin, the background race into the decision cache and the
+/// full-reconnect re-probe all go through [GravixRegionProber.raceEntries]). One cold request
+/// per region is no evidence that a rival is better, so only the absolute cap applies: a
+/// winner other than home whose answer took longer than the cap
+/// (max(300 ms, 3 x home's `est_rtt_ms`)) is a weak link: the join goes to home instead,
+/// unless home's own probe FAILED, or home has not answered this race and the warm
+/// measurement did not see it answer either ([gravixHomeAnsweredWarm]). The slow winner
+/// stays on the fallback ladder.
+///
+/// [home] / [homeEstMs]: the caller's nearest region (the last `/v1/regions` answer's
+/// `shortlist[0]`) and its estimate; default = that last answer. Never throws.
+GravixRegionRaceOutcome gravixHomeGuardRace(
+  GravixRegionRaceOutcome outcome,
+  List<GravixRegionUrl> entries, {
+  String? home,
+  double? homeEstMs,
+  bool? homeWarmOk,
+}) {
+  try {
+    if (!GravixRegionHomeGuard.enabled || !GravixRegionHomeGuard.everyPath) return outcome;
+    final winner = outcome.winner;
+    if (winner == null) return outcome;
+    final h = home ?? gravixLastRegionShortlist().firstOrNull;
+    if (h == null) return outcome;
+    final homeEntry = entries.where((e) => e.region == h).firstOrNull;
+    if (homeEntry == null || homeEntry.url == winner) return outcome;
+    final est =
+        homeEstMs ??
+        homeEntry.estRttMs ??
+        gravixLastRegionDirectory().where((e) => e.region == h).firstOrNull?.estRttMs;
+    final cap = GravixRegionHomeGuard.rivalCapMs(est);
+    if (cap == null) return outcome;
+    final won = outcome.results.where((r) => r.url == winner && r.ok).firstOrNull;
+    if (won == null || won.elapsed.inMilliseconds <= cap) return outcome;
+    final homeResult = outcome.results.where((r) => r.url == homeEntry.url).firstOrNull;
+    final homeFailed = homeResult != null && !homeResult.ok;
+    final winnerRegion = entries.where((e) => e.url == winner).firstOrNull?.region ?? '?';
+    if (homeFailed) {
+      GravixRegionLog.step(
+        'guard',
+        'race winner=$winnerRegion rtt=${won.elapsed.inMilliseconds} cap=$cap home=$h kept-winner cause=home-failed',
+      );
+      return outcome;
+    }
+    // Fable review 2026-12-05: a home still in flight (black-holed, or not dialed yet by a
+    // staggered race) is no evidence that home works. Give way to it only when the warm
+    // measurement on this network saw home answer; otherwise a dead home would be dialed
+    // first on every join.
+    if (homeResult == null && !(homeWarmOk ?? gravixHomeAnsweredWarm(h))) {
+      GravixRegionLog.step(
+        'guard',
+        'race winner=$winnerRegion rtt=${won.elapsed.inMilliseconds} cap=$cap home=$h kept-winner cause=home-unanswered',
+      );
+      return outcome;
+    }
+    GravixRegionLog.step(
+      'guard',
+      'race winner=$winnerRegion rtt=${won.elapsed.inMilliseconds} cap=$cap -> home=$h cause=winner-above-cap',
+    );
+    return GravixRegionRaceOutcome(
+      results: outcome.results,
+      elapsed: outcome.elapsed,
+      winner: homeEntry.url,
+      fallbackReason: GravixRegionFallbackReason.none,
+    );
+  } catch (_) {
+    return outcome;
+  }
+}
+
+/// 0.12.4: whether the current (fresh) region measurement saw [region] answer with a warm
+/// sample. False without a fresh measurement.
+bool gravixHomeAnsweredWarm(String region) {
+  final m = gravixRegionMeasurement();
+  if (m == null) return false;
+  return m.regions.any((r) => r.region == region && r.ok);
 }

@@ -174,7 +174,11 @@ void main() {
     };
 
     test('an unmeasured audio-only token url: a video join takes the best measured region allowing video', () async {
-      await _measure(unmeasuredDoh1, {'doh1': 12, 'dac1': 140, 'blr1': 70, 'sgp1': 95});
+      // 0.12.4: blr1 beats home dac1 with no anchor yet: the first run holds dac1 (a vote),
+      // the confirm run moves (GravixRegionHomeGuard.confirmWithoutAnchor)
+      for (var i = 0; i < 2; i++) {
+        await _measure(unmeasuredDoh1, {'doh1': 12, 'dac1': 140, 'blr1': 70, 'sgp1': 95});
+      }
       final video = gravixJoinUrl(_creds('wss://doh1.example.test'), media: GravixRoomMedia.video);
       expect(video.region, 'blr1');
       expect(video.url, 'wss://blr1.example.test');
@@ -220,7 +224,11 @@ void main() {
     // 2026-10-27: a token signed on the device (GravixTokenProvider.local) has
     // no region list either; the same rule must move its video join off doh1.
     test('a device-signed token on doh1: a video join still moves to a region allowing video', () async {
-      await _measure(unmeasuredDoh1, {'doh1': 12, 'dac1': 140, 'blr1': 70, 'sgp1': 95});
+      // 0.12.4: blr1 beats home dac1 with no anchor yet: the first run holds dac1 (a vote),
+      // the confirm run moves (GravixRegionHomeGuard.confirmWithoutAnchor)
+      for (var i = 0; i < 2; i++) {
+        await _measure(unmeasuredDoh1, {'doh1': 12, 'dac1': 140, 'blr1': 70, 'sgp1': 95});
+      }
       final provider = GravixTokenProvider.local(
         appId: 'APPlocal',
         appCertificate: 'x' * 32,
@@ -285,7 +293,10 @@ void main() {
       expect(second.bestFor(GravixRoomMedia.video)?.region, 'blr1');
       expect(second.mediaSelectReason[GravixRoomMedia.video]?.name, 'kept');
       expect(gravixJoinUrl(_creds('wss://doh1.example.test'), media: GravixRoomMedia.video).region, 'blr1');
-      expect(lines, contains('[GravixRegion] select media=video -> blr1 rtt=70 reason=kept anchor=blr1'));
+      expect(
+        lines,
+        contains('[GravixRegion] select media=video -> blr1 rtt=70 reason=kept anchor=blr1 home=blr1 cap=300'),
+      );
       expect(second.bestFor(GravixRoomMedia.audio)?.region, 'doh1');
     });
   });

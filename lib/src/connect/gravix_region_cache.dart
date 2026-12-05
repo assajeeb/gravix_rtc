@@ -110,6 +110,11 @@ class GravixRegionDecisionCache {
         if (r.ok && !_isPenalised(pinnedUrl, r.url, now)) r,
     ]..sort((a, b) => a.elapsed.compareTo(b.elapsed));
     if (usable.isEmpty) return;
+    // Fable review 2026-12-05: the home guard can name home as the winner without home's own
+    // answer in this race (it gave way to home over a rival above the cap). Remembering the
+    // fastest responder instead would hand that capped rival to the next join without a race,
+    // so nothing is recorded: the next join races (and is guarded) again.
+    if (!outcome.results.any((r) => r.url == outcome.winner && r.ok)) return;
     final winner = usable.firstWhere((r) => r.url == outcome.winner, orElse: () => usable.first);
     final fresh = GravixRegionDecision(
       url: winner.url,
