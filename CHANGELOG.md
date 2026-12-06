@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.13.1 — 2026-12-06
+
+### Changed
+- **Media starts while the app is still building its room screen.** The answer to the server's
+  offer is sent the moment it is created, then applied locally with the same SDP
+  (`GravixViewerFastStart.fastAnswer`, now on by default for every connect path:
+  `GravixRoomService`, `GravixJoin`, a bare `Room`). On Android, applying the audio answer starts
+  audio playout and takes ~150-350 ms on the main thread; when the app then starts a heavy
+  synchronous build, the answer waited for the whole build and the server sent no media meanwhile.
+  Phone runs 2026-12-06 (Redmi viewer, 1 s main-thread block from +550 ms, 6 joins per cell):
+  audio answer sent at ~0.30-0.46 s instead of ~1.55 s, and audio and video arrive during the
+  block (0.13.0: none). Without a block: ~110 ms sooner. Earlier measurement (2026-09-20):
+  0 packets lost or discarded at first audio, concealment unchanged. Rollback:
+  `GravixViewerFastStart.fastAnswer = false` (or `connect(fastAnswer: false)` per join).
+- One platform round trip fewer before the answer: the offer handler no longer reads the
+  signalling state (it only fed a log line).
+
 ## 0.13.0 — 2026-12-06
 
 ### Changed

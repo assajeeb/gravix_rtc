@@ -14,6 +14,7 @@ import '../audio/gravix_early_call_audio.dart';
 import '../backend/gravix_token_provider.dart';
 import '../beauty/gravix_beauty_filter.dart';
 import '../beauty/gravix_video_effect.dart';
+import '../connect/gravix_viewer_fast_start.dart' show GravixViewerFastStart;
 import '../connect/gravix_analytics.dart';
 import '../connect/gravix_connection_report.dart';
 import '../connect/gravix_fast_join.dart';
@@ -960,13 +961,13 @@ class GravixRoomService implements GravixAudioHost {
     //   (overrides the service's [analytics]); see [GravixAnalytics].
     String? analyticsUrl,
     // <candidate:fastAnswer>
-    // [fastAnswer] EXPERIMENTAL, opt-in. Send the subscriber answer as soon as it
+    // [fastAnswer] null = GravixViewerFastStart.fastAnswer (on since 0.13.1). Send the subscriber answer as soon as it
     //   is created instead of after `setLocalDescription` returns. On a phone the
     //   first audio offer's `setLocalDescription` takes ~350 ms (audio playout
     //   starts inside it) and the SFU forwards nothing until it has the answer.
     //   Risk: media can arrive before the local description is applied - see
     //   `gravixAnswerSubscriberOffer` and doc/FAST_CONNECT_INTEGRATION.md.
-    bool fastAnswer = false,
+    bool? fastAnswer,
     // </candidate:fastAnswer>
     // <candidate:earlyCallAudio>
     // [earlyCallAudio] EXPERIMENTAL, opt-in, Android only. Activate call audio
@@ -1182,13 +1183,13 @@ class GravixRoomService implements GravixAudioHost {
     //   (overrides the service's [analytics]); see [GravixAnalytics].
     String? analyticsUrl,
     // <candidate:fastAnswer>
-    // [fastAnswer] EXPERIMENTAL, opt-in. Send the subscriber answer as soon as it
+    // [fastAnswer] null = GravixViewerFastStart.fastAnswer (on since 0.13.1). Send the subscriber answer as soon as it
     //   is created instead of after `setLocalDescription` returns. On a phone the
     //   first audio offer's `setLocalDescription` takes ~350 ms (audio playout
     //   starts inside it) and the SFU forwards nothing until it has the answer.
     //   Risk: media can arrive before the local description is applied - see
     //   `gravixAnswerSubscriberOffer` and doc/FAST_CONNECT_INTEGRATION.md.
-    bool fastAnswer = false,
+    bool? fastAnswer,
     // </candidate:fastAnswer>
     // <candidate:earlyCallAudio>
     // [earlyCallAudio] EXPERIMENTAL, opt-in, Android only. Activate call audio
@@ -1726,7 +1727,8 @@ class GravixRoomService implements GravixAudioHost {
       // a video refusal raises the session's media: a later rejoin keeps it
       room.gravixOnJoinMediaRaised = (m) => _declaredMedia = m;
       // <candidate:fastAnswer>
-      room.engine.gravixFastAnswer = fastAnswer;
+      // 0.13.1: on by default (GravixViewerFastStart.fastAnswer); false here or there = the upstream order
+      room.engine.gravixFastAnswer = fastAnswer ?? GravixViewerFastStart.fastAnswer;
       // </candidate:fastAnswer>
       // <candidate:earlyCallAudio>
       // WHEN matters as much as whether. The activation occupies Android's main
@@ -2347,7 +2349,7 @@ class GravixRoomService implements GravixAudioHost {
     bool parallelAudioSession = false,
     String? analyticsUrl,
     // <candidate:fastAnswer>
-    bool fastAnswer = false,
+    bool? fastAnswer,
     // </candidate:fastAnswer>
     // <candidate:earlyCallAudio>
     bool earlyCallAudio = false,

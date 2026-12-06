@@ -34,6 +34,19 @@ abstract final class GravixViewerFastStart {
   /// DTLS client; tested 2026-10-05).
   static bool passiveSubscriberDtls = true;
 
+  /// Send the subscriber answer the moment `createAnswer` returns, then apply it
+  /// with `setLocalDescription` (same SDP). On Android the first audio offer's
+  /// `setLocalDescription` takes ~350 ms (audio playout starts inside it) and
+  /// the SFU forwards nothing until it has the answer; on a busy app main
+  /// thread every extra hop waits a frame. Measured 2026-09-20 (n=15 warm):
+  /// offer #2 -> first RTP p50 652 -> 317 ms, 0 packets lost or discarded,
+  /// concealment unchanged. Opt-in from 0.4.x; default ON since 0.13.1 for
+  /// every connect path (GravixRoomService, GravixJoin, a bare Room). `false` =
+  /// the upstream order (createAnswer -> setLocalDescription -> send), exactly.
+  /// Read when a Room's engine is created; `GravixRoomService.connect(fastAnswer:)`
+  /// overrides it per join.
+  static bool fastAnswer = true;
+
   /// With adaptive stream on, a remote video track that has no renderer YET
   /// (the subscription arrives a frame before the app builds its view) is not
   /// reported as `disabled` at once: the periodic visibility check reports it

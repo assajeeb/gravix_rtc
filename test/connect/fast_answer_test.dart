@@ -71,27 +71,37 @@ void main() {
     }
   });
 
-  test('connect(fastAnswer:) reaches the engine; the default leaves the upstream order', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
-    for (final name in const [
-      'com.ryanheise.audio_session',
-      'com.ryanheise.android_audio_manager',
-      'com.ryanheise.av_audio_session',
-    ]) {
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-        MethodChannel(name),
-        (call) async => null,
+  test(
+    'connect(fastAnswer:) reaches the engine; default = GravixViewerFastStart.fastAnswer (on since 0.13.1)',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      for (final name in const [
+        'com.ryanheise.audio_session',
+        'com.ryanheise.android_audio_manager',
+        'com.ryanheise.av_audio_session',
+      ]) {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+          MethodChannel(name),
+          (call) async => null,
+        );
+      }
+      final seen = <bool>[];
+      final service = GravixRoomService(
+        connectRoom: (room, url, token) async {
+          seen.add(room.engine.gravixFastAnswer);
+          throw StateError('stop here: no transport in a unit test');
+        },
       );
-    }
-    final seen = <bool>[];
-    final service = GravixRoomService(
-      connectRoom: (room, url, token) async {
-        seen.add(room.engine.gravixFastAnswer);
-        throw StateError('stop here: no transport in a unit test');
-      },
-    );
-    await service.connect(url: 'wss://rtc.example.com', token: 't');
-    await service.connect(url: 'wss://rtc.example.com', token: 't', fastAnswer: true);
-    expect(seen, [false, true]);
-  });
+      await service.connect(url: 'wss://rtc.example.com', token: 't');
+      await service.connect(url: 'wss://rtc.example.com', token: 't', fastAnswer: false);
+      await service.connect(url: 'wss://rtc.example.com', token: 't', fastAnswer: true);
+      GravixViewerFastStart.fastAnswer = false; // the global rollback
+      try {
+        await service.connect(url: 'wss://rtc.example.com', token: 't');
+      } finally {
+        GravixViewerFastStart.fastAnswer = true;
+      }
+      expect(seen, [true, false, true, false]);
+    },
+  );
 }

@@ -245,9 +245,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   void Function(String step, Object? detail)? gravixTimelineHook;
 
   /// GRAVIX: send the subscriber answer as soon as createAnswer returns instead
-  /// of after setLocalDescription resolves. NOT upstream. Default false = the
-  /// upstream order. See `gravixAnswerSubscriberOffer` for why and for the risk.
-  bool gravixFastAnswer = false;
+  /// of after setLocalDescription resolves. NOT upstream. Default since 0.13.1:
+  /// [GravixViewerFastStart.fastAnswer] (on); false = the upstream order. See
+  /// `gravixAnswerSubscriberOffer` for why and for the risk.
+  bool gravixFastAnswer = GravixViewerFastStart.fastAnswer;
 
   /// GRAVIX(viewer-fast-start): the subscriber's configuration to re-apply (without
   /// the connect-time ping interval) once it is connected; null = nothing to restore.
@@ -3084,12 +3085,12 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         return;
       }
       _gravixMark('offerReceived', event.sd.sdp); // GRAVIX
-      final signalingState = await subscriber!.pc.getSignalingState();
+      // GRAVIX(0.13.1): no getSignalingState() round trip here any more. It
+      // only fed this log line, and on a phone whose app is building its room
+      // screen every platform-channel hop before the answer waits for the
+      // main thread. The mark stays (same timeline shape), now with no read.
       _gravixMark('signalingStateRead'); // GRAVIX
-      logger.fine(
-        '[$objectId] Received server offer(type: ${event.sd.type}, '
-        '$signalingState)',
-      );
+      logger.fine('[$objectId] Received server offer(type: ${event.sd.type})');
       logger.finer('sdp: ${GravixPubLog.describe(event.sd.type, event.sd.sdp)}'); // GRAVIX: never the body
 
       await subscriber!.setRemoteDescription(event.sd);
