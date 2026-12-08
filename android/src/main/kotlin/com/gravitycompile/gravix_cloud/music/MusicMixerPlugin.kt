@@ -2,7 +2,7 @@ package com.gravitycompile.gravix_cloud.music
 
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import com.cloudwebrtc.webrtc.FlutterWebRTCPlugin
 import com.gravitycompile.gravix_cloud.GravixFastConnectChannel
 import io.flutter.embedding.android.FlutterActivity
@@ -78,7 +78,7 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         @JvmStatic
         fun installIfWanted(adm: JavaAudioDeviceModule?) {
             if (!autoInstall || adm == null) return
-            try { installOn(adm.audioInput) } catch (e: Throwable) { Log.w(TAG, "early install failed: $e") }
+            try { installOn(adm.audioInput) } catch (e: Throwable) { GxLog.w(TAG, "early install failed: $e") }
         }
 
         @JvmStatic
@@ -89,13 +89,13 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
             val existing = f.get(input)
             if (existing === MusicMixerEngine) return true
             if (existing is JavaAudioDeviceModule.AudioBufferCallback) {
-                Log.w(TAG, "audioBufferCallback held by ${existing.javaClass.name}: chaining it")
+                GxLog.w(TAG, "audioBufferCallback held by ${existing.javaClass.name}: chaining it")
                 MusicMixerEngine.downstream = existing
             } else {
                 MusicMixerEngine.downstream = null
             }
             f.set(input, MusicMixerEngine)
-            Log.i(TAG, "mixer callback installed on ${input.javaClass.name}")
+            GxLog.i(TAG, "mixer callback installed on ${input.javaClass.name}")
             return true
         }
     }
@@ -171,7 +171,7 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
             getter.isAccessible = true
             getter.invoke(activity) as? FlutterEngine
         } catch (e: Exception) {
-            Log.w(TAG, "could not resolve FlutterEngine from activity", e)
+            GxLog.w(TAG, "could not resolve FlutterEngine from activity", e)
             null
         }
     }
@@ -258,7 +258,7 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         } catch (ex: MusicMixerEngine.StartException) {
             r.error(ex.code, ex.message ?: ex.code)
         } catch (ex: Exception) {
-            Log.e(TAG, "${call.method} failed", ex)
+            GxLog.e(TAG, "${call.method} failed", ex)
             r.error("MIXER_ERROR", ex.message ?: ex.javaClass.simpleName)
         }
     }
@@ -283,15 +283,15 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         ownAdm?.let { return it.audioInput }
         FlutterWebRTCPlugin.sharedSingleton?.audioDeviceModule?.let { return it.audioInput }
         val engine = flutterEngine ?: bindingEngine
-            ?: return null.also { Log.e(TAG, "flutterEngine not set") }
+            ?: return null.also { GxLog.e(TAG, "flutterEngine not set") }
         val webrtcPlugin = engine.plugins.get(FlutterWebRTCPlugin::class.java) as? FlutterWebRTCPlugin
-            ?: return null.also { Log.e(TAG, "FlutterWebRTCPlugin not found") }
+            ?: return null.also { GxLog.e(TAG, "FlutterWebRTCPlugin not found") }
         val handler = getField(webrtcPlugin, "methodCallHandler")
-            ?: return null.also { Log.e(TAG, "methodCallHandler not found") }
+            ?: return null.also { GxLog.e(TAG, "methodCallHandler not found") }
         val adm = getField(handler, "audioDeviceModule") as? JavaAudioDeviceModule
-            ?: return null.also { Log.w(TAG, "audioDeviceModule null (no room yet)") }
+            ?: return null.also { GxLog.w(TAG, "audioDeviceModule null (no room yet)") }
         return getField(adm, "audioInput")
-            ?: null.also { Log.e(TAG, "audioInput not found") }
+            ?: null.also { GxLog.e(TAG, "audioInput not found") }
     }
 
     private fun isInstalled(): Boolean = try {
@@ -304,7 +304,7 @@ class MusicMixerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallH
         return try {
             installOn(audioInput())
         } catch (e: Exception) {
-            Log.e(TAG, "install failed", e)
+            GxLog.e(TAG, "install failed", e)
             false
         }
     }

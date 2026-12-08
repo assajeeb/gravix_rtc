@@ -1,12 +1,11 @@
 // Copyright (c) 2024-2026 Gravity Compile. MIT License; see LICENSE.
 
-import 'package:flutter/foundation.dart';
-
 import 'gravix_android_audio_session_owner.dart';
 import 'gravix_audio_host.dart';
 import 'gravix_audio_platform.dart';
 import 'gravix_audio_route_log.dart';
 import 'gravix_foreign_call_detector.dart';
+import '../gravix_log.dart';
 
 /// ════════════════════════════════════════════════════════════════════════════
 ///  GravixAndroidAudioSessionGuard — detects a session that died under a room.
@@ -127,7 +126,9 @@ class GravixAndroidAudioSessionGuard {
     if (room.appBackgrounded) return;
 
     // On the media profile MODE_NORMAL is the correct, intended state — the
-    // mode check below would read it as "dead" and restart forever.
+    // mode check below would read it as "dead" and restart forever. 0.14.0:
+    // a listener of GravixRoomService(recordableAudio: true) is on it; on the
+    // mic (a seat) it is false again and this check runs as before.
     if (room.recordableRoomAudio) return;
 
     if (_busy) return;
@@ -190,7 +191,7 @@ class GravixAndroidAudioSessionGuard {
       // that pair is what tells a field report whether the repair took.
       await _owner.restart(reason);
     } catch (e) {
-      debugPrint('android audio session guard failed: $e');
+      gravixDebugPrint('android audio session guard failed: $e');
       _log.log('SESSION-RESTART', 'failed: $e');
     } finally {
       _busy = false;

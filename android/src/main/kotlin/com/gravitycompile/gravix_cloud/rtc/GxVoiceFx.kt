@@ -2,7 +2,7 @@
 
 package com.gravitycompile.gravix_cloud.rtc
 
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import com.cloudwebrtc.webrtc.FlutterWebRTCPlugin
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
@@ -38,7 +38,7 @@ internal object GxVoiceFx {
       true
     } catch (t: Throwable) {
       loadError = "library_missing"
-      Log.w(TAG, "[GravixFX] library missing: ${t.javaClass.simpleName}")
+      GxLog.w(TAG, "[GravixFX] library missing: ${t.javaClass.simpleName}")
       false
     }
   }
@@ -54,7 +54,7 @@ internal object GxVoiceFx {
     when (nativeProcess(h, buffer, numFrames, numFrames * 100)) {
       RESULT_NEED_REBUILD -> worker.execute { nativeRebuild(handle) }
       RESULT_WATCHDOG -> worker.execute {
-        Log.w(TAG, "[GravixFX] watchdog budget_us=$WATCHDOG_US consecutive=$WATCHDOG_CONSECUTIVE: effect off")
+        GxLog.w(TAG, "[GravixFX] watchdog budget_us=$WATCHDOG_US consecutive=$WATCHDOG_CONSECUTIVE: effect off")
         eventSink?.invoke(state(handle) + ("type" to "watchdog"))
       }
     }
@@ -78,7 +78,7 @@ internal object GxVoiceFx {
     // effect on: room music moves after it (MusicCaptureRouter), "none": back before APM
     com.gravitycompile.gravix_cloud.music.MusicMixerEngine.router.effectWanted = preset != 0 && rc == 0
     val installed = GxNoiseProcessor.installOn(plugin, "fxConfigure")
-    Log.i(TAG, "[GravixFX] step=configure effect=$name rc=$rc installed=$installed music=$musicActive bypass=$musicPreMixed")
+    GxLog.i(TAG, "[GravixFX] step=configure effect=$name rc=$rc installed=$installed music=$musicActive bypass=$musicPreMixed")
     return state(handle) + mapOf("ok" to (rc == 0), "installed" to installed, "reason" to if (rc == 0) "ok" else "failed")
   }
 
@@ -87,7 +87,7 @@ internal object GxVoiceFx {
     if (musicActive == active) return
     musicActive = active
     if (handle == 0L) return
-    Log.i(TAG, "[GravixFX] step=music active=$active bypass=$musicPreMixed")
+    GxLog.i(TAG, "[GravixFX] step=music active=$active bypass=$musicPreMixed")
   }
 
   /**
@@ -103,7 +103,7 @@ internal object GxVoiceFx {
     if (h == 0L) return
     nativeSetBypass(h, on)
     worker.execute {
-      Log.i(TAG, "[GravixFX] step=music bypass=$on active=$musicActive")
+      GxLog.i(TAG, "[GravixFX] step=music bypass=$on active=$musicActive")
       eventSink?.invoke(state(handle) + ("type" to "music"))
     }
   }
@@ -131,7 +131,7 @@ internal object GxVoiceFx {
     worker.execute {
       val v = IntArray(5)
       val rc = nativeBenchmark(preset, rate, seconds, v)
-      Log.i(TAG, "[GravixFX] step=benchmark effect=${PRESETS[preset]} rate=$rate p50=${v[1]} p95=${v[2]} max=${v[3]} rc=$rc")
+      GxLog.i(TAG, "[GravixFX] step=benchmark effect=${PRESETS[preset]} rate=$rate p50=${v[1]} p95=${v[2]} max=${v[3]} rc=$rc")
       done(mapOf("ok" to (rc == 0), "effect" to PRESETS[preset], "rate" to rate, "blocks" to v[0],
         "p50Us" to v[1], "p95Us" to v[2], "maxUs" to v[3], "latencyMs" to v[4]))
     }

@@ -1,7 +1,7 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'gravix_beauty_filter.dart';
+import '../gravix_log.dart';
 
 /// The pre-0.4 platform bridge over the `gravity.beauty_filter` method channel:
 ///
@@ -59,10 +59,10 @@ class DefaultGravixBeautyFilter implements GravixBeautyFilter, GravixBeautyChann
       // The native plugin may answer false: "not supported on this pipeline".
       return !(result is bool && !result);
     } on MissingPluginException {
-      debugPrint('gravity.beauty_filter: no native plugin registered — no beauty processing');
+      gravixDebugPrint('gravity.beauty_filter: no native plugin registered — no beauty processing');
       return false;
     } on PlatformException catch (e) {
-      debugPrint('gravity.beauty_filter $method failed: ${e.message}');
+      gravixDebugPrint('gravity.beauty_filter $method failed: ${e.message}');
       return false;
     }
   }

@@ -53,6 +53,7 @@ import 'package:flutter/foundation.dart';
 import '../music/gravix_room_music.dart';
 import '../rtc_core/gravix_client.dart';
 import '../rtc_core/src/track/local/mic_republish.dart';
+import '../gravix_log.dart';
 
 /// The Android capture source singer mode records from.
 enum GravixSingerCaptureSource {
@@ -481,7 +482,7 @@ class GravixSingerModeController {
       // the audio device module was not up yet applies now
       await _native(true, o, notes);
       await _applyTo(m, o, notes);
-      if (notes.isNotEmpty) debugPrint('singer mode on the new microphone: $notes');
+      if (notes.isNotEmpty) gravixDebugPrint('singer mode on the new microphone: $notes');
     });
     _queue = c.then((_) {}, onError: (_) {});
     return c;
@@ -530,7 +531,7 @@ class GravixSingerTrackMic implements GravixSingerMic {
       await track.setAudioProcessingOptions(o);
       return true;
     } catch (e) {
-      debugPrint('singer mode: voice processing not changed: $e');
+      gravixDebugPrint('singer mode: voice processing not changed: $e');
       return false;
     }
   }
@@ -560,7 +561,7 @@ class GravixSingerTrackMic implements GravixSingerMic {
       enc.first.maxBitrate = before; // the cache must match the native side
       return false;
     } catch (e) {
-      debugPrint('singer mode: bitrate not set: $e');
+      gravixDebugPrint('singer mode: bitrate not set: $e');
       return false;
     }
   }
@@ -578,7 +579,7 @@ class GravixSingerTrackMic implements GravixSingerMic {
       fallback: base,
       stillWanted: stillWanted,
     );
-    debugPrint('singer mode: microphone republished=${fresh != null} dtx=${ok ? dtx : base.dtx}');
+    gravixDebugPrint('singer mode: microphone republished=${fresh != null} dtx=${ok ? dtx : base.dtx}');
     if (fresh == null || !ok) return null;
     return GravixSingerTrackMic(local, fresh, stillWanted: stillWanted);
   }

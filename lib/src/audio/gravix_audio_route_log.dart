@@ -1,6 +1,7 @@
 // Copyright (c) 2024-2026 Gravity Compile. MIT License; see LICENSE.
 
 import 'package:flutter/foundation.dart';
+import '../gravix_log.dart';
 
 /// One breadcrumb from the v2 routing stack.
 @immutable
@@ -56,7 +57,7 @@ class GravixAudioRouteLog {
     if (_entries.length > capacity) {
       _entries.removeRange(0, _entries.length - capacity);
     }
-    if (echoToConsole) debugPrint('🔊 $entry');
+    if (echoToConsole) gravixDebugPrint('🔊 $entry');
   }
 
   void clear() => _entries.clear();

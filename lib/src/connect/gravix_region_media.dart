@@ -23,6 +23,7 @@ import '../rtc_core/src/proto/gravixcloud_models.pb.dart' as lk_models;
 import '../rtc_core/src/token_source/jwt.dart' show GravixRtcJwtPayload;
 import 'gravix_region_failover.dart' show gravixRegionOfUrl;
 import 'gravix_region_report.dart';
+import '../gravix_log.dart';
 
 /// What a room uses. Declaring it is optional (2026-11-04): with nothing declared
 /// a join goes to the fastest region, and the session moves once if the room turns
@@ -344,6 +345,6 @@ abstract final class GravixRegionLog {
   static void step(String step, String detail) {
     if (!enabled) return;
     final line = '$prefix $step $detail';
-    (sink ?? debugPrint)(line);
+    (sink ?? gravixDebugPrint)(line);
   }
 }

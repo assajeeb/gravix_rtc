@@ -19,8 +19,8 @@
 // free text beyond libwebrtc's own fixed reason (shortened). An m-line list is
 // "<kind>:<mid>/<direction>" per section, in order; "/rejected" = port 0.
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
+import '../../../gravix_log.dart';
 
 /// Where a [GravixPubLog] line goes.
 typedef GravixPubLogSink = void Function(String line);
@@ -36,7 +36,7 @@ abstract final class GravixPubLog {
   /// Where the lines go (default debugPrint): set it to the app's own logger.
   static GravixPubLogSink sink = _debugPrint;
 
-  static void _debugPrint(String line) => debugPrint(line);
+  static void _debugPrint(String line) => gravixDebugPrint(line);
 
   /// Writes one step line. Never throws.
   static void step(String step, {String? pc, String? detail}) {

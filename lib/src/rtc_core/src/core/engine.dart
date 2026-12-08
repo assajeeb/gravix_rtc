@@ -59,6 +59,7 @@ import 'signal_client.dart';
 import 'gravix_ice_transport.dart';
 import 'gravix_pub_log.dart';
 import 'transport.dart';
+import '../../../gravix_log.dart' show GravixLog;
 
 // GRAVIX (2026-09-27): the retry delay table moved to DefaultReconnectPolicy
 // (reconnect_policy.dart); RoomOptions.reconnectPolicy replaces it.
@@ -421,7 +422,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     PeerConnectionCreate? peerConnectionCreate,
     E2EEManager? e2eeManager,
   }) : signalClient = signalClient ?? SignalClient(GravixRtcWebSocket.connect),
-       _peerConnectionCreate = peerConnectionCreate ?? rtc.createPeerConnection,
+       _peerConnectionCreate = peerConnectionCreate ?? _gravixCreatePeerConnection,
        _e2eeManager = e2eeManager {
     if (kDebugMode) {
       // log all EngineEvents
@@ -3463,4 +3464,18 @@ class GravixResumeRejectedException implements Exception {
   final bool cancelled;
   @override
   String toString() => 'GravixResumeRejectedException: $message';
+}
+
+/// GRAVIX (2026-12-08): flutter_webrtc's createPeerConnection, then the WebRTC
+/// engine's own native logs set to the SDK log level (iOS; Android follows the
+/// level natively from the next WebRTC initialize, see
+/// [GravixLog.applyEngineLogGate]). libwebrtc is loaded by then, and the call
+/// goes out before the transport's offer/ICE messages.
+Future<rtc.RTCPeerConnection> _gravixCreatePeerConnection(
+  Map<String, dynamic> configuration, [
+  Map<String, dynamic> constraints = const {},
+]) async {
+  final pc = await rtc.createPeerConnection(configuration, constraints);
+  unawaited(GravixLog.applyEngineLogGate());
+  return pc;
 }

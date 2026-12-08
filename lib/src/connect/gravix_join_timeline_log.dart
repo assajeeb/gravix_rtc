@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'gravix_join_timeline.dart';
+import '../gravix_log.dart' show GravixLog;
 
 /// logcat tag of the one-line-per-join timeline; a log-scraping script greps
 /// for exactly this.
@@ -13,6 +14,9 @@ const String kGravixJoinTimelineLogTag = 'GRAVIX_JOIN_TIMELINE';
 /// that size, so anything longer than this is written as `PART i/n <chunk>`
 /// lines, which the driver script puts back together.
 const int _maxLogLine = 3500;
+
+/// iOS: NSLog / the unified log cut a dynamic string at ~1 KB.
+const int _maxLogLineIos = 900;
 
 const MethodChannel _channel = MethodChannel('gravix.cloud/fast_connect');
 
@@ -41,15 +45,20 @@ Future<void> gravixLogJoinTimeline(GravixJoinTimeline timeline) =>
 
 /// [gravixLogJoinTimeline]'s transport, for a harness that logs its own state
 /// lines under its own tag.
+///
+/// The caller opted in, so these lines are NOT behind [GravixLog.level]: they
+/// print in a release build on Android (plugin `Log.i`), iOS (plugin `NSLog`)
+/// and, without the plugin, through `print`.
 Future<void> gravixLogLine(String tag, String line) async {
+  final max = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS ? _maxLogLineIos : _maxLogLine;
   final chunks = <String>[];
-  if (line.length <= _maxLogLine) {
+  if (line.length <= max) {
     chunks.add(line);
   } else {
-    final parts = (line.length / _maxLogLine).ceil();
+    final parts = (line.length / max).ceil();
     for (var i = 0; i < parts; i++) {
-      final end = (i + 1) * _maxLogLine;
-      chunks.add('PART ${i + 1}/$parts ${line.substring(i * _maxLogLine, end > line.length ? line.length : end)}');
+      final end = (i + 1) * max;
+      chunks.add('PART ${i + 1}/$parts ${line.substring(i * max, end > line.length ? line.length : end)}');
     }
   }
   for (final chunk in chunks) {
@@ -60,7 +69,8 @@ Future<void> gravixLogLine(String tag, String line) async {
       print('$tag: $chunk');
     } catch (e) {
       // A log line must never be able to break a join.
-      debugPrint('$tag (log channel failed: ${e.runtimeType}): $chunk');
+      // ignore: avoid_print
+      print('$tag (log channel failed: ${e.runtimeType}): $chunk');
     }
   }
 }

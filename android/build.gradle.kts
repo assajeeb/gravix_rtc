@@ -56,6 +56,8 @@ android {
 
     defaultConfig {
         minSdk = 24
+        // 0.13.2: keeps the AudioSwitch members the wired-headset guard reaches by reflection
+        consumerProguardFiles("consumer-rules.pro")
         // libgxns.so (on-device noise suppression, RNNoise). Other ABIs (x86)
         // get no library: GxNsNative falls back to "off" with a reason.
         ndk {

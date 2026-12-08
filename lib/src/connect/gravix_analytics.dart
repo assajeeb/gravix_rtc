@@ -14,6 +14,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'gravix_join_timeline.dart' show kGravixSdkVersion;
+import '../gravix_log.dart';
 
 /// The collector rejects bodies over 64 KB (contract §2).
 const int kGravixAnalyticsMaxBody = 64 * 1024;
@@ -185,13 +186,13 @@ class GravixAnalytics {
             .post(endpoint, headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'}, body: body)
             .timeout(timeout);
         final ok = response.statusCode >= 200 && response.statusCode < 300;
-        if (!ok) debugPrint('gravix analytics: collector answered ${response.statusCode}');
+        if (!ok) gravixDebugPrint('gravix analytics: collector answered ${response.statusCode}');
         return ok;
       } finally {
         if (_client == null) client.close();
       }
     } catch (e) {
-      debugPrint('gravix analytics: upload failed (${e.runtimeType})');
+      gravixDebugPrint('gravix analytics: upload failed (${e.runtimeType})');
       return false;
     }
   }

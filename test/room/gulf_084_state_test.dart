@@ -16,6 +16,12 @@ import 'package:gravix_rtc/src/rtc_core/src/core/signal_client.dart';
 import 'package:gravix_rtc/src/rtc_core/src/options.dart';
 import 'package:gravix_rtc/src/rtc_core/src/proto/gravixcloud_models.pb.dart' as lk_models;
 import 'package:gravix_rtc/src/rtc_core/src/proto/gravixcloud_rtc.pb.dart' as lk_rtc;
+import 'package:gravix_rtc/src/rtc_core/src/connection_check/checks/checker.dart';
+import 'package:gravix_rtc/src/rtc_core/src/connection_check/checks/connection_protocol.dart';
+import 'package:gravix_rtc/src/rtc_core/src/connection_check/checks/publish_video.dart';
+import 'package:gravix_rtc/src/rtc_core/src/events.dart';
+import 'package:gravix_rtc/src/rtc_core/src/hardware/hardware.dart';
+import 'package:gravix_rtc/src/rtc_core/src/support/gravix_camera_guard.dart';
 import 'package:gravix_rtc/src/rtc_core/src/support/native.dart';
 import 'package:gravix_rtc/src/rtc_core/src/support/region_url_provider.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/audio.dart';
@@ -146,6 +152,12 @@ class Effect extends GravixCameraEffect {
   Completer<void>? openGate;
   Completer<void>? detachGate;
   final tracks = <FakeMediaTrack>[];
+
+  /// [GravixCameraGuard.effectCameraOpen] as each [openCamera] started.
+  final guardAtOpen = <bool>[];
+  bool attachOk = true;
+  bool failOpen = false;
+  int switches = 0;
   @override
   String get name => 'owner';
   @override
@@ -154,6 +166,8 @@ class Effect extends GravixCameraEffect {
   Future<bool> canOwnCamera() async => true;
   @override
   Future<LocalVideoTrack> openCamera(CameraCaptureOptions options) async {
+    guardAtOpen.add(GravixCameraGuard.effectCameraOpen);
+    if (failOpen) throw StateError('camera busy');
     opened++;
     final t = FakeMediaTrack('owned-$opened', kind: 'video');
     tracks.add(t);
@@ -163,9 +177,9 @@ class Effect extends GravixCameraEffect {
   }
 
   @override
-  Future<CameraPosition> switchCamera() async => CameraPosition.front;
+  Future<CameraPosition> switchCamera() async => (++switches).isOdd ? CameraPosition.back : CameraPosition.front;
   @override
-  Future<bool> attach(GravixVideoEffectTarget target) async => true;
+  Future<bool> attach(GravixVideoEffectTarget target) async => attachOk;
   @override
   Future<void> detach() async {
     detached++;
@@ -180,6 +194,43 @@ class Effect extends GravixCameraEffect {
   Future<void> setEnabled(bool enabled) async {}
   @override
   Future<void> setParams(Map<String, Object?> params) async {}
+}
+
+/// An owner whose openCamera leaves a timer that opens a plain camera later.
+class _TimerOwner extends Effect {
+  Object? later;
+  @override
+  Future<LocalVideoTrack> openCamera(CameraCaptureOptions options) async {
+    final t = await super.openCamera(options);
+    Timer(const Duration(milliseconds: 30), () async {
+      try {
+        await LocalVideoTrack.createCameraTrack();
+        later = 'opened';
+      } catch (e) {
+        later = e;
+      }
+    });
+    return t;
+  }
+}
+
+/// A custom camera owner that opens a plain SDK camera inside its openCamera.
+class _CreateTrackOwner extends Effect {
+  LocalVideoTrack? _t;
+  @override
+  Future<LocalVideoTrack> openCamera(CameraCaptureOptions options) async {
+    opened++;
+    return _t = await LocalVideoTrack.createCameraTrack(options);
+  }
+
+  @override
+  Future<bool> attach(GravixVideoEffectTarget target) async => target.trackId == _t?.mediaStreamTrack.id;
+
+  @override
+  Future<void> detach() async {
+    detached++;
+    await _t?.stop();
+  }
 }
 
 class GPc extends FakeCamPeerConnection {
@@ -213,6 +264,7 @@ void main() {
   Room? room;
 
   setUp(() {
+    GravixCameraGuard.resetForTesting();
     installRecoveryChannelMocks();
     cap = Cap()..install();
     gravixClearRegionMeasurement();
@@ -268,6 +320,7 @@ void main() {
     bool publishMic = false,
     bool answerMeta = true,
     bool muteReleasesMic = true,
+    Future<void> Function(GravixRoomService s)? duringConnect,
   }) async {
     final server = FakeSignalServer()
       ..joinResponse = ((_) => fakeJoinResponse())
@@ -305,17 +358,18 @@ void main() {
       try {
         await s.disconnect().timeout(const Duration(seconds: 3));
       } catch (_) {}
+      // camera guard: no open mark outlives the leave, in any scenario of this file
+      expect(GravixCameraGuard.effectCameraOpen, isFalse, reason: 'effect camera mark left open after the leave');
     });
-    expect(
-      await s.connect(
-        url: url,
-        token: 'tok',
-        publishMic: publishMic,
-        enableVideo: enableVideo,
-        earlyMicTrack: earlyMic,
-      ),
-      isTrue,
+    final connecting = s.connect(
+      url: url,
+      token: 'tok',
+      publishMic: publishMic,
+      enableVideo: enableVideo,
+      earlyMicTrack: earlyMic,
     );
+    if (duringConnect != null) await duringConnect(s);
+    expect(await connecting, isTrue);
     return (s, server);
   }
 
@@ -418,6 +472,285 @@ void main() {
       expect(fx.opened, 1, reason: 'a second camera opened after the off call');
       expect(s.localParticipant!.getTrackPublicationBySource(TrackSource.camera), isNull);
       expect(s.isCameraEnabled.value, isFalse);
+    });
+  });
+
+  group('camera guard (RN 0.6.2)', () {
+    LocalVideoTrack cameraTrack(GravixRoomService s) =>
+        s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!.track! as LocalVideoTrack;
+
+    test('G1 marked before openCamera, the effect track flagged, off unmarks', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+      expect(await s.setCameraEnabled(true), isTrue);
+      expect(fx.guardAtOpen, [true], reason: 'marked BEFORE the open');
+      expect(GravixCameraGuard.effectCameraOpen, isTrue);
+      expect(cameraTrack(s).gravixEffectCamera, isTrue);
+      await s.setCameraEnabled(false);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G2 off during the slow openCamera: marked until that open closed its camera, then not', () async {
+      final fx = Effect()..openGate = Completer<void>();
+      final (s, _) = await service(effect: fx);
+      final on = s.setCameraEnabled(true);
+      await eventually(() => fx.opened == 1);
+      expect(GravixCameraGuard.effectCameraOpen, isTrue);
+      await s.setCameraEnabled(false);
+      expect(GravixCameraGuard.effectCameraOpen, isTrue, reason: 'the camera is still opening');
+      fx.openGate!.complete();
+      await on.timeout(const Duration(seconds: 3));
+      await settle(50);
+      expect(fx.tracks.single.stopped, isTrue);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G3 camera off while the join runs (open in flight): no open mark is left', () async {
+      final fx = Effect()..openGate = Completer<void>();
+      Future<bool>? off;
+      final (s, _) = await service(
+        effect: fx,
+        enableVideo: true,
+        duringConnect: (s) async {
+          expect(await eventually(() => fx.opened == 1), isTrue, reason: 'the join opens the effect camera');
+          expect(GravixCameraGuard.effectCameraOpen, isTrue, reason: 'marked while the join opens it');
+          off = s.setCameraEnabled(false);
+          await settle(20);
+          fx.openGate!.complete();
+        },
+      );
+      await off!.timeout(const Duration(seconds: 3));
+      await settle(50);
+      expect(fx.guardAtOpen, [true]);
+      expect(s.isCameraEnabled.value, isFalse);
+      expect(fx.tracks.every((t) => t.stopped), isTrue);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G4 leave during the slow openCamera: no open mark is left', () async {
+      final fx = Effect()..openGate = Completer<void>();
+      final (s, _) = await service(effect: fx);
+      final on = s.setCameraEnabled(true);
+      await eventually(() => fx.opened == 1);
+      await s.disconnect().timeout(const Duration(seconds: 5));
+      fx.openGate!.complete();
+      await on.timeout(const Duration(seconds: 15));
+      await settle(50);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G5 a second camera open through the SDK is refused; audio and screen pass; diagnostics', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      final n = cap.n;
+      await expectLater(LocalVideoTrack.createCameraTrack(), throwsA(isA<GravixCameraGuardException>()));
+      await expectLater(Hardware.instance.openCamera(), throwsA(isA<GravixCameraGuardException>()));
+      expect(GravixCameraGuard.blocks({'audio': false, 'video': true}), isTrue);
+      expect(GravixCameraGuard.blocks({'audio': true, 'video': false}), isFalse);
+      expect(cap.n, n, reason: 'no getUserMedia went out');
+      await LocalTrack.createStream(const AudioCaptureOptions());
+      expect(cap.n, n + 1, reason: 'audio passes');
+      await LocalTrack.createStream(const ScreenShareCaptureOptions());
+      expect(cap.n, n + 2, reason: 'screen share passes');
+      final snap = await s.diagnostics.sample();
+      expect(snap!.errors.where((e) => e.message.contains('camera guard')).length, 2);
+      expect(fx.tracks.single.stopped, isFalse, reason: 'the live camera kept');
+      GravixCameraGuard.enabled = false;
+      await LocalVideoTrack.createCameraTrack();
+      expect(cap.n, n + 3, reason: 'guard off: the open goes out');
+    });
+
+    test('G6 the core restart / flip calls do nothing on the effect track; the service flip works', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      final t = cameraTrack(s);
+      final n = cap.n;
+      await t.restartTrack(); // silent: an unmute calls it
+      await expectLater(t.setCameraPosition(CameraPosition.back), throwsA(isA<GravixCameraGuardException>()));
+      await expectLater(t.switchCamera('other'), throwsA(isA<GravixCameraGuardException>()));
+      final dev = s.room!.roomOptions.defaultCameraCaptureOptions.deviceId;
+      await expectLater(
+        s.room!.setVideoInputDevice(const MediaDevice('other', 'other', 'videoinput', null)),
+        throwsA(isA<GravixCameraGuardException>()),
+      );
+      expect(s.room!.roomOptions.defaultCameraCaptureOptions.deviceId, dev, reason: 'no device change recorded');
+      expect(cap.n, n, reason: 'no plain camera opened');
+      expect(fx.tracks.single.stopped, isFalse, reason: 'the effect track was not stopped');
+      expect(identical(cameraTrack(s), t), isTrue);
+      final r = await s.switchCameraWithResult();
+      expect(r.status, GravixCameraSwitchStatus.switched);
+    });
+
+    test('G8 an app-written owner that opens its camera with createCameraTrack is not refused', () async {
+      final fx = _CreateTrackOwner();
+      final (s, _) = await service(effect: fx);
+      final n = cap.n;
+      expect(await s.setCameraEnabled(true), isTrue);
+      expect(cap.n, n + 1, reason: "the owner's own open went out");
+      expect(GravixCameraGuard.effectCameraOpen, isTrue);
+      await expectLater(LocalVideoTrack.createCameraTrack(), throwsA(isA<GravixCameraGuardException>()));
+      await s.setCameraEnabled(false);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G9 a server remote mute and unmute on the effect track: not stopped, live again', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      final pub = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!;
+      final n = cap.n;
+      await pub.mute(stopOnMute: true); // what SignalRemoteMuteTrackEvent does
+      expect(fx.tracks.single.stopped, isFalse, reason: 'a mute never stops the effect track');
+      await pub.unmute(stopOnMute: true);
+      expect(pub.track!.isActive, isTrue);
+      expect(pub.track!.muted, isFalse);
+      expect(fx.tracks.single.enabled, isTrue, reason: 'live again');
+      expect(cap.n, n, reason: 'no plain camera opened');
+      expect(GravixCameraGuard.effectCameraOpen, isTrue);
+    });
+
+    test('G10 flip and off before the effect attached: the effect flips, off unmarks', () async {
+      final fx = Effect()..attachOk = false;
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      expect(s.videoEffectAttached.value, isFalse);
+      final n = cap.n;
+      final r = await s.switchCameraWithResult();
+      expect(r.status, GravixCameraSwitchStatus.switched);
+      expect(fx.switches, 1, reason: 'the effect flipped its lens');
+      expect(s.cameraPosition, CameraPosition.back);
+      expect(cap.n, n);
+      await s.setCameraEnabled(false);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G11 openCamera throws: marked during it, not after', () async {
+      final fx = Effect()..failOpen = true;
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      expect(fx.guardAtOpen, [true]);
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G12 the publish fails (room gone during the open): no open mark, camera closed', () async {
+      final fx = Effect()..openGate = Completer<void>();
+      final (s, _) = await service(effect: fx);
+      final on = s.setCameraEnabled(true);
+      await eventually(() => fx.opened == 1);
+      await s.room!.disconnect();
+      fx.openGate!.complete();
+      await on.timeout(const Duration(seconds: 15));
+      await settle(50);
+      expect(fx.detached, greaterThan(0));
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G13 the effect publication lost (server unpublish / track ended): unmarked, camera closed', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      final pub = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!;
+      await s.localParticipant!.gravixPublicationLost(pub.sid);
+      expect(await eventually(() => !GravixCameraGuard.effectCameraOpen), isTrue);
+      expect(fx.detached, greaterThan(0));
+      expect(fx.tracks.single.stopped, isTrue);
+    });
+
+    test('G14 republish failed for the camera: unmarked', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      final lp = s.localParticipant!;
+      final pub = lp.getTrackPublicationBySource(TrackSource.camera)!;
+      s.room!.events.emit(LocalTrackRepublishFailedEvent(participant: lp, publication: pub, error: StateError('x')));
+      expect(await eventually(() => !GravixCameraGuard.effectCameraOpen), isTrue);
+      expect(s.isCameraEnabled.value, isFalse);
+    });
+
+    test('G15 dispose with the effect camera live: unmarked', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      expect(GravixCameraGuard.effectCameraOpen, isTrue);
+      await s.dispose();
+      expect(GravixCameraGuard.effectCameraOpen, isFalse);
+    });
+
+    test('G16 two rooms: a refusal goes to the calling room only; an unknown caller to the effect room', () async {
+      final fx = Effect();
+      final (a, _) = await service(effect: fx);
+      final (b, _) = await service();
+      await a.setCameraEnabled(true);
+      final n = cap.n;
+      expect(await b.setCameraEnabled(true), isFalse);
+      expect(cap.n, n);
+      int guardErrors(GravixRoomService s) =>
+          s.diagnostics.value?.errors.where((e) => e.message.contains('camera guard')).length ?? 0;
+      await a.diagnostics.sample();
+      await b.diagnostics.sample();
+      expect(guardErrors(b), 1, reason: 'the calling room');
+      expect(guardErrors(a), 0, reason: 'not the effect room');
+      await expectLater(LocalVideoTrack.createCameraTrack(), throwsA(isA<GravixCameraGuardException>()));
+      await a.diagnostics.sample();
+      expect(guardErrors(a), 1, reason: 'a call from outside any room: the effect room');
+      await a.disconnect(); // before b's teardown checks that no mark is left
+    });
+
+    test('G17 a plain camera muted with its capture stopped: its unmute is refused, nothing opened', () async {
+      final other = Object();
+      addTearDown(() => GravixCameraGuard.mark(other, false));
+      final (s, _) = await service(enableVideo: true);
+      final pub = s.localParticipant!.getTrackPublicationBySource(TrackSource.camera)!;
+      await pub.mute(stopOnMute: true);
+      GravixCameraGuard.mark(other, true);
+      final n = cap.n;
+      await expectLater(pub.unmute(stopOnMute: true), throwsA(isA<GravixCameraGuardException>()));
+      expect(cap.n, n);
+      GravixCameraGuard.mark(other, false);
+    });
+
+    test('G18 the effect owner pass ends with its openCamera: a timer it left is refused', () async {
+      final fx = _TimerOwner();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      expect(GravixCameraGuard.effectCameraOpen, isTrue);
+      expect(await eventually(() => fx.later != null), isTrue);
+      expect(fx.later, isA<GravixCameraGuardException>());
+    });
+
+    test('G19 connection checks skip their camera test while an effect camera is live', () async {
+      final fx = Effect();
+      final (s, _) = await service(effect: fx);
+      await s.setCameraEnabled(true);
+      final n = cap.n;
+      for (final c in [
+        PublishVideoCheck('wss://x.example', 'tok', room: Room()),
+        ConnectionProtocolCheck('wss://x.example', 'tok', room: Room()),
+      ]) {
+        final info = await c.run();
+        expect(info.status, CheckStatus.skipped, reason: c.name);
+      }
+      expect(cap.n, n);
+    });
+
+    test('G7 another room\'s effect camera live: a normal camera is refused, a flip leaves it running', () async {
+      final other = Object();
+      addTearDown(() => GravixCameraGuard.mark(other, false));
+      final (s, _) = await service(enableVideo: true);
+      final t = cameraTrack(s);
+      expect(t.gravixEffectCamera, isFalse);
+      GravixCameraGuard.mark(other, true);
+      final n = cap.n;
+      await expectLater(t.setCameraPosition(CameraPosition.back), throwsA(isA<GravixCameraGuardException>()));
+      expect(t.isActive, isTrue, reason: 'refused before the stop: not dark');
+      final r = await s.switchCameraWithResult();
+      expect(r.status, GravixCameraSwitchStatus.failed);
+      expect(t.isActive, isTrue);
+      expect(cap.n, n);
+      GravixCameraGuard.mark(other, false);
     });
   });
 

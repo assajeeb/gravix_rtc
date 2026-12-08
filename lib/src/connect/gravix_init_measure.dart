@@ -57,6 +57,7 @@ import 'gravix_region_sampler_isolate.dart';
 import 'gravix_region_selection.dart';
 import 'gravix_region_shortlist.dart';
 import 'gravix_region_snapshot.dart';
+import '../gravix_log.dart';
 
 /// Requests per region: one cold (dropped) + up to two warm. Was 4 until the
 /// shortlist change (2026-10-02): the third warm sample rarely moved the minimum
@@ -323,7 +324,7 @@ class GravixSharedPrefsRegionListStore implements GravixRegionListStore {
   @override
   void write(String key, String value) {
     unawaited(
-      _prefs.setString(key, value).then((_) {}, onError: (Object e) => debugPrint('region list not persisted: $e')),
+      _prefs.setString(key, value).then((_) {}, onError: (Object e) => gravixDebugPrint('region list not persisted: $e')),
     );
   }
 }
@@ -339,7 +340,7 @@ Future<GravixRegionListStore> _persistentStore() =>
         .then<GravixRegionListStore>(
           (s) => s,
           onError: (Object e) {
-            debugPrint('shared_preferences unavailable ($e): region list kept for this process only');
+            gravixDebugPrint('shared_preferences unavailable ($e): region list kept for this process only');
             return _defaultStore;
           },
         );

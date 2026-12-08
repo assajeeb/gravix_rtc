@@ -11,7 +11,7 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import com.cloudwebrtc.webrtc.FlutterWebRTCPlugin
 import com.cloudwebrtc.webrtc.audio.AudioProcessingAdapter
 import com.cloudwebrtc.webrtc.audio.AudioProcessingController
@@ -293,7 +293,7 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
       log("install", decided, "where=$where controller=${System.identityHashCode(c)}")
       return true
     } catch (t: Throwable) {
-      Log.w(TAG, "[GravixNS] install failed where=$where: $t")
+      GxLog.w(TAG, "[GravixNS] install failed where=$where: $t")
       return false
     }
   }
@@ -630,7 +630,7 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
       if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
       else ctx.registerReceiver(r, filter)
     } catch (t: Throwable) {
-      Log.w(TAG, "[GravixNS] battery saver watch failed: $t")
+      GxLog.w(TAG, "[GravixNS] battery saver watch failed: $t")
     }
     if (Build.VERSION.SDK_INT >= 29) {
       try {
@@ -644,7 +644,7 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
           }
         }
       } catch (t: Throwable) {
-        Log.w(TAG, "[GravixNS] thermal watch failed: $t")
+        GxLog.w(TAG, "[GravixNS] thermal watch failed: $t")
       }
     }
   }
@@ -661,7 +661,7 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
         try {
           onTick()
         } catch (e: Throwable) {
-          Log.w(TAG, "[GravixNS] ticker: $e")
+          GxLog.w(TAG, "[GravixNS] ticker: $e")
         }
         h.postDelayed(this, 1000)
       }
@@ -737,14 +737,16 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
     GxNsNative.nativeStats(h, statsBuf)
     if (statsBuf[0] == 0) return
     val cpu = processCpuPercent()
-    val detail = "p50=${statsBuf[1]} p95=${statsBuf[2]} p99=${statsBuf[3]} max=${statsBuf[4]} over=${statsBuf[5]}" +
-      (if (cpu != null) " cpu=${String.format(java.util.Locale.US, "%.1f", cpu)}" else "") +
-      " frames=${statsBuf[0]} underflows=${statsBuf[7]} switches=${statsBuf[9]} errors=$processErrors" +
-      " music=${musicActive && musicBypassEnabled} musicDetected=$musicDetected agcDb=${statusBuf[6] / 100.0} preDb=${statusBuf[7] / 100.0}" +
-      " agcAppliedDb=${statusBuf[9] / 100.0} preAppliedDb=${statusBuf[8] / 100.0} pauseAttDb=${statusBuf[10] / 100.0}" +
-      " pre=${statusBuf[12] / 100.0}/${statusBuf[13] / 100.0} post=${statusBuf[14] / 100.0}/${statusBuf[15] / 100.0}" +
-      " singer=$singerMode makeupDb=${statusBuf[16] / 100.0} singerGainDb=${statusBuf[17] / 100.0} singerLevelDb=${statusBuf[18] / 100.0}"
-    log("summary", lastActive.coerceAtLeast(0), detail)
+    if (GxLog.allows(GxLog.INFO)) {
+      val detail = "p50=${statsBuf[1]} p95=${statsBuf[2]} p99=${statsBuf[3]} max=${statsBuf[4]} over=${statsBuf[5]}" +
+        (if (cpu != null) " cpu=${String.format(java.util.Locale.US, "%.1f", cpu)}" else "") +
+        " frames=${statsBuf[0]} underflows=${statsBuf[7]} switches=${statsBuf[9]} errors=$processErrors" +
+        " music=${musicActive && musicBypassEnabled} musicDetected=$musicDetected agcDb=${statusBuf[6] / 100.0} preDb=${statusBuf[7] / 100.0}" +
+        " agcAppliedDb=${statusBuf[9] / 100.0} preAppliedDb=${statusBuf[8] / 100.0} pauseAttDb=${statusBuf[10] / 100.0}" +
+        " pre=${statusBuf[12] / 100.0}/${statusBuf[13] / 100.0} post=${statusBuf[14] / 100.0}/${statusBuf[15] / 100.0}" +
+        " singer=$singerMode makeupDb=${statusBuf[16] / 100.0} singerGainDb=${statusBuf[17] / 100.0} singerLevelDb=${statusBuf[18] / 100.0}"
+      log("summary", lastActive.coerceAtLeast(0), detail)
+    }
     emit(
       "summary",
       mapOf(
@@ -777,8 +779,9 @@ internal object GxNoiseProcessor : AudioProcessingAdapter.ExternalAudioFrameProc
   // ============================== logging ==============================
 
   private fun log(step: String, eng: Int, detail: String?, t0: Long? = null) {
+    if (!GxLog.allows(GxLog.INFO)) return
     val elapsed = t0?.let { SystemClock.elapsedRealtime() - it }
-    Log.i(TAG, gxNsLine(step, GxNsNative.engineName(eng), route, procRate, elapsed, detail))
+    GxLog.i(TAG, gxNsLine(step, GxNsNative.engineName(eng), route, procRate, elapsed, detail))
   }
 
   private fun emit(step: String, extra: Map<String, Any?>) {

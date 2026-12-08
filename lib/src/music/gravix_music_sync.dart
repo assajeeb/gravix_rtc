@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:meta/meta.dart' as meta;
+import '../gravix_log.dart';
 
 /// The room-data topic the singer's position travels on (0.12.0).
 const String kGravixMusicSyncTopic = 'gx.music';
@@ -227,7 +228,7 @@ class GravixMusicSync {
     unawaited(
       _send(m.encode()).catchError((Object e) {
         // lossy by design: the next reading follows within sendInterval
-        debugPrint('room music sync: send failed: $e');
+        gravixDebugPrint('room music sync: send failed: $e');
       }),
     );
   }

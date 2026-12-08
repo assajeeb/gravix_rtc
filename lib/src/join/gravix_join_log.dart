@@ -23,6 +23,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../backend/gravix_token_provider.dart' show GravixTokenException, GravixTokenRequest;
+import '../gravix_log.dart';
 
 /// How much [GravixJoinLog] writes.
 enum GravixJoinLogLevel {
@@ -60,7 +61,7 @@ abstract final class GravixJoinLog {
   /// set it to send them to the app's own logger.
   static GravixJoinLogSink sink = _debugPrint;
 
-  static void _debugPrint(String line) => debugPrint(line);
+  static void _debugPrint(String line) => gravixDebugPrint(line);
 
   /// Whether a line of level [at] is written now.
   static bool writes(GravixJoinLogLevel at) => at != GravixJoinLogLevel.off && level.index >= at.index;

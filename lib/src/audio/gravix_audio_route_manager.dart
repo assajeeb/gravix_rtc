@@ -8,6 +8,7 @@ import 'gravix_android_audio_session_guard.dart';
 import 'gravix_audio_platform.dart';
 import 'gravix_audio_route_log.dart';
 import 'gravix_foreign_call_detector.dart';
+import '../gravix_log.dart';
 
 /// ════════════════════════════════════════════════════════════════════════════
 ///  GravixAudioRouteManager — one owner for "where does the sound come out".
@@ -242,7 +243,7 @@ class GravixAudioRouteManager {
     try {
       applied = await _platform.setDirectAudioOutput(output);
     } catch (e) {
-      debugPrint('setAudioOutput($output) failed: $e');
+      gravixDebugPrint('setAudioOutput($output) failed: $e');
       _log.log('OUTPUT-FAIL', '${output.label}: $e');
       return false;
     }
@@ -367,7 +368,7 @@ class GravixAudioRouteManager {
             'external=$external effectiveSpeaker=$effectiveSpeaker',
       );
     } catch (e) {
-      debugPrint('route apply[$reason] failed: $e');
+      gravixDebugPrint('route apply[$reason] failed: $e');
       _log.log('APPLY-FAIL', '$reason: $e');
     } finally {
       _applying = false;

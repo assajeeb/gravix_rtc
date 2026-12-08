@@ -55,19 +55,19 @@ public extension AVAudioPCMBuffer {
                                                channels: sourceFormat.channelCount,
                                                interleaved: sourceFormat.isInterleaved)
         else {
-            print("Failed to create target format.")
+            GxLog.e("Failed to create target format.")
             return nil
         }
 
         guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
-            print("Failed to create audio converter.")
+            GxLog.e("Failed to create audio converter.")
             return nil
         }
 
         let capacity = targetFormat.sampleRate * Double(frameLength) / sourceFormat.sampleRate
 
         guard let convertedBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(capacity)) else {
-            print("Failed to create converted buffer.")
+            GxLog.e("Failed to create converted buffer.")
             return nil
         }
 
@@ -86,7 +86,7 @@ public extension AVAudioPCMBuffer {
         let status = converter.convert(to: convertedBuffer, error: &error, withInputFrom: inputBlock)
 
         if status == .error {
-            print("Conversion failed: \(error?.localizedDescription ?? "Unknown error")")
+            GxLog.e("Conversion failed: \(error?.localizedDescription ?? "Unknown error")")
             return nil
         }
 
@@ -106,7 +106,7 @@ public extension AVAudioPCMBuffer {
 
         // Check if the conversion is supported
         guard format.commonFormat == .pcmFormatInt16, commonFormat == .pcmFormatFloat32 else {
-            print("Unsupported conversion: only Int16 to Float32 is supported")
+            GxLog.e("Unsupported conversion: only Int16 to Float32 is supported")
             return nil
         }
 
@@ -116,7 +116,7 @@ public extension AVAudioPCMBuffer {
                                                channels: format.channelCount,
                                                interleaved: false)
         else {
-            print("Failed to create output audio format")
+            GxLog.e("Failed to create output audio format")
             return nil
         }
 
@@ -124,7 +124,7 @@ public extension AVAudioPCMBuffer {
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat,
                                                   frameCapacity: frameCapacity)
         else {
-            print("Failed to create output PCM buffer")
+            GxLog.e("Failed to create output PCM buffer")
             return nil
         }
 
@@ -135,13 +135,13 @@ public extension AVAudioPCMBuffer {
 
         // Ensure the source buffer has Int16 data
         guard let int16Data = int16ChannelData else {
-            print("Source buffer doesn't contain Int16 data")
+            GxLog.e("Source buffer doesn't contain Int16 data")
             return nil
         }
 
         // Ensure the output buffer has Float32 data
         guard let floatData = outputBuffer.floatChannelData else {
-            print("Failed to get float channel data from output buffer")
+            GxLog.e("Failed to get float channel data from output buffer")
             return nil
         }
 

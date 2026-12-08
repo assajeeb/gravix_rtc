@@ -316,6 +316,79 @@ The full contract is in the `GravixVideoEffect` API docs. The old
 `beauty:` / `GravixBeautyFilter` / `DefaultGravixBeautyFilter` still work and are
 deprecated (removal no earlier than 2027-09).
 
+## Network ping, diagnostics and log level
+
+0.14.0. All three work with no server address in your app.
+
+### Network ping
+
+`GravixRoomService.ping` is a `ValueListenable<int?>`: the round trip of the live
+media path in ms (`null` before the first measurement). It measures every 2 s,
+and only while something listens to it and the room is connected.
+
+```dart
+GravixPingChip(ping: roomService.ping) // "42 ms", green / yellow / red
+```
+
+`GravixPingChip` takes `ping` and optional `thresholds` (`GravixPingThresholds`,
+good below 100 ms, fair below 250 ms), `goodColor`, `fairColor`, `poorColor`,
+`unknownColor`, `textStyle`, `decoration`, `padding`, `placeholder` (default
+`'-- ms'`) and `builder` to draw your own chip.
+
+### Diagnostics
+
+`GravixRoomService.diagnostics` is a `ValueListenable` of a snapshot of what the
+call really does. It samples every 2 s while listened to and connected.
+`sample()` takes one on demand, `reportError(message)` adds an app-side error
+(redacted), and `toJsonString()` returns the last snapshot as JSON for a bug report.
+
+```dart
+GravixDiagnosticsOverlay(
+  diagnostics: roomService.diagnostics,
+  maxHeight: 260,
+  enabledInRelease: false, // default: renders nothing in a release build
+)
+```
+
+A snapshot holds the round trip, transport and uplink estimate; the camera and
+beauty fps; for each sent layer size, fps, kbps, hardware or software encoder,
+loss, NACK, PLI and quality-limit reason; for each received video fps, loss,
+freezes and dropped frames; for received audio loss, concealed share and jitter;
+the recent errors; and plain-language warnings. Received video warns when it
+froze since the last check or when 10% or more of its frames were dropped before
+display. No server address, IP or host name is included, and errors are redacted.
+
+### SDK log level
+
+```dart
+GravixLog.level = GravixLogLevel.debug; // once, at app start
+// or
+GravixRoomService(logLevel: GravixLogLevel.debug)
+```
+
+Levels: `off`, `error`, `warn`, `info`, `debug`. The default is `off` in a release
+build (the SDK writes nothing to the device log) and `info` in debug and profile
+builds.
+
+The native Android and iOS logs follow the same level and stay off until Dart sets it
+(so native lines before Dart's first log check are dropped, even in debug). The only
+line that is not gated is the opt-in join-timeline log (`logJoinTimelines`).
+
+### Camera guard
+
+While a camera effect (for example `GravixBeautyEffect`) owns the camera, a second
+camera open makes Android evict it and the live video stops for about a second. So
+camera opens through the SDK are refused with `GravixCameraGuardException` and added
+to `diagnostics` errors; use `GravixRoomService.setCameraEnabled` / `switchCamera`
+instead. `GravixCameraGuard.enabled = false` turns the guard off.
+
+An app that calls flutter_webrtc's `getUserMedia` itself cannot be intercepted, so it
+should check before opening a camera:
+
+```dart
+if (GravixCameraGuard.effectCameraOpen) return; // or GravixCameraGuard.blocks(constraints)
+```
+
 ## Architecture
 
 ```
@@ -371,6 +444,9 @@ final ok = await GravixAudioRouting.setAudioOutput(GravixAudioOutput.earpiece);
   route changes); an explicit earpiece switches to `voiceChat` and the
   receiver. iOS cannot force the receiver over a wired headset, so that
   request returns false.
+
+A 3.5 mm headset plugged in mid-call stays the output on Android, including API 31+
+(0.14.0; no app change).
 
 #### One API for the speaker and the routes (0.4.15)
 
@@ -636,6 +712,21 @@ await WebRTC.initialize(options: {...yourOptions, ...gravixUseAudioScenario(Grav
 Trade-offs (as on Agora ChatRoom): call volume, voice-band capture, other apps cannot record
 while the microphone runs, screen recordings do not capture the room. Latched at the first
 initialize; Android only.
+
+### Screen recording with room audio (Android)
+
+By default, screen recordings on Android do not capture the room audio. To allow it, pass
+`recordableAudio: true` (opt-in, default `false`):
+
+```dart
+final service = GravixRoomService(recordableAudio: true /* ...your other options */);
+```
+
+Listeners (microphone off) hear the room as media, so recorders with internal audio capture it.
+Audio heard while on a seat (microphone live) is not captured, because that uses the voice-call
+profile for echo cancellation. Each switch has a short playout gap and moves the volume keys
+between call volume and media volume. Room music is not switched to media while it plays.
+Do not set `android:allowAudioPlaybackCapture="false"` in your manifest. iOS is unchanged.
 
 ### Background audio (iOS)
 

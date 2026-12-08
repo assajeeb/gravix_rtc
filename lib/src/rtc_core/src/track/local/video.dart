@@ -27,6 +27,7 @@ import '../../options.dart';
 import '../../proto/gravixcloud_models.pb.dart' as lk_models;
 import '../../proto/gravixcloud_rtc.pb.dart' as lk_rtc;
 import '../../stats/stats.dart';
+import '../../support/gravix_camera_guard.dart';
 import '../../support/platform.dart';
 import '../../types/other.dart';
 import '../../utils.dart' show isSVCCodec;
@@ -234,6 +235,10 @@ class LocalVideoTrack extends LocalTrack with VideoTrack {
 extension LocalVideoTrackExt on LocalVideoTrack {
   // Calls restartTrack under the hood
   Future<void> setCameraPosition(CameraPosition position) async {
+    // GRAVIX (camera guard): the effect owns this camera (GravixRoomService.switchCamera flips it)
+    if (gravixEffectCamera) {
+      throw GravixCameraGuardException('setCameraPosition on the effect camera track');
+    }
     final options = currentOptions;
     if (options is! CameraCaptureOptions) {
       logger.warning('Not a camera track');
@@ -251,6 +256,10 @@ extension LocalVideoTrackExt on LocalVideoTrack {
   }
 
   Future<void> switchCamera(String deviceId, {bool fastSwitch = false}) async {
+    // GRAVIX (camera guard): the effect owns this camera (GravixRoomService.switchCamera flips it)
+    if (gravixEffectCamera) {
+      throw GravixCameraGuardException('switchCamera on the effect camera track');
+    }
     final options = currentOptions;
     if (options is! CameraCaptureOptions) {
       logger.warning('Not a camera track');

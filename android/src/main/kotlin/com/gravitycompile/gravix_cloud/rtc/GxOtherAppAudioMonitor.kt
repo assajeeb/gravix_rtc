@@ -12,7 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 
 /**
  * Watches other apps' playback during a room (owner report 2026-10-10: YouTube
@@ -68,7 +68,7 @@ internal class GxOtherAppAudioMonitor(
       try {
         audioManager.registerAudioPlaybackCallback(callback as AudioManager.AudioPlaybackCallback, worker)
       } catch (t: Throwable) {
-        Log.w(TAG, "playback callback registration failed", t)
+        GxLog.w(TAG, "playback callback registration failed", t)
       }
       evaluate(null)
     }
@@ -94,7 +94,7 @@ internal class GxOtherAppAudioMonitor(
         audioManager.unregisterAudioPlaybackCallback(callback as AudioManager.AudioPlaybackCallback)
       }
     } catch (t: Throwable) {
-      Log.w(TAG, "playback callback unregistration failed", t)
+      GxLog.w(TAG, "playback callback unregistration failed", t)
     }
     debouncer.reset()
     if (playing) {
@@ -126,12 +126,14 @@ internal class GxOtherAppAudioMonitor(
     debouncer.nextCheckAt()?.let { worker.postAtTime(recheck, it + 1) }
     if (foreign != lastPlayers) {
       lastPlayers = foreign
-      Log.i(TAG, "players=${players.size} foreign=$foreign own=${own.size} " +
-        players.joinToString(prefix = "[", postfix = "]") { "u${it.usage}/c${it.contentType}/spk=${it.onSpeaker}" })
+      GxLog.i(TAG) {
+        "players=${players.size} foreign=$foreign own=${own.size} " +
+          players.joinToString(prefix = "[", postfix = "]") { "u${it.usage}/c${it.contentType}/spk=${it.onSpeaker}" }
+      }
     }
     if (state != before) {
       playing = state
-      Log.i(TAG, "other app audio ${if (state) "PLAYING" else "STOPPED"} (foreign players=$foreign)")
+      GxLog.i(TAG, "other app audio ${if (state) "PLAYING" else "STOPPED"} (foreign players=$foreign)")
       val event = mapOf<String, Any?>("playing" to state, "players" to foreign)
       main.post {
         onChange(state)

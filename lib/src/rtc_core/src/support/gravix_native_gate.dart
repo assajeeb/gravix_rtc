@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import '../../../gravix_log.dart';
 
 // GRAVIX (0.7.1, field crash 2026-10-27): keeps local track creation and
 // setRemoteDescription apart.
@@ -44,7 +45,7 @@ abstract final class GravixNativeGate {
 
   /// Where the one-line step logs go (default debugPrint).
   static void Function(String line) log = _debugPrint;
-  static void _debugPrint(String line) => debugPrint(line);
+  static void _debugPrint(String line) => gravixDebugPrint(line);
 
   static int _remoteInFlight = 0;
   static Completer<void>? _remoteIdle;

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'gravix_music_channel.dart';
+import '../gravix_log.dart';
 
 /// Snapshot of the native music mixer's state.
 class MusicState {
@@ -72,7 +73,7 @@ class MusicState {
 /// ```dart
 /// final music = GravixMusicController();
 /// await music.start(path: file.path, gain: 0.6, monitor: true);
-/// music.onCompleted.listen((_) => debugPrint('track finished'));
+/// music.onCompleted.listen((_) => gravixDebugPrint('track finished'));
 /// ```
 class GravixMusicController {
   GravixMusicController({MethodChannel? channel}) : _channel = channel ?? const MethodChannel(kGravixMusicChannel) {
@@ -167,7 +168,7 @@ class GravixMusicController {
       return await _channel.invokeMethod<T>(method, args);
     } on MissingPluginException {
       if (kDebugMode) {
-        debugPrint(
+        gravixDebugPrint(
           '$kGravixMusicChannel unavailable — the gravix_rtc native plugin '
           'is not registered on this platform (music mixing runs on Android and iOS)',
         );
@@ -175,7 +176,7 @@ class GravixMusicController {
       return null;
     } on PlatformException catch (e) {
       if (kDebugMode) {
-        debugPrint('$kGravixMusicChannel $method failed: ${e.message}');
+        gravixDebugPrint('$kGravixMusicChannel $method failed: ${e.message}');
       }
       rethrow;
     }

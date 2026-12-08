@@ -14,6 +14,7 @@ import '../rtc_core/src/track/local/mic_republish.dart';
 import '../rtc_core/src/track/local/music_voice_mute.dart';
 import 'gravix_music_channel.dart';
 import 'gravix_music_sync.dart';
+import '../gravix_log.dart';
 
 export 'gravix_music_sync.dart' show GravixRemoteMusicPosition, kGravixMusicSyncTopic;
 
@@ -717,9 +718,9 @@ class GravixRoomMusic {
         if (_capturedForMusic && voiceOnly) {
           final now = _room?.localParticipant?.getTrackPublicationBySource(TrackSource.microphone);
           if (now != null && identical(now.track, st)) _sendMute(now.sid, false);
-          debugPrint('room music: started while muted; voice stays muted, music goes out');
+          gravixDebugPrint('room music: started while muted; voice stays muted, music goes out');
         } else if (_capturedForMusic) {
-          debugPrint('room music: started while muted; held until the unmute (continueWhileMicReleased: false)');
+          gravixDebugPrint('room music: started while muted; held until the unmute (continueWhileMicReleased: false)');
         }
       }
       final installed = await _invoke<bool>('install') ?? false;
@@ -755,7 +756,7 @@ class GravixRoomMusic {
       if (_capturedForMusic && voiceOnly && held != null && held.muted && held.voiceOnlyMuted) {
         // the mixer runs now (the clock of the released path): the hardware recorder closes
         if (!await GravixEngineMicMute.releaseRecorder()) {
-          debugPrint('room music: started while muted; the recorder release was refused (mic open, voice zeroed)');
+          gravixDebugPrint('room music: started while muted; the recorder release was refused (mic open, voice zeroed)');
         }
       }
     } on GravixMusicException catch (e) {
@@ -849,19 +850,19 @@ class GravixRoomMusic {
       _voicePredicate = p;
       GravixMusicVoiceMute.predicate = p;
       GravixMusicVoiceMute.releasedMic = releasedMic;
-      debugPrint(
+      gravixDebugPrint(
         'room music: voice-only mute armed (a mic mute keeps the music${keepsCapture ? '' : ', recorder released'})',
       );
       // (a mic already muted with its capture released stays as it is: music start while muted)
       if (keepsCapture && track.muted && await track.enterMusicVoiceMute()) {
-        debugPrint('room music: mic was muted; voice stays muted, music goes out');
+        gravixDebugPrint('room music: mic was muted; voice stays muted, music goes out');
         _sendMute(pub.sid, false);
       }
     }
     // singer mode holds the microphone's processing, DTX and bitrate (its
     // profile is the music one and more): the session leaves them alone
     if (gravixMicProfileHeld?.call() ?? false) {
-      debugPrint('room music: singer mode holds the microphone profile; processing/DTX/bitrate left as they are');
+      gravixDebugPrint('room music: singer mode holds the microphone profile; processing/DTX/bitrate left as they are');
       return;
     }
     if (options.relaxVoiceProcessing) await _relaxProcessing(track);
@@ -958,7 +959,7 @@ class GravixRoomMusic {
           }
         }
       } catch (e) {
-        debugPrint('room music: bitrate not retaken: $e');
+        gravixDebugPrint('room music: bitrate not retaken: $e');
       }
     }
     if (options.disableDtxWhileMusic) {
@@ -994,7 +995,7 @@ class GravixRoomMusic {
     // leave. The leave unpublishes and stops the microphone itself.
     final room = _room;
     if (!roomGone && (room == null || !room.gravixCanRepublish)) {
-      debugPrint('room music: ended while the room is leaving; the mixer stops, the microphone is left to the leave');
+      gravixDebugPrint('room music: ended while the room is leaving; the mixer stops, the microphone is left to the leave');
       roomGone = true;
     }
     if (roomGone) {
@@ -1008,7 +1009,7 @@ class GravixRoomMusic {
     await _restoreBitrate(track);
     if (await track.leaveMusicVoiceMute()) {
       if (pub != null && identical(pub.track, track)) _sendMute(pub.sid, true);
-      debugPrint('room music: ended while muted -> a normal mute now');
+      gravixDebugPrint('room music: ended while muted -> a normal mute now');
     }
     if (processingBefore != null) await _setProcessing(track, processingBefore);
     await track.gravixEndMusicCapture();
@@ -1045,7 +1046,7 @@ class GravixRoomMusic {
       await track.setAudioProcessingOptions(o);
       return true;
     } catch (e) {
-      debugPrint('room music: voice processing not changed: $e');
+      gravixDebugPrint('room music: voice processing not changed: $e');
       return false;
     }
   }
@@ -1054,7 +1055,7 @@ class GravixRoomMusic {
     try {
       _room?.engine.signalClient.sendMuteTrack(sid, muted);
     } catch (e) {
-      debugPrint('room music: mute signal failed: $e');
+      gravixDebugPrint('room music: mute signal failed: $e');
     }
   }
 
@@ -1081,7 +1082,7 @@ class GravixRoomMusic {
       // a leave must not leave a track or a capture behind
       stillWanted: () => identical(_room, room) && room.gravixCanRepublish,
     );
-    debugPrint('room music: microphone republished=${fresh != null} dtx=${ok ? dtx : base.dtx}');
+    gravixDebugPrint('room music: microphone republished=${fresh != null} dtx=${ok ? dtx : base.dtx}');
     return (fresh, ok);
   }
 
@@ -1105,7 +1106,7 @@ class GravixRoomMusic {
         enc.first.maxBitrate = before; // the cache must match the native side
       }
     } catch (e) {
-      debugPrint('room music: bitrate not applied: $e');
+      gravixDebugPrint('room music: bitrate not applied: $e');
     }
   }
 
@@ -1126,7 +1127,7 @@ class GravixRoomMusic {
       enc.first.maxBitrate = before ?? MicUplinkPause.opusMaxBitrate;
       if (!await sender.setParameters(params)) enc.first.maxBitrate = options.musicMaxBitrate;
     } catch (e) {
-      debugPrint('room music: bitrate not restored: $e');
+      gravixDebugPrint('room music: bitrate not restored: $e');
     }
   }
 
@@ -1142,7 +1143,7 @@ class GravixRoomMusic {
     try {
       await _channel.invokeMethod<void>('stop');
     } catch (e) {
-      debugPrint('room music: native stop failed: $e');
+      gravixDebugPrint('room music: native stop failed: $e');
     }
   }
 

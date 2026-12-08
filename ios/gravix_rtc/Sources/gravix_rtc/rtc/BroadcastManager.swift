@@ -51,7 +51,7 @@ final class BroadcastManager {
         view.showsMicrophoneButton = false
 
         guard let button = view.subviews.compactMap({ $0 as? UIButton }).first else {
-            print("[Gravix] Unable to find button in RPSystemBroadcastPickerView")
+            GxLog.e("[Gravix] Unable to find button in RPSystemBroadcastPickerView")
             return
         }
         button.sendActions(for: .touchUpInside)

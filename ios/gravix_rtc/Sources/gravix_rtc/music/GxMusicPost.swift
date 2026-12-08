@@ -109,7 +109,7 @@ final class GxMusicPost {
             refreshDelayLocked()
             startTimerLocked()
             fillLocked()
-            NSLog("[GravixMusic] step=post_start rate=\(rate) loop=\(loop) monitor=\(monitor) file=\(Int(f.processingFormat.sampleRate))Hz/\(f.processingFormat.channelCount)ch")
+            GxLog.i("[GravixMusic] step=post_start rate=\(rate) loop=\(loop) monitor=\(monitor) file=\(Int(f.processingFormat.sampleRate))Hz/\(f.processingFormat.channelCount)ch")
             return Int(Double(f.length) / f.processingFormat.sampleRate * 1000)
         }
     }
@@ -224,7 +224,7 @@ final class GxMusicPost {
         }
         if gxmp_drained(core) != 0, !completedFired {
             completedFired = true
-            NSLog("[GravixMusic] step=post_completed")
+            GxLog.i("[GravixMusic] step=post_completed")
             stopLocked(fade: false)
             let cb = onCompleted
             DispatchQueue.main.async { cb?() }
@@ -252,7 +252,7 @@ final class GxMusicPost {
         outBuffer = outBuf
         convRate = r
         if wasRunning {
-            NSLog("[GravixMusic] step=post_rate_change rate=\(r)")
+            GxLog.i("[GravixMusic] step=post_rate_change rate=\(r)")
             reseekLocked(to: resumeAt)
         } else {
             file.framePosition = baseFrame
@@ -292,7 +292,7 @@ final class GxMusicPost {
                 return inBuffer
             }
             if status == .error {
-                NSLog("[GravixMusic] step=post_decode_error \(error?.localizedDescription ?? "")")
+                GxLog.e("[GravixMusic] step=post_decode_error \(error?.localizedDescription ?? "")")
                 hitEnd = true
             }
             let n = Int(outBuffer.frameLength)
@@ -356,7 +356,7 @@ final class GxMusicPost {
         if d != lastDelay {
             lastDelay = d
             gxmp_set_delay(core, d)
-            NSLog("[GravixMusic] step=post_delay frames=\(d) rate=\(r)")
+            GxLog.i("[GravixMusic] step=post_delay frames=\(d) rate=\(r)")
         }
     }
 

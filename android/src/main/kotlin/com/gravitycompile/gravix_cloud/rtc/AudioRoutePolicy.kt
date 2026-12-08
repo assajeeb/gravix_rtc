@@ -134,4 +134,33 @@ internal object AudioRoutePolicy {
       else -> SPEAKER
     }
   }
+
+  /** AudioDeviceInfo types AudioSwitch maps to its one WiredHeadset: WIRED_HEADSET, WIRED_HEADPHONES, USB_HEADSET. */
+  private val AUDIOSWITCH_WIRED_TYPES = setOf(3, 4, 22)
+
+  /** Whether AudioSwitch counts this AudioDeviceInfo type as its WiredHeadset. */
+  /** Lower is preferred: a headset with a mic (3), then USB headset (22), then headphones (4). */
+  fun wiredPreference(type: Int): Int = when (type) {
+    3 -> 0
+    22 -> 1
+    4 -> 2
+    else -> 9
+  }
+
+    fun isAudioSwitchWired(type: Int): Boolean = type in AUDIOSWITCH_WIRED_TYPES
+
+  /** Whether any of these output types is one AudioSwitch counts as its WiredHeadset. */
+  fun anyAudioSwitchWired(outputTypes: Collection<Int>): Boolean = outputTypes.any(::isAudioSwitchWired)
+
+  /**
+   * 0.13.2 (client report 2026-12-08, Redmi Note 11): a 3.5 mm headset plugged
+   * in during a call is first reported as WIRED_HEADPHONES; once the mic is
+   * detected a WIRED_HEADSET is added and the headphones entry is REMOVED.
+   * AudioSwitch keeps one WiredHeadset for all of these, so that removal drops
+   * it and routing falls back to the speaker while the headset is still in.
+   * True when a wired output was removed but another wired output is still
+   * connected: AudioSwitch must keep (or be told about) the headset.
+   */
+  fun wiredStillConnectedAfterRemoval(removedTypes: Collection<Int>, connectedOutputTypes: Collection<Int>): Boolean =
+    removedTypes.any(::isAudioSwitchWired) && anyAudioSwitchWired(connectedOutputTypes)
 }

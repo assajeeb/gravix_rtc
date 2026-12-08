@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../rtc_core/gravix_client.dart' show AudioManager, AudioSessionManagementMode, AudioSessionOptions;
 import '../rtc_core/src/support/native.dart' show Native;
+import '../gravix_log.dart';
 
 /// Android `AudioManager.MODE_*`, as a plain enum.
 ///
@@ -237,7 +238,7 @@ class GravixNativeAudioPlatform implements GravixAudioPlatform {
       }
       return GravixAudioDeviceSnapshot(hasBluetoothSco: sco, hasBluetoothA2dp: a2dp, hasExternalOutput: external);
     } catch (e) {
-      debugPrint('device enumeration failed: $e');
+      gravixDebugPrint('device enumeration failed: $e');
       return const GravixAudioDeviceSnapshot();
     }
   }
@@ -265,13 +266,13 @@ class GravixNativeAudioPlatform implements GravixAudioPlatform {
         await AudioManager.instance.setSpeakerOutputPreferred(speaker, force: speaker);
         final result = await Native.setAppleAudioOutput(speaker: speaker);
         if (!result.applied && !result.deferred) {
-          debugPrint('setDirectAudioOutput($output) declined: $result');
+          gravixDebugPrint('setDirectAudioOutput($output) declined: $result');
         }
         // Deferred = no call session yet; the cached policy applies it when the
         // engine starts, so the selection holds (not a "leave it alone").
         return result.applied || result.deferred;
       } catch (e) {
-        debugPrint('setDirectAudioOutput($output) failed: $e');
+        gravixDebugPrint('setDirectAudioOutput($output) failed: $e');
         return false;
       }
     }
@@ -292,7 +293,7 @@ class GravixNativeAudioPlatform implements GravixAudioPlatform {
       // API 31+ but the handset has no such output (a tablet with no
       // earpiece). Not an error, and not something a legacy fallback fixes.
       if (available.isNotEmpty) {
-        debugPrint('setDirectAudioOutput($output): no ${wanted.name} among ${available.map((d) => d.type.name)}');
+        gravixDebugPrint('setDirectAudioOutput($output): no ${wanted.name} among ${available.map((d) => d.type.name)}');
         return false;
       }
     } catch (_) {
@@ -309,7 +310,7 @@ class GravixNativeAudioPlatform implements GravixAudioPlatform {
       await _audio.setSpeakerphoneOn(output == GravixAudioOutput.speaker);
       return true;
     } catch (e) {
-      debugPrint('setDirectAudioOutput($output) failed: $e');
+      gravixDebugPrint('setDirectAudioOutput($output) failed: $e');
       return false;
     }
   }

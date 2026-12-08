@@ -244,6 +244,26 @@ class Native {
     }
   }
 
+  /// GRAVIX 0.14.0 (recordable room audio): the room playout as media
+  /// ([media] true: listener) or voice communication (seat), with the session
+  /// [configuration] of that profile. Null when the native side failed.
+  @internal
+  static Future<Map<String, Object?>?> setAndroidPlayoutProfile({
+    required bool media,
+    required Map<String, dynamic> configuration,
+  }) async {
+    try {
+      final reply = await channel.invokeMethod<dynamic>('setAndroidPlayoutProfile', <String, dynamic>{
+        'media': media,
+        'configuration': configuration,
+      });
+      return reply is Map ? reply.map((k, v) => MapEntry(k.toString(), v)) : null;
+    } catch (error) {
+      logger.warning('setAndroidPlayoutProfile did throw $error');
+      return null;
+    }
+  }
+
   /// Deactivate GravixRtc's Android audio session (release focus, restore mode).
   @internal
   static Future<void> stopAndroidAudioSession() async {

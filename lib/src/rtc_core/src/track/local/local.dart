@@ -30,6 +30,7 @@ import '../../extensions.dart';
 import '../../internal/events.dart';
 import '../../logger.dart';
 import '../../participant/remote.dart';
+import '../../support/gravix_camera_guard.dart';
 import '../../support/native.dart';
 import '../../support/platform.dart';
 import '../../types/other.dart';
@@ -183,6 +184,19 @@ abstract class LocalTrack extends Track {
   @internal
   bool gravixClosedByLeave = false;
 
+  /// GRAVIX (camera guard): a camera effect (`GravixCameraEffect`) opened this
+  /// track and owns its camera. [restartTrack] (and `setCameraPosition` /
+  /// `switchCamera`) do nothing on it: they would stop it and open a plain
+  /// camera, which takes the camera away from the effect (the guard refuses
+  /// that open anyway). `GravixRoomService.switchCamera` flips the effect.
+  @internal
+  bool gravixEffectCamera = false;
+
+  /// GRAVIX (camera guard): called when this effect track's publication is lost without a call of
+  /// the service's (the track ended, the server unpublished it), before it is removed.
+  @internal
+  void Function()? gravixOnEffectLost;
+
   /// GRAVIX (0.8.4): this track's mute needs its capture to stay open.
   @internal
   bool get gravixMuteKeepsCapture => false;
@@ -206,7 +220,9 @@ abstract class LocalTrack extends Track {
     logger.fine('LocalTrack.mute() muted: $muted');
     if (muted) return false; // already muted
     await disable();
-    if (!skipStopForTrackMute() && stopOnMute) {
+    // GRAVIX (camera guard): the effect's track is never stopped by a mute (a server remote mute
+    // included): its restart is a no-op, so a stopped one would stay dark after the unmute
+    if (!skipStopForTrackMute() && stopOnMute && !gravixEffectCamera) {
       await stop();
     }
     updateMuted(true, shouldSendSignal: true);
@@ -308,6 +324,8 @@ abstract class LocalTrack extends Track {
       );
     } else {
       // options is CameraVideoTrackOptions
+      // GRAVIX (camera guard): no second camera while an effect camera is live
+      GravixCameraGuard.check(constraints['video'], what: 'getUserMedia');
       stream = await GravixNativeGate.localTrack(
         () => rtc.navigator.mediaDevices.getUserMedia(constraints),
         what: 'getUserMedia',
@@ -339,7 +357,15 @@ abstract class LocalTrack extends Track {
   /// Restarts the track with new options. This is useful when switching between
   /// front and back cameras.
   Future<void> restartTrack([LocalTrackOptions? options]) async {
+    // GRAVIX (camera guard): the effect owns this camera; a restart would stop it and open a plain one
+    if (gravixEffectCamera) {
+      logger.info('restartTrack on the effect camera track ignored (use GravixRoomService.switchCamera)');
+      return;
+    }
     if (sender == null) throw TrackCreateException('could not restart track');
+    // GRAVIX (camera guard): refused before the stop, so the running camera is not left dark
+    final want = options ?? currentOptions;
+    if (want is CameraCaptureOptions) GravixCameraGuard.check(true, what: 'restartTrack');
     if (options != null && currentOptions.runtimeType != options.runtimeType) {
       throw Exception('options must be a ${currentOptions.runtimeType}');
     }

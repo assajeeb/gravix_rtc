@@ -74,6 +74,7 @@ export 'src/publication/local.dart';
 export 'src/publication/remote.dart';
 export 'src/publication/track_publication.dart';
 export 'src/support/platform.dart' hide debugLkPlatformOverride;
+export 'src/support/gravix_camera_guard.dart' show GravixCameraGuard, GravixCameraGuardException;
 export 'src/audio/audio_processing_state.dart';
 export 'src/track/audio_visualizer.dart';
 export 'src/track/local/audio.dart' hide gravixExplicitRecordingDebugPlatform, gravixReleaseExplicitRecording;

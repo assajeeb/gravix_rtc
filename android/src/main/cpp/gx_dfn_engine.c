@@ -22,7 +22,11 @@
 #include "onnxruntime_c_api.h"
 
 #define TAG "GravixNS"
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+/* GxLog.level (off 0, error 1, warn 2, info 3, debug 4), pushed from Kotlin
+ * through GxNsStudio.nativeSetLogLevel; off until then, so a release app's
+ * logcat gets nothing from this library. */
+static volatile int g_log_level = 0;
+#define LOGW(...) do { if (g_log_level >= 2) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__); } while (0)
 #define MAXT 24
 #define NFFT 960
 #define NBIN 481
@@ -149,7 +153,7 @@ static gxdfn *dfn_create(const void *model, size_t bytes, int latency) {
   e->api = ort();
   if (!e->api) { free(e); return NULL; }
   e->frame_in = e->cos_in = e->sin_in = -1;
-  if (!ok(e, e->api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "gxns", &e->env), "env")) goto fail;
+  if (!ok(e, e->api->CreateEnv(g_log_level >= 2 ? ORT_LOGGING_LEVEL_WARNING : ORT_LOGGING_LEVEL_FATAL, "gxns", &e->env), "env")) goto fail;
   if (!ok(e, e->api->CreateSessionOptions(&so), "options")) goto fail;
   drop(e->api, e->api->SetIntraOpNumThreads(so, 1));
   drop(e->api, e->api->SetInterOpNumThreads(so, 1));
@@ -240,6 +244,11 @@ fail:
 
 /* ---------------- JNI (com.gravitycompile.gravix_cloud.rtc.GxNsStudio) ---------------- */
 #define JNI_FN(name) Java_com_gravitycompile_gravix_1cloud_rtc_GxNsStudio_##name
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetLogLevel)(JNIEnv *env, jclass cls, jint level) {
+  (void)env; (void)cls;
+  g_log_level = level;
+}
 
 /* model: direct ByteBuffer with the .ort bytes. Returns the gx_ns_external_engine* or 0. */
 JNIEXPORT jlong JNICALL JNI_FN(nativeCreate)(JNIEnv *env, jclass cls, jobject model, jint latency) {

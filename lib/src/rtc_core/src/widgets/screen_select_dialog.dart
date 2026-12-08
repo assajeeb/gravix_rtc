@@ -16,11 +16,11 @@
 import 'dart:async';
 import 'dart:typed_data' show Uint8List;
 
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
+import '../../../gravix_log.dart';
 
 class ThumbnailWidget extends StatefulWidget {
   const ThumbnailWidget({Key? key, required this.source, required this.selected, required this.onTap})
@@ -76,9 +76,7 @@ class ThumbnailWidgetState extends State<ThumbnailWidget> {
             decoration: widget.selected ? BoxDecoration(border: Border.all(width: 2, color: Colors.blueAccent)) : null,
             child: InkWell(
               onTap: () {
-                if (kDebugMode) {
-                  print('Selected source id => ${widget.source.id}');
-                }
+                gravixDebugPrint('Selected source id => ${widget.source.id}', at: GravixLogLevel.debug);
                 widget.onTap(widget.source);
               },
               child: _thumbnail != null
@@ -201,9 +199,7 @@ class ScreenSelectDialog extends Dialog {
       // starting the refresh timer now would leak it.
       if (_disposed) return;
       for (var element in sources) {
-        if (kDebugMode) {
-          print('name: ${element.name}, id: ${element.id}, type: ${element.type}');
-        }
+        gravixDebugPrint('name: ${element.name}, id: ${element.id}, type: ${element.type}', at: GravixLogLevel.debug);
       }
       _timer?.cancel();
       _timer = Timer.periodic(const Duration(seconds: 3), (timer) {
@@ -216,9 +212,7 @@ class ScreenSelectDialog extends Dialog {
       _stateSetter?.call(() {});
       return;
     } catch (e) {
-      if (kDebugMode) {
-        print(e.toString());
-      }
+      gravixDebugPrint(e.toString(), at: GravixLogLevel.warn);
     }
   }
 

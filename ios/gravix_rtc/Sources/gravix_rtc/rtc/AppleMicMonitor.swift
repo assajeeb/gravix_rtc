@@ -63,10 +63,10 @@ extension GravixClientPlugin {
             {
                 return
             }
-            print("[Gravix] audio session interruption began")
+            GxLog.i("[Gravix] audio session interruption began")
             channel?.invokeMethod("onMicSignals", arguments: ["sessionInterrupted": true])
         case .ended:
-            print("[Gravix] audio session interruption ended")
+            GxLog.i("[Gravix] audio session interruption ended")
             channel?.invokeMethod("onMicSignals", arguments: ["sessionInterrupted": false])
             if micMonitorRecover { scheduleSessionReactivation(reason: "interruptionEnded") }
         @unknown default:
@@ -88,9 +88,9 @@ extension GravixClientPlugin {
             defer { session.unlockForConfiguration() }
             do {
                 try session.setActive(true)
-                print("[Gravix] audio session re-activated (\(reason))")
+                GxLog.i("[Gravix] audio session re-activated (\(reason))")
             } catch {
-                print("[Gravix] audio session re-activation failed (\(reason)): \(error)")
+                GxLog.e("[Gravix] audio session re-activation failed (\(reason)): \(error)")
             }
         }
     }

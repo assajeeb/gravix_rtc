@@ -11,7 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 
 /**
  * Foreground service that keeps a MediaProjection (screen share) legal.
@@ -47,7 +47,7 @@ class ScreenCaptureService : Service() {
     } catch (t: Throwable) {
       // SecurityException on API 34 when consent was not obtained first, or
       // ForegroundServiceStartNotAllowedException from the background.
-      Log.e(TAG, "startForeground failed", t)
+      GxLog.e(TAG, "startForeground failed", t)
       error = "${t.javaClass.simpleName}: ${t.message}"
       stopSelf()
     }
@@ -136,7 +136,7 @@ class ScreenCaptureService : Service() {
           context.startService(intent)
         }
       } catch (t: Throwable) {
-        Log.e(TAG, "startForegroundService failed", t)
+        GxLog.e(TAG, "startForegroundService failed", t)
         pending = null
         onResult("${t.javaClass.simpleName}: ${t.message}")
       }

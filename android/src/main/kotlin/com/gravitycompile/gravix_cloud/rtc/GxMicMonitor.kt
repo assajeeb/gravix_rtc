@@ -9,7 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import java.util.concurrent.Executor
 
 /**
@@ -93,7 +93,7 @@ internal class GxMicMonitor(
             audioManager.addOnModeChangedListener(workerExecutor, modeListener as AudioManager.OnModeChangedListener)
           }
         } catch (t: Throwable) {
-          Log.w(TAG, "mic monitor registration failed", t)
+          GxLog.w(TAG, "mic monitor registration failed", t)
         }
       }
       last = null
@@ -126,7 +126,7 @@ internal class GxMicMonitor(
         audioManager.removeOnModeChangedListener(modeListener as AudioManager.OnModeChangedListener)
       }
     } catch (t: Throwable) {
-      Log.w(TAG, "mic monitor unregistration failed", t)
+      GxLog.w(TAG, "mic monitor unregistration failed", t)
     }
   }
 
@@ -142,7 +142,7 @@ internal class GxMicMonitor(
     val snap = snapshot()
     if (snap == last) return
     last = snap
-    Log.i(TAG, "mic signals $snap")
+    GxLog.i(TAG) { "mic signals $snap" }
     main.post { emit(snap) }
   }
 

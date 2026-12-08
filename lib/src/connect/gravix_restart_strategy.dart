@@ -8,6 +8,7 @@ import 'gravix_region_join_wait.dart' show gravixRacePinnedUrl;
 import 'gravix_region_media.dart' show GravixRegionLog, GravixRoomMedia, gravixRegionAllowsMedia;
 import 'gravix_region_prober.dart';
 import 'gravix_region_report.dart';
+import '../gravix_log.dart';
 
 /// Re-probes the regions on a FULL reconnect (`regionReprobeOnRestart`).
 ///
@@ -73,7 +74,7 @@ class GravixProbeRestartStrategy implements GravixRestartRegionStrategy {
         pinnedUrl: pinnedUrl,
       ),
     );
-    debugPrint('🌍 full reconnect re-probed: ${winner ?? 'no responder, keeping the current url'}');
+    gravixDebugPrint('🌍 full reconnect re-probed: ${winner ?? 'no responder, keeping the current url'}');
     // No responder: keep the engine's current url rather than guess.
     return winner;
   }

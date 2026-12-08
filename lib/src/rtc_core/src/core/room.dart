@@ -49,6 +49,7 @@ import '../rpc/rpc_client_manager.dart';
 import '../rpc/rpc_server_manager.dart';
 import '../stats/stats.dart';
 import '../support/disposable.dart';
+import '../support/gravix_camera_guard.dart';
 import '../support/http_client.dart';
 import '../support/platform.dart';
 import '../support/region_url_provider.dart';
@@ -3439,6 +3440,10 @@ extension RoomHardwareManagementMethods on Room {
   /// Set video input device.
   Future<void> setVideoInputDevice(MediaDevice device) async {
     final track = localParticipant?.videoTrackPublications.firstOrNull?.track;
+    // GRAVIX (camera guard): a camera effect owns this camera; no device change is made or recorded
+    if (track != null && track.gravixEffectCamera) {
+      throw GravixCameraGuardException('setVideoInputDevice on the effect camera track');
+    }
 
     final currentDeviceId = engine.roomOptions.defaultCameraCaptureOptions.deviceId;
 

@@ -16,7 +16,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 
 /**
  * Foreground service that keeps a room alive while the app is in the
@@ -76,7 +76,7 @@ class GravixCallService : Service() {
       // ForegroundServiceStartNotAllowedException / SecurityException: Android
       // requires startForeground() after startForegroundService(), so nothing
       // may stay half-started.
-      Log.e(TAG, "startForeground failed", t)
+      GxLog.e(TAG, "startForeground failed", t)
       error = "${t.javaClass.simpleName}: ${t.message}"
       stopSelf()
     }
@@ -101,7 +101,7 @@ class GravixCallService : Service() {
       return types
     } catch (e: SecurityException) {
       if (types == CallServiceTypes.MEDIA_PLAYBACK) throw e
-      Log.w(TAG, "types ${CallServiceTypes.names(types)} refused, falling back to mediaPlayback: ${e.message}")
+      GxLog.w(TAG, "types ${CallServiceTypes.names(types)} refused, falling back to mediaPlayback: ${e.message}")
       startForeground(NOTIFICATION_ID, notification, CallServiceTypes.MEDIA_PLAYBACK)
       return CallServiceTypes.MEDIA_PLAYBACK
     }
@@ -136,14 +136,14 @@ class GravixCallService : Service() {
     } catch (t: Throwable) {
       // API 34+: adding microphone/camera from the background is a
       // SecurityException; the service keeps its previous types.
-      Log.w(TAG, "type update to ${CallServiceTypes.names(wanted)} refused", t)
+      GxLog.w(TAG, "type update to ${CallServiceTypes.names(wanted)} refused", t)
       Outcome(currentTypes, "${t.javaClass.simpleName}: ${t.message}")
     }
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
     // Swiped away from Recents: the call ends with the task; no restart.
-    Log.i(TAG, "task removed, stopping")
+    GxLog.i(TAG, "task removed, stopping")
     stopEverything()
     super.onTaskRemoved(rootIntent)
   }
@@ -179,7 +179,7 @@ class GravixCallService : Service() {
         }
       }
     } catch (t: Throwable) {
-      Log.w(TAG, "wake lock unavailable", t)
+      GxLog.w(TAG, "wake lock unavailable", t)
     }
     try {
       if (wifiLock == null) {
@@ -196,7 +196,7 @@ class GravixCallService : Service() {
         }
       }
     } catch (t: Throwable) {
-      Log.w(TAG, "wifi lock unavailable", t)
+      GxLog.w(TAG, "wifi lock unavailable", t)
     }
   }
 
@@ -337,7 +337,7 @@ class GravixCallService : Service() {
         }
       } catch (t: Throwable) {
         // ForegroundServiceStartNotAllowedException: started from the background
-        Log.e(TAG, "startForegroundService failed", t)
+        GxLog.e(TAG, "startForegroundService failed", t)
         pending = null
         pendingConfig = null
         onResult(Outcome(0, "${t.javaClass.simpleName}: ${t.message}"))

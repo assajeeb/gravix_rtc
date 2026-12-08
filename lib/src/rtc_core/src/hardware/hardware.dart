@@ -23,6 +23,7 @@ import '../audio/audio_manager.dart';
 import '../audio/audio_session.dart';
 import '../logger.dart';
 import '../support/platform.dart';
+import '../support/gravix_camera_guard.dart';
 import '../support/gravix_native_gate.dart';
 
 class MediaDevice {
@@ -165,6 +166,8 @@ class Hardware {
         ];
       }
     }
+    // GRAVIX (camera guard): no second camera while an effect camera is live
+    GravixCameraGuard.check(true, what: 'Hardware.openCamera');
     selectedVideoInput = device;
     return GravixNativeGate.localTrack(
       () => rtc.navigator.mediaDevices.getUserMedia(<String, dynamic>{

@@ -27,7 +27,7 @@ import android.media.AudioRecord
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import androidx.annotation.NonNull
 
 import io.flutter.embedding.engine.FlutterEngine
@@ -109,7 +109,7 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
     try {
       if (::channel.isInitialized) channel.invokeMethod(method, arguments)
     } catch (t: Throwable) {
-      Log.w(TAG, "$method delivery failed", t)
+      GxLog.w(TAG, "$method delivery failed", t)
     }
   }
 
@@ -392,7 +392,7 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
           // that cannot open an AudioRecord yet (microphone held by another
           // app, vendor capture restrictions) — an audio processing failure
           // the requested options never caused.
-          Log.w(TAG, "Failed to prewarm local recording, continuing without it", error)
+          GxLog.w(TAG, "Failed to prewarm local recording, continuing without it", error)
           mainHandler.post {
             result.success(null)
           }
@@ -436,10 +436,10 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
         .apply { isAccessible = true }
         .invoke(input) as? Boolean
       // false (no AudioRecord now) is fine: the engine's InitRecording creates it
-      if (prepared != true) Log.w(TAG, "recorder not prepared; the engine opens it")
+      if (prepared != true) GxLog.w(TAG, "recorder not prepared; the engine opens it")
       true
     } catch (error: Throwable) {
-      Log.w(TAG, "recorder prepare without its thread failed; pre-warming as before", error)
+      GxLog.w(TAG, "recorder prepare without its thread failed; pre-warming as before", error)
       false
     }
 
@@ -473,7 +473,7 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
       if (!mute) MusicMixerEngine.captureMuted = false
       result.success(true)
     } catch (error: Throwable) {
-      Log.w(TAG, "setMicrophoneMute($mute) failed", error)
+      GxLog.w(TAG, "setMicrophoneMute($mute) failed", error)
       result.error("setMicrophoneMute", error.message, null)
     }
   }
@@ -497,7 +497,7 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
           if (released) MusicMicRelease.release(audioDeviceModule)
           else MusicMicRelease.restore(audioDeviceModule, waitOpen, timeoutMs)
         } catch (t: Throwable) {
-          Log.w(TAG, "setRecorderReleased($released) failed", t)
+          GxLog.w(TAG, "setRecorderReleased($released) failed", t)
           false
         }
         mainHandler.post { result.success(ok) }
@@ -605,8 +605,55 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
       @Suppress("DEPRECATION")
       org.webrtc.PeerConnectionFactory.initializeFieldTrials(trials)
     }
-    Log.i(TAG, "media echo tuning: $report")
+    GxLog.i(TAG, "media echo tuning: $report")
     result.success(report)
+  }
+
+  /**
+   * 0.14.0 recordable room audio (GxPlayoutProfile / GxPlayoutSwitch): the
+   * listener (media) or seat (voice) profile, mid-call. The mode goes to
+   * MODE_NORMAL only when the playout really plays as media, so a
+   * voice-communication track never plays in MODE_NORMAL (the earpiece).
+   * `configuration` only stores while no session is active (the connect's
+   * start applies it). Replies after the steps ran, with the applied profile.
+   */
+  private fun handleSetAndroidPlayoutProfile(call: MethodCall, result: Result) {
+    val media = call.argument<Boolean>("media") ?: false
+    @Suppress("UNCHECKED_CAST")
+    val configuration = call.argument<Map<String, Any?>>("configuration") ?: emptyMap()
+    val manager = audioSwitchManager
+    val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+    val later: (Long, () -> Unit) -> Unit = { delayMs, block ->
+      // the session thread is gone after dispose: the old track is still released
+      if (manager?.runOnSessionThreadDelayed(delayMs, block) != true) mainHandler.postDelayed(block, delayMs)
+    }
+    GxPlayoutSwitch.run(
+      media = media,
+      configuration = configuration,
+      musicActive = com.gravitycompile.gravix_cloud.music.MusicMixerEngine.isActive(),
+      session = manager?.let { m ->
+        object : GxPlayoutSwitch.Session {
+          override fun post(block: () -> Unit): Boolean = m.runOnSessionThread(block)
+          override fun configure(configuration: Map<String, Any?>) = m.configure(configuration)
+        }
+      },
+      swap = { wantMedia ->
+        val adm = flutterWebRTCPlugin?.audioDeviceModule
+        if (adm == null) {
+          GxPlayoutProfile.Result(false, "noAudioDeviceModule")
+        } else {
+          GxPlayoutProfile.applyToModule(adm, wantMedia, later)
+        }
+      },
+      reply = { report ->
+        if (replied.compareAndSet(false, true)) {
+          val am = applicationContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+          val out = LinkedHashMap(report)
+          out["mode"] = am?.mode
+          mainHandler.post { result.success(out) }
+        }
+      },
+    )
   }
 
   private fun audioProcessingModeString(mode: AudioProcessingMode): String = when (mode) {
@@ -760,9 +807,9 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
       val method = input.javaClass.getDeclaredMethod("setPreferredDevice", AudioDeviceInfo::class.java)
       method.isAccessible = true
       method.invoke(input, device)
-      Log.i(TAG, "recorder preferred input: ${device?.productName ?: "platform default"}")
+      GxLog.i(TAG, "recorder preferred input: ${device?.productName ?: "platform default"}")
     } catch (t: Throwable) {
-      Log.w(TAG, "could not point the recorder at the headset", t)
+      GxLog.w(TAG, "could not point the recorder at the headset", t)
     }
   }
 
@@ -867,6 +914,10 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
         audioSwitchManager?.configure(configuration)
         audioSwitchManager?.start()
         result.success(null)
+      }
+
+      "setAndroidPlayoutProfile" -> {
+        handleSetAndroidPlayoutProfile(call, result)
       }
 
       "stopAndroidAudioSession" -> {

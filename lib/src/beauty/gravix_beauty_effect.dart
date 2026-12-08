@@ -11,6 +11,7 @@ import 'package:gravix_effects_webrtc/gravix_effects_webrtc.dart';
 
 import '../rtc_core/gravix_client.dart' show CameraCaptureOptions, CameraPosition, LocalVideoTrack, TrackSource;
 import 'gravix_video_effect.dart';
+import '../gravix_log.dart';
 
 /// Real-time beauty effects from Gravix Effects: looks, face reshape, makeup,
 /// stickers and 3D effects, on Android.
@@ -108,7 +109,7 @@ class GravixBeautyEffect extends GravixCameraEffect implements GravixParamsMemor
     try {
       return await GravixCamera.preload();
     } catch (e) {
-      debugPrint('gravix-beauty: preload failed: $e');
+      gravixDebugPrint('gravix-beauty: preload failed: $e');
       return false;
     }
   }
@@ -122,10 +123,10 @@ class GravixBeautyEffect extends GravixCameraEffect implements GravixParamsMemor
     try {
       _available = (await _probe.invokeMethod<bool>('nativeAvailable')) ?? false;
     } catch (e) {
-      debugPrint('gravix-beauty: native check failed: $e');
+      gravixDebugPrint('gravix-beauty: native check failed: $e');
       _available = false;
     }
-    if (!_available!) debugPrint('gravix-beauty: the Gravix Effects SDK is not in this app; using the normal camera');
+    if (!_available!) gravixDebugPrint('gravix-beauty: the Gravix Effects SDK is not in this app; using the normal camera');
     return _available!;
   }
 
@@ -134,7 +135,7 @@ class GravixBeautyEffect extends GravixCameraEffect implements GravixParamsMemor
     await _close();
     if (!_licensed) {
       final status = await GravixCamera.setLicense(licenseToken);
-      debugPrint('gravix-beauty: license $status');
+      gravixDebugPrint('gravix-beauty: license $status');
       _licensed = true;
     }
     if (!await GravixCamera.requestPermission()) {
@@ -222,7 +223,7 @@ class GravixBeautyEffect extends GravixCameraEffect implements GravixParamsMemor
     final tone = _adj(params['tone']), region = _adj(params['region']), reshape = _adj(params['reshape']);
     if (tone != null || region != null || reshape != null) {
       final warnings = await cam.setAdjustments(tone: tone, region: region, reshape: reshape);
-      if (warnings.isNotEmpty) debugPrint('gravix-beauty: $warnings');
+      if (warnings.isNotEmpty) gravixDebugPrint('gravix-beauty: $warnings');
     }
   }
 
@@ -260,7 +261,7 @@ class GravixBeautyEffect extends GravixCameraEffect implements GravixParamsMemor
         }
       }
     } catch (e) {
-      debugPrint('gravix-beauty: replaying the look failed: $e');
+      gravixDebugPrint('gravix-beauty: replaying the look failed: $e');
     }
     try {
       if (_adjustments.isNotEmpty) {
@@ -269,10 +270,10 @@ class GravixBeautyEffect extends GravixCameraEffect implements GravixParamsMemor
           region: _adjustments['region'],
           reshape: _adjustments['reshape'],
         );
-        if (warnings.isNotEmpty) debugPrint('gravix-beauty: replay $warnings');
+        if (warnings.isNotEmpty) gravixDebugPrint('gravix-beauty: replay $warnings');
       }
     } catch (e) {
-      debugPrint('gravix-beauty: replaying the adjustments failed: $e');
+      gravixDebugPrint('gravix-beauty: replaying the adjustments failed: $e');
     }
   }
 

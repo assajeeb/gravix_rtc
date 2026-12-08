@@ -108,4 +108,21 @@ class AudioRoutePolicyTest {
     assertEquals(SPEAKER, AudioRoutePolicy.mediaRouteOf(listOf(2, 7)))
     assertEquals(WIRED, AudioRoutePolicy.mediaRouteOf(listOf(2, 3)))
   }
+
+  // 0.13.2: Redmi Note 11 reports a 4-pole jack as headphones (4), then adds headset (3) and removes headphones.
+  @Test
+  fun wiredHeadsetKeptWhenHeadphonesEntryIsReplaced() {
+    assertTrue(AudioRoutePolicy.wiredStillConnectedAfterRemoval(listOf(4), listOf(2, 1, 3)))
+    assertTrue(AudioRoutePolicy.wiredStillConnectedAfterRemoval(listOf(3), listOf(2, 22)))
+    // a real unplug: nothing wired left
+    assertFalse(AudioRoutePolicy.wiredStillConnectedAfterRemoval(listOf(4), listOf(2, 1)))
+    assertTrue(AudioRoutePolicy.isAudioSwitchWired(22))
+    assertTrue(AudioRoutePolicy.isAudioSwitchWired(4))
+    assertFalse(AudioRoutePolicy.isAudioSwitchWired(2))
+    assertFalse(AudioRoutePolicy.isAudioSwitchWired(8))
+    assertTrue(AudioRoutePolicy.anyAudioSwitchWired(listOf(2, 3)))
+    assertFalse(AudioRoutePolicy.anyAudioSwitchWired(listOf(1, 2, 7, 8)))
+    // a non-wired device went away
+    assertFalse(AudioRoutePolicy.wiredStillConnectedAfterRemoval(listOf(8), listOf(3)))
+  }
 }

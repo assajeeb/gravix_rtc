@@ -19,7 +19,7 @@ package com.gravitycompile.gravix_cloud.rtc
 
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import org.webrtc.AudioTrackSink
@@ -236,7 +236,7 @@ class AudioRenderer(
   private fun logDroppedFrame(reason: String) {
     droppedFrameCount += 1
     if (droppedFrameCount <= 5 || droppedFrameCount % 100 == 0L) {
-      Log.w(TAG, "Dropping audio frame #$droppedFrameCount for rendererId=$rendererId: $reason")
+      GxLog.w(TAG) { "Dropping audio frame #$droppedFrameCount for rendererId=$rendererId: $reason" }
     }
   }
 }

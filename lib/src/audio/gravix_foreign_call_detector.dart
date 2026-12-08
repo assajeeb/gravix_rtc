@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import 'gravix_audio_platform.dart';
 import 'gravix_audio_route_log.dart';
+import '../gravix_log.dart';
 
 /// How sure we are that *another app* holds a voice call right now.
 enum GravixForeignCallConfidence { none, suspected, confirmed }
@@ -225,7 +226,7 @@ class GravixForeignCallDetector {
       _baselineMode = (await _platform.getMode()).label;
       _log.log('FOREIGN-BASELINE', _baselineMode!);
     } catch (e) {
-      debugPrint('GravixForeignCallDetector.captureBaseline failed: $e');
+      gravixDebugPrint('GravixForeignCallDetector.captureBaseline failed: $e');
     }
   }
 
@@ -465,7 +466,7 @@ class GravixForeignCallDetector {
 
       return verdict.value;
     } catch (e) {
-      debugPrint('GravixForeignCallDetector.probe failed: $e');
+      gravixDebugPrint('GravixForeignCallDetector.probe failed: $e');
       return verdict.value;
     } finally {
       _probing = false;

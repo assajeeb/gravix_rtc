@@ -6,7 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -121,7 +121,7 @@ class MusicDecoder(
             return null
         } catch (e: Exception) {
             runCatching { ex?.release() }
-            Log.w(TAG, "prepare failed: $e")
+            GxLog.w(TAG, "prepare failed: $e")
             return e.message ?: e.javaClass.simpleName
         }
     }
@@ -150,7 +150,7 @@ class MusicDecoder(
             if (isRawPcm || c == null) pumpRaw(ex) else pumpCodec(ex, c)
         } catch (e: Exception) {
             if (!stopped) {
-                Log.e(TAG, "decode failed: $e")
+                GxLog.e(TAG, "decode failed: $e")
                 failed = e.message ?: e.javaClass.simpleName
                 onFailed?.invoke(failed!!)
             }
@@ -224,7 +224,7 @@ class MusicDecoder(
                     srcChannels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
                     if (f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
                         f.getInteger(MediaFormat.KEY_PCM_ENCODING) != AudioFormat.ENCODING_PCM_16BIT) {
-                        Log.w(TAG, "non-16bit PCM output; audio may be wrong")
+                        GxLog.w(TAG, "non-16bit PCM output; audio may be wrong")
                     }
                 }
                 MediaCodec.INFO_TRY_AGAIN_LATER -> { /* loop */ }

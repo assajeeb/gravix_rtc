@@ -17,6 +17,7 @@ void main() {
     native = <String>[];
     GravixAudioRouting.v2 = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method.endsWith('LogLevel')) return null; // GravixLog's native gate, not call audio
       native.add(call.method);
       return call.method == 'startCallAudio' ? true : null;
     });
@@ -53,6 +54,7 @@ void main() {
     final order = <String>[];
     final gate = Completer<void>();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method.endsWith('LogLevel')) return null; // GravixLog's native gate, not call audio
       order.add('native:${call.method}');
       await gate.future; // the ~190 ms the activation takes on a phone
       order.add('native:${call.method}:done');

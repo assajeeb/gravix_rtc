@@ -10,6 +10,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../rtc_core/src/support/native.dart';
+import '../gravix_log.dart';
 
 /// A voice effect for [GravixVoiceEffects.set].
 enum GravixVoiceEffect {
@@ -162,7 +163,7 @@ class GravixVoiceEffects {
   Future<bool> set(GravixVoiceEffect effect) async {
     if (!_platformSupported) {
       _state.value = GravixVoiceEffectState(effect: effect, reason: GravixVoiceEffectReason.platformUnsupported);
-      debugPrint('[GravixFX] step=set effect=${effect.name} result=platform_unsupported');
+      gravixDebugPrint('[GravixFX] step=set effect=${effect.name} result=platform_unsupported');
       return false;
     }
     _listen();
@@ -170,18 +171,18 @@ class GravixVoiceEffects {
     try {
       reply = await Native.nsCall('fxConfigure', {'effect': effect.name});
     } catch (e) {
-      debugPrint('[GravixFX] step=set effect=${effect.name} result=failed error=$e');
+      gravixDebugPrint('[GravixFX] step=set effect=${effect.name} result=failed error=$e');
       _state.value = GravixVoiceEffectState(effect: effect, reason: GravixVoiceEffectReason.failed);
       return false;
     }
     if (reply == null) {
       _state.value = GravixVoiceEffectState(effect: effect, reason: GravixVoiceEffectReason.platformUnsupported);
-      debugPrint('[GravixFX] step=set effect=${effect.name} result=no_native');
+      gravixDebugPrint('[GravixFX] step=set effect=${effect.name} result=no_native');
       return false;
     }
     final ok = reply['ok'] == true;
     _state.value = _parse(reply, effect);
-    debugPrint('[GravixFX] step=set effect=${effect.name} ok=$ok reply=$reply');
+    gravixDebugPrint('[GravixFX] step=set effect=${effect.name} ok=$ok reply=$reply');
     if (ok && _state.value.active != effect) _scheduleRefresh(effect);
     return ok;
   }
@@ -196,7 +197,7 @@ class GravixVoiceEffects {
       final m = await Native.nsCall('fxStats', <String, dynamic>{});
       if (m != null) _state.value = _parse(m, _state.value.effect);
     } catch (e) {
-      debugPrint('[GravixFX] step=refresh failed error=$e');
+      gravixDebugPrint('[GravixFX] step=refresh failed error=$e');
     }
     return _state.value;
   }
@@ -249,7 +250,7 @@ class GravixVoiceEffects {
   void _listen() {
     _events ??= Native.voiceEffectEvents.listen((m) {
       final next = _parse(m, _state.value.effect);
-      debugPrint('[GravixFX] step=event type=${m['type']} state=$next');
+      gravixDebugPrint('[GravixFX] step=event type=${m['type']} state=$next');
       _state.value = next;
     });
   }

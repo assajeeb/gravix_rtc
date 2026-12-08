@@ -20,6 +20,20 @@ import io.flutter.plugin.common.MethodChannel
  *       script, in a RELEASE build,
  *       without parsing that. Log.i is not stripped from release builds.
  *       The caller decides what is in the line; nothing is added here.
+ *       Deliberately NOT behind [GxLog]: the app opts into these lines
+ *       (logJoinTimelines / gravixLogLine) to have them in a release build.
+ *
+ *   setLogLevel <int> -> Bool          (the app set GravixLog.level)
+ *   setDefaultLogLevel <int> -> Bool   (an isolate's build default; false: ignored)
+ *       Dart's GravixLog.level index (off 0, error 1, warn 2, info 3, debug 4)
+ *       for [GxLog], the gate every other native log line of the plugin uses.
+ *       A default is ignored once any isolate sent an explicit level.
+ *
+ *   applyWebrtcLogLevel -> String
+ *       Re-applies GxWebrtcLogGate at the current level, then returns its
+ *       result + libwebrtc state, e.g. "sinkNulled;julOff;loaded". The gate
+ *       also follows GxLog (set at attach and on every level change; the sink
+ *       applies from the next WebRTC initialize).
  *
  *   startCallAudio -> Bool     (candidate "earlyCallAudio")
  *   stopCallAudio  -> null
@@ -46,6 +60,9 @@ class GravixFastConnectChannel(messenger: BinaryMessenger) : MethodChannel.Metho
 
     private val channel = MethodChannel(messenger, "gravix.cloud/fast_connect").also {
         it.setMethodCallHandler(this)
+        // libwebrtc's own logcat output: off with GxLog (off until Dart sends a
+        // level), before flutter_webrtc's initialize can run.
+        com.gravitycompile.gravix_cloud.rtc.GxWebrtcLogGate.register()
     }
 
     fun dispose() = channel.setMethodCallHandler(null)
@@ -55,6 +72,23 @@ class GravixFastConnectChannel(messenger: BinaryMessenger) : MethodChannel.Metho
             "log" -> {
                 Log.i(call.argument<String>("tag") ?: "GRAVIX", call.argument<String>("line") ?: "")
                 result.success(null)
+            }
+            "setLogLevel", "setDefaultLogLevel" -> {
+                // GravixLog.level from Dart, as its index (off 0 .. debug 4):
+                // set by the app, or an isolate's build default.
+                // Replies whether it applied (a default is ignored once an
+                // explicit level is in force); Dart forwards only applied levels
+                // to the effects package.
+                val applied = (call.arguments as? Number)?.let {
+                    GxLog.setFromDart(it.toInt(), explicit = call.method == "setLogLevel")
+                } ?: false
+                result.success(applied)
+            }
+            "applyWebrtcLogLevel" -> {
+                // Re-apply first: by now (after a peer connection) libwebrtc's
+                // classes are loaded, so nothing can undo the level afterwards.
+                com.gravitycompile.gravix_cloud.rtc.GxWebrtcLogGate.apply()
+                result.success(com.gravitycompile.gravix_cloud.rtc.GxWebrtcLogGate.probe())
             }
             "startCallAudio" -> {
                 val manager = AudioSwitchManager.instance

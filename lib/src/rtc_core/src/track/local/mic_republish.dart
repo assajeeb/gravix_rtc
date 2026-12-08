@@ -2,7 +2,6 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:meta/meta.dart';
 
 import '../../options.dart';
@@ -10,6 +9,7 @@ import '../../participant/local.dart';
 import '../../types/other.dart';
 import '../options.dart';
 import 'audio.dart';
+import '../../../../gravix_log.dart';
 
 /// Publishes the microphone again with other publish options (RED, DTX: both
 /// are fixed at publish time) on a NEW [LocalAudioTrack].
@@ -84,7 +84,7 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
   final pub = local.getTrackPublicationBySource(TrackSource.microphone);
   if (pub == null || !identical(pub.track, track)) return (null, false);
   if (!wantedNow()) {
-    debugPrint('mic republish: skipped (the room is leaving or gone)');
+    gravixDebugPrint('mic republish: skipped (the room is leaving or gone)');
     return (null, false);
   }
   final create = createTrack ?? LocalAudioTrack.create;
@@ -106,28 +106,28 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
   try {
     fresh = await create(track.currentOptions);
   } catch (e) {
-    debugPrint('mic republish: no new track ($e); left as published');
+    gravixDebugPrint('mic republish: no new track ($e); left as published');
     return (null, false);
   }
   try {
     // not one frame of voice for a muted mic: muted before it is published
     if (muteWanted()) await fresh.mute(stopOnMute: false);
   } catch (e) {
-    debugPrint('mic republish: the new track could not be muted ($e); left as published');
+    gravixDebugPrint('mic republish: the new track could not be muted ($e); left as published');
     await _stopUnpublished(fresh);
     return (null, false);
   }
   if (!wantedNow()) {
     // the leave started while the track was being created: the old mic stays
     // as published (the leave unpublishes it), the new one never runs
-    debugPrint('mic republish: abandoned before the unpublish (the room is leaving or gone)');
+    gravixDebugPrint('mic republish: abandoned before the unpublish (the room is leaving or gone)');
     await _stopUnpublished(fresh);
     return (null, false);
   }
   try {
     await doUnpublish(pub.sid);
   } catch (e) {
-    debugPrint('mic republish: unpublish failed: $e');
+    gravixDebugPrint('mic republish: unpublish failed: $e');
   }
   try {
     // Started once, here: a failed publish of a track it did not start stops
@@ -137,7 +137,7 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
     // on an enabled capture: disabling it would zero room music too.
     if (fresh.muted && !fresh.gravixMuteKeepsCapture) await fresh.disable();
   } catch (e) {
-    debugPrint('mic republish: the new track did not start: $e');
+    gravixDebugPrint('mic republish: the new track did not start: $e');
     await _stopUnpublished(fresh);
     return (null, false);
   }
@@ -154,7 +154,7 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
       await doPublish(fresh, options);
       await applyWanted(fresh); // the newest call decides, both ways
     } catch (e) {
-      debugPrint('mic republish (attempt ${attempt + 1}) failed: $e');
+      gravixDebugPrint('mic republish (attempt ${attempt + 1}) failed: $e');
       continue;
     }
     // GRAVIX (0.12.1): a mute that releases the mic: the publish needed a capture, a muted mic
@@ -165,13 +165,13 @@ Future<(LocalAudioTrack?, bool)> _republishMic(
       try {
         await fresh.gravixCloseMutedCapture();
       } catch (e) {
-        debugPrint('mic republish: closing the muted capture failed: $e');
+        gravixDebugPrint('mic republish: closing the muted capture failed: $e');
       }
     }
     if (!wantedNow()) {
       // published while the leave ran: the leave's unpublish may already be
       // past, so this one is taken down here
-      debugPrint('mic republish: published after the leave started; taken down');
+      gravixDebugPrint('mic republish: published after the leave started; taken down');
       final now = local.getTrackPublicationBySource(TrackSource.microphone);
       if (now != null && identical(now.track, fresh)) {
         try {
@@ -192,6 +192,6 @@ Future<void> _stopUnpublished(LocalAudioTrack track) async {
   try {
     await track.stop();
   } catch (e) {
-    debugPrint('mic republish: stopping the unused track failed: $e');
+    gravixDebugPrint('mic republish: stopping the unused track failed: $e');
   }
 }

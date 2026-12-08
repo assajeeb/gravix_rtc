@@ -15,7 +15,7 @@
 
 import 'dart:typed_data' show Uint8List;
 
-import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -28,6 +28,7 @@ import '../utils.dart';
 import 'events.dart';
 import 'key_provider.dart';
 import 'options.dart';
+import '../../../gravix_log.dart';
 
 class E2EEManager {
   Room? _room;
@@ -63,9 +64,7 @@ class E2EEManager {
             await frameCryptor.updateCodec(event.publication.track!.codec!);
           }
           frameCryptor.onFrameCryptorStateChanged = (trackId, state) {
-            if (kDebugMode) {
-              print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
-            }
+            gravixDebugPrint('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId', at: GravixLogLevel.debug);
             final participant = event.participant;
             [event.participant.events, participant.room.events].emit(
               TrackE2EEStateEvent(
@@ -100,9 +99,7 @@ class E2EEManager {
             await frameCryptor.updateCodec(codec.toLowerCase());
           }
           frameCryptor.onFrameCryptorStateChanged = (trackId, state) {
-            if (kDebugMode) {
-              print('Receiver::onFrameCryptorStateChanged: $state, trackId: $trackId');
-            }
+            gravixDebugPrint('Receiver::onFrameCryptorStateChanged: $state, trackId: $trackId', at: GravixLogLevel.debug);
             final participant = event.participant;
             [event.participant.events, participant.room.events].emit(
               TrackE2EEStateEvent(

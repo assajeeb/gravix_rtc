@@ -81,6 +81,7 @@ class AudioManager {
   bool _forceSpeakerOutput = false;
   bool _isPlayoutEnabled = false;
   bool _isRecordingEnabled = false;
+  bool _androidMediaPlayout = false;
   final StreamController<AudioEngineState> _audioEngineStateController = StreamController<AudioEngineState>.broadcast();
 
   AudioSessionOptions get options => _options;
@@ -124,6 +125,73 @@ class AudioManager {
     _forceSpeakerOutput = false;
     _isPlayoutEnabled = false;
     _isRecordingEnabled = false;
+    _androidMediaPlayout = false;
+    _mediaPlayoutOwner = null;
+  }
+
+  /// GRAVIX 0.14.0 (recordable room audio): the room REALLY plays as media
+  /// right now (the native switch reported it), for a listener of
+  /// `GravixRoomService(recordableAudio: true)`; false = the
+  /// voice-communication profile of [options].
+  @internal
+  bool get androidMediaPlayout => _androidMediaPlayout;
+
+  /// The service whose listener profile is applied (one engine, one owner).
+  Object? _mediaPlayoutOwner;
+
+  /// How long a profile switch may take before the caller goes on with the
+  /// voice profile (a native side that never answers must not hold the mic).
+  @internal
+  static const Duration androidPlayoutSwitchTimeout = Duration(milliseconds: 1500);
+
+  /// GRAVIX 0.14.0 (recordable room audio): switches the Android room playout
+  /// between the listener (media: capturable by screen recorders, `MODE_NORMAL`)
+  /// and the seat (voice communication, `MODE_IN_COMMUNICATION`, needed by the
+  /// platform echo cancellation) profile, mid-call. Every later session apply
+  /// (connect, routing restart) resolves the applied profile. The native side
+  /// moves the mode to media only when the playout really plays as media and
+  /// reports what it applied (`applied`: media | voice); before a session is
+  /// active it only stores. [owner]: the service asking; the voice request of
+  /// a service that does not own the applied media profile changes nothing
+  /// (another service's room). No answer within [timeout] = voice. Returns the
+  /// native report (null on failure / timeout / not Android).
+  @internal
+  Future<Map<String, Object?>?> setAndroidMediaPlayout(
+    bool media, {
+    required Object owner,
+    Duration timeout = androidPlayoutSwitchTimeout,
+  }) async {
+    if (!lkPlatformIs(PlatformType.android)) return null;
+    final current = _mediaPlayoutOwner;
+    if (!media && current != null && !identical(current, owner)) return null;
+    if (!media) {
+      // before the call: a session apply meanwhile resolves voice
+      _androidMediaPlayout = false;
+      _mediaPlayoutOwner = null;
+    }
+    final config = ResolvedAudioSessionPolicy(
+      options: _options,
+      preferSpeakerOutput: _preferSpeakerOutput,
+      forceSpeakerOutput: _forceSpeakerOutput && _preferSpeakerOutput,
+      automatic: _isAutomaticConfigurationEnabled,
+      androidMediaPlayout: media,
+    ).androidConfiguration;
+    Map<String, Object?>? report;
+    try {
+      report = await Native.setAndroidPlayoutProfile(
+        media: media,
+        configuration: androidAudioSessionConfigurationToMap(config),
+      ).timeout(timeout);
+    } on TimeoutException {
+      logger.warning('setAndroidPlayoutProfile(media: $media) timed out; voice profile assumed');
+      report = null;
+    }
+    if (media) {
+      final applied = report?['applied'] == 'media';
+      _androidMediaPlayout = applied;
+      _mediaPlayoutOwner = applied ? owner : null;
+    }
+    return report;
   }
 
   /// Invoked from native when the WebRTC audio engine's playout/recording state
@@ -395,6 +463,7 @@ class AudioManager {
     preferSpeakerOutput: _preferSpeakerOutput,
     forceSpeakerOutput: _forceSpeakerOutput && _preferSpeakerOutput,
     automatic: _isAutomaticConfigurationEnabled,
+    androidMediaPlayout: _androidMediaPlayout,
   );
 
   /// How microphone input is muted on iOS/macOS.

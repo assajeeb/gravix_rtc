@@ -11,6 +11,7 @@ import '../rtc_core/src/events.dart';
 import '../rtc_core/src/internal/events.dart';
 import '../rtc_core/src/proto/gravixcloud_rtc.pb.dart' as lk_rtc;
 import '../rtc_core/src/types/other.dart';
+import '../gravix_log.dart';
 
 /// The steps of a join an app that drives [Room] itself can observe (0.4.8).
 ///
@@ -243,7 +244,7 @@ class GravixJoinPhases {
     try {
       onPhase?.call(event);
     } catch (e) {
-      debugPrint('GravixJoinPhases.onPhase threw: $e');
+      gravixDebugPrint('GravixJoinPhases.onPhase threw: $e');
     }
   }
 

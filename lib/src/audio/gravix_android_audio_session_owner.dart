@@ -2,10 +2,10 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
-
+import '../rtc_core/src/audio/audio_manager.dart';
 import 'gravix_audio_platform.dart';
 import 'gravix_audio_route_log.dart';
+import '../gravix_log.dart';
 
 /// ════════════════════════════════════════════════════════════════════════════
 ///  GravixAndroidAudioSessionOwner — the app, not a Room, owns the session.
@@ -55,10 +55,16 @@ class GravixAndroidAudioSessionOwner {
     GravixAudioRouteLog? log,
     DateTime Function()? now,
     Duration modePollInterval = const Duration(milliseconds: 100),
+    bool Function()? mediaProfile,
   }) : _platform = platform,
        _log = log ?? GravixAudioRouteLog.instance,
        _now = now ?? DateTime.now,
-       _modePollInterval = modePollInterval;
+       _modePollInterval = modePollInterval,
+       _mediaProfile = mediaProfile ?? (() => AudioManager.instance.androidMediaPlayout);
+
+  /// 0.14.0: a recordable-audio listener's session is the media profile
+  /// (MODE_NORMAL): nothing to wait for.
+  final bool Function() _mediaProfile;
 
   /// Process-wide instance used by [GravixAudioRouting].
   static final GravixAndroidAudioSessionOwner instance = GravixAndroidAudioSessionOwner(
@@ -122,13 +128,19 @@ class GravixAndroidAudioSessionOwner {
     starts++;
     try {
       await _platform.startCommunicationSession();
-      final mode = await _awaitMode(GravixAudioHardwareMode.inCommunication);
-      _log.log('SESSION-START', '$reason -> mode=${mode.label}');
+      if (_mediaProfile()) {
+        // recordable-audio listener (0.14.0): MODE_NORMAL is intended; waiting
+        // for IN_COMMUNICATION would only cost ~500 ms per start
+        _log.log('SESSION-START', '$reason -> media profile (recordable audio)');
+      } else {
+        final mode = await _awaitMode(GravixAudioHardwareMode.inCommunication);
+        _log.log('SESSION-START', '$reason -> mode=${mode.label}');
+      }
     } catch (e) {
       // Let the next connect retry rather than believing a dead session.
       _active = false;
       _activeSince = null;
-      debugPrint('android audio session start failed: $e');
+      gravixDebugPrint('android audio session start failed: $e');
       _log.log('SESSION-START', '$reason FAILED: $e');
     }
   }
@@ -143,7 +155,7 @@ class GravixAndroidAudioSessionOwner {
       final mode = await _awaitMode(GravixAudioHardwareMode.normal);
       _log.log('SESSION-STOP', '$reason -> mode=${mode.label}');
     } catch (e) {
-      debugPrint('android audio session stop failed: $e');
+      gravixDebugPrint('android audio session stop failed: $e');
       _log.log('SESSION-STOP', '$reason FAILED: $e');
     }
   }

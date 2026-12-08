@@ -7,6 +7,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../rtc_core/gravix_client.dart' show CameraCaptureOptions, CameraPosition, LocalVideoTrack;
+import '../gravix_log.dart';
 
 /// The local camera track an effect is asked to process.
 ///
@@ -224,7 +225,7 @@ class GravixVideoEffectBinding {
     try {
       ok = await fx.attach(target);
     } catch (e) {
-      debugPrint('video effect "${fx.name}" attach failed: $e');
+      gravixDebugPrint('video effect "${fx.name}" attach failed: $e');
       ok = false;
     }
     if (_disposed) return false;
@@ -233,10 +234,10 @@ class GravixVideoEffectBinding {
         if (_params != null) await fx.setParams(_params!);
         await fx.setEnabled(_enabled);
       } catch (e) {
-        debugPrint('video effect "${fx.name}" set-up failed: $e');
+        gravixDebugPrint('video effect "${fx.name}" set-up failed: $e');
       }
     } else {
-      debugPrint('video effect "${fx.name}" is not processing $target (attach answered false)');
+      gravixDebugPrint('video effect "${fx.name}" is not processing $target (attach answered false)');
     }
     _setAttached(ok);
     return ok;
@@ -252,7 +253,7 @@ class GravixVideoEffectBinding {
     try {
       await fx.detach();
     } catch (e) {
-      debugPrint('video effect "${fx.name}" detach failed: $e');
+      gravixDebugPrint('video effect "${fx.name}" detach failed: $e');
     }
   }
 
@@ -270,7 +271,7 @@ class GravixVideoEffectBinding {
       try {
         m.rememberParams(_params!);
       } catch (e) {
-        debugPrint('video effect params not remembered: $e');
+        gravixDebugPrint('video effect params not remembered: $e');
       }
     }
     final fx = effect;
@@ -407,14 +408,14 @@ class GravixVideoEffectChain extends GravixVideoEffect {
       try {
         ok = await e.attach(target);
       } catch (err) {
-        debugPrint('video effect "${e.name}" attach failed: $err');
+        gravixDebugPrint('video effect "${e.name}" attach failed: $err');
         ok = false;
       }
       if (ok) {
         _attached.add(e);
       } else {
         _attached.remove(e);
-        debugPrint('video effect "${e.name}" is not processing $target');
+        gravixDebugPrint('video effect "${e.name}" is not processing $target');
       }
     }
     return _attached.isNotEmpty;
@@ -427,7 +428,7 @@ class GravixVideoEffectChain extends GravixVideoEffect {
       try {
         await e.detach();
       } catch (err) {
-        debugPrint('video effect "${e.name}" detach failed: $err');
+        gravixDebugPrint('video effect "${e.name}" detach failed: $err');
       }
     }
   }

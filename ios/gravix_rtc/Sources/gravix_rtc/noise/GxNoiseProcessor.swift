@@ -639,8 +639,8 @@ final class GxNoiseProcessor: NSObject, ExternalAudioProcessingDelegate {
     private func log(_ step: String, rate: Int32? = nil, detail: String = "") {
         let r = rate ?? lastRate
         let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
-        NSLog("[GravixNS] %@ eng=%@ route=%@ rate=%@ +%dms %@", step, activeEngineName(), route,
-              r > 0 ? "\(r)" : "?", ms, detail)
+        GxLog.i(String(format: "[GravixNS] %@ eng=%@ route=%@ rate=%@ +%dms %@", step, activeEngineName(), route,
+                            r > 0 ? "\(r)" : "?", ms, detail))
     }
 
     private func emit(_ event: [String: Any]) {

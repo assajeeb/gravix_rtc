@@ -238,25 +238,25 @@ packages:
     dependency: transitive
     description:
       name: gravix_effects
-      sha256: "8799bd11b16678129694972fdd7f7a06af2f5f6dfe7b220ee71f9e0d95880aec"
+      sha256: f0bcf9f7db299711a438b3df52a29ab55e354e137d1c34f8db9f23496cf57125
       url: "https://pub.dev"
     source: hosted
-    version: "1.4.4"
+    version: "1.5.1"
   gravix_effects_webrtc:
     dependency: transitive
     description:
       name: gravix_effects_webrtc
-      sha256: "3913c82cca764995d2bef7784e1f75c218cbc500de05c69caf2e2a05292c970b"
+      sha256: "4a11fd61c10bb909c1351fc4e8105004bbab8e38b7d757b1be2f8f5bddad3eb9"
       url: "https://pub.dev"
     source: hosted
-    version: "1.4.4"
+    version: "1.5.1"
   gravix_rtc:
     dependency: "direct main"
     description:
       path: ".."
       relative: true
     source: path
-    version: "0.13.0"
+    version: "0.14.0"
   hooks:
     dependency: transitive
     description:

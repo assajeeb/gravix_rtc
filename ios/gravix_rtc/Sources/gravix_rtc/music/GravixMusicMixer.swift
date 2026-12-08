@@ -310,7 +310,7 @@ final class GravixMusicMixer: NSObject {
         engine.connect(node, to: destination, format: node.outputFormat(forBus: 0))
         monitorNode = node
         monitorNodeRate = rate
-        NSLog("[GravixMusic] step=post_monitor rate=\(rate)")
+        GxLog.i("[GravixMusic] step=post_monitor rate=\(rate)")
     }
 
     private func detachMonitorLocked() {

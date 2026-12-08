@@ -19,6 +19,7 @@ import 'package:gravix_rtc/src/rtc_core/src/core/engine.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/room.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/signal_client.dart';
 import 'package:gravix_rtc/src/rtc_core/src/options.dart';
+import 'package:gravix_rtc/src/rtc_core/src/support/gravix_camera_guard.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/local.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/local/video.dart';
 import 'package:gravix_rtc/src/rtc_core/src/track/options.dart';
@@ -395,6 +396,7 @@ void main() {
   group('room service', () {
     late _Cap cap;
     setUp(() {
+      GravixCameraGuard.resetForTesting();
       installRecoveryChannelMocks();
       cap = _Cap()..install();
     });
@@ -434,6 +436,7 @@ void main() {
           await s.disconnect().timeout(const Duration(seconds: 3));
         } catch (_) {}
         await s.dispose();
+        expect(GravixCameraGuard.effectCameraOpen, isFalse, reason: 'effect camera mark left open after dispose');
       });
       expect(await s.connect(url: 'wss://x.example', token: 'tok'), isTrue);
       return (s, server);
@@ -618,13 +621,16 @@ void main() {
         final (s, _) = await service(effect: fx, idleRelease: const Duration(milliseconds: 50));
         await s.setCameraEnabled(true);
         expect(camTrackId(s), 'owned-1');
+        expect(GravixCameraGuard.effectCameraOpen, isTrue);
         await s.setVideoEffectEnabled(false);
         expect(await eventually(() => camTrackId(s)?.startsWith('v-') ?? false), isTrue, reason: 'normal camera');
+        expect(GravixCameraGuard.effectCameraOpen, isFalse, reason: 'released: the normal camera was not refused');
         expect(fx.detached, 1, reason: 'the engine camera is closed');
         expect(s.isCameraEnabled.value, isTrue);
         expect(s.videoEffectAttached.value, isFalse);
         await s.setVideoEffectEnabled(true);
         expect(camTrackId(s), 'owned-2', reason: 'the effect camera is back');
+        expect(GravixCameraGuard.effectCameraOpen, isTrue, reason: 'reclaimed: marked again');
         expect(s.videoEffectActive.value, isTrue);
         expect(s.isCameraEnabled.value, isTrue);
       });

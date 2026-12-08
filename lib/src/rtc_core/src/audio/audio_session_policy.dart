@@ -25,12 +25,17 @@ class ResolvedAudioSessionPolicy {
     required this.preferSpeakerOutput,
     required this.forceSpeakerOutput,
     required this.automatic,
+    this.androidMediaPlayout = false,
   });
 
   final AudioSessionOptions options;
   final bool preferSpeakerOutput;
   final bool forceSpeakerOutput;
   final bool automatic;
+
+  /// GRAVIX 0.14.0 (recordable room audio): the room plays as media right now
+  /// (a listener of `GravixRoomService(recordableAudio: true)`).
+  final bool androidMediaPlayout;
 
   NativeAudioConfiguration get appleConfiguration {
     if (automatic) {
@@ -58,6 +63,21 @@ class ResolvedAudioSessionPolicy {
     // lifecycle, and speaker preference. The Android session intent itself is
     // the current AudioSessionOptions value, seeded by GravixRtcClient.initialize
     // or replaced explicitly by AudioManager.setAudioSessionOptions.
+    // GRAVIX 0.14.0: a recordable-audio listener runs the media profile in
+    // place of it, whichever path (connect, v2 owner, guard) applies it.
+    if (androidMediaPlayout) return gravixRecordableListenerAndroidConfiguration(options.android);
     return options.android;
   }
 }
+
+/// GRAVIX 0.14.0 (recordable room audio): the listener profile. Media usage
+/// and `MODE_NORMAL`, so Android's playback capture (a screen recorder's
+/// internal audio) records the room; focus handling stays the app's.
+@internal
+AndroidAudioSessionConfiguration gravixRecordableListenerAndroidConfiguration(AndroidAudioSessionConfiguration base) =>
+    base.copyWith(
+      audioMode: const ValueOrAbsent.value(AndroidAudioMode.normal),
+      streamType: const ValueOrAbsent.value(AndroidAudioStreamType.music),
+      usageType: const ValueOrAbsent.value(AndroidAudioAttributesUsageType.media),
+      contentType: const ValueOrAbsent.value(AndroidAudioAttributesContentType.music),
+    );

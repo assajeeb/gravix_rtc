@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../rtc_core/gravix_client.dart' show ConnectionQuality, RemoteTrackPublication, RemoteVideoTrack, Room;
+import '../gravix_log.dart';
 
 /// One remote video subscription the policy can turn off and back on.
 ///
@@ -220,14 +221,14 @@ class GravixAudioOnlyFallback {
           _droppedSids.add(publication.sid);
           dropped++;
         } catch (e) {
-          debugPrint('audioOnlyFallback: could not unsubscribe ${publication.sid}: $e');
+          gravixDebugPrint('audioOnlyFallback: could not unsubscribe ${publication.sid}: $e');
         }
       }
       active.value = true;
       _lastSwitch = _now();
       _poorSince = null;
       _goodSince = null;
-      debugPrint('📉 audioOnlyFallback: dropped $dropped video subscription(s) on sustained poor quality');
+      gravixDebugPrint('📉 audioOnlyFallback: dropped $dropped video subscription(s) on sustained poor quality');
     } finally {
       _switching = false;
     }
@@ -243,7 +244,7 @@ class GravixAudioOnlyFallback {
           await publication.subscribe();
           restored++;
         } catch (e) {
-          debugPrint('audioOnlyFallback: could not re-subscribe ${publication.sid}: $e');
+          gravixDebugPrint('audioOnlyFallback: could not re-subscribe ${publication.sid}: $e');
         }
       }
       // Cleared wholesale: a track that went away while we were in audio-only
@@ -253,7 +254,7 @@ class GravixAudioOnlyFallback {
       _lastSwitch = _now();
       _poorSince = null;
       _goodSince = null;
-      debugPrint('📈 audioOnlyFallback: restored $restored video subscription(s)');
+      gravixDebugPrint('📈 audioOnlyFallback: restored $restored video subscription(s)');
     } finally {
       _switching = false;
     }

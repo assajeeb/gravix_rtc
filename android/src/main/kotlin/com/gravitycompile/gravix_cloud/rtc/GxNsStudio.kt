@@ -3,7 +3,7 @@ package com.gravitycompile.gravix_cloud.rtc
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import java.io.File
 import java.io.FileInputStream
 import java.net.HttpURLConnection
@@ -55,6 +55,8 @@ internal object GxNsStudio {
       try {
         System.loadLibrary("gxort")
         System.loadLibrary("gxns_dfn")
+        // The C library's own log gate follows GxLog (off until Dart sets a level).
+        GxLog.addListener { level -> nativeSetLogLevel(level) }
         true
       } catch (t: Throwable) {
         loadError = "runtime_missing: ${t.javaClass.simpleName}"
@@ -131,7 +133,7 @@ internal object GxNsStudio {
     val buf = try {
       readAll(ctx, m)
     } catch (t: Throwable) {
-      Log.w(TAG, "[GravixNS] dfn3 model ${m.id} unreadable: $t")
+      GxLog.w(TAG, "[GravixNS] dfn3 model ${m.id} unreadable: $t")
       null
     } ?: return null
     val ptr = nativeCreate(buf, m.latency)
@@ -210,6 +212,7 @@ internal object GxNsStudio {
     return ShortArray(0)
   }
 
+  @JvmStatic private external fun nativeSetLogLevel(level: Int)
   @JvmStatic private external fun nativeCreate(model: ByteBuffer, latency: Int): Long
   @JvmStatic private external fun nativeDestroy(h: Long)
   @JvmStatic private external fun nativeBenchmark(h: Long, clip: ShortArray, ref: ShortArray?, warm: Int, frames: Int, out: IntArray): Int
@@ -321,7 +324,7 @@ internal object GxNsPack {
       }
       if (!part.renameTo(dst)) return "rename_failed"
       verified = dst
-      Log.i(TAG, "[GravixNS] pack src=cdn sha=ok bytes=${dst.length()} ms=${(System.nanoTime() - t0) / 1_000_000}")
+      GxLog.i(TAG, "[GravixNS] pack src=cdn sha=ok bytes=${dst.length()} ms=${(System.nanoTime() - t0) / 1_000_000}")
       "downloaded"
     } catch (t: Throwable) {
       part.delete()

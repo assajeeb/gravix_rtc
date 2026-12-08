@@ -26,12 +26,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import com.twilio.audioswitch.AbstractAudioSwitch
 import com.twilio.audioswitch.AudioDevice
 import com.twilio.audioswitch.AudioSwitch
 import com.twilio.audioswitch.CommDeviceAudioSwitch
 import com.twilio.audioswitch.LegacyAudioSwitch
+import com.twilio.audioswitch.scanners.Scanner
 
 /**
  * Manages the Android platform audio session (audio mode, audio focus, and
@@ -243,8 +244,138 @@ internal class GxAudioSwitchManager(private val context: Context) {
       val bt = devices.any { it is AudioDevice.BluetoothHeadset }
       handler.post { onDevicesChanged(bt) }
     }
+    guardWiredDisconnect(switch)
     return switch
   }
+
+  /**
+   * 0.13.2 (client report 2026-12-08, Redmi Note 11; RN SDK 0.6.1 port): a
+   * 3.5 mm headset plugged in mid-call is first reported as WIRED_HEADPHONES,
+   * then a WIRED_HEADSET is added and the headphones entry REMOVED. AudioSwitch
+   * maps both (and USB_HEADSET) to its one WiredHeadset, so its scanner reports
+   * that removal as "WiredHeadset disconnected" and routing falls back to the
+   * speaker while the headset is still in. Wrap the scanner's listener and drop
+   * that report while a wired output is still connected; a real unplug passes
+   * through. Kotlin `internal` accessors (getListener$audioswitch_release /
+   * setListener$audioswitch_release) are reached by reflection; on any failure
+   * this only logs and [recheckWired] still repairs the route.
+   */
+  private fun guardWiredDisconnect(switch: AbstractAudioSwitch) {
+    try {
+      val scanner = AbstractAudioSwitch::class.java
+        .getMethod("getDeviceScanner\$audioswitch_release")
+        .invoke(switch) ?: return
+      val getListener = scanner.javaClass.getMethod("getListener\$audioswitch_release")
+      val setListener = scanner.javaClass.getMethod("setListener\$audioswitch_release", Scanner.Listener::class.java)
+      val inner = getListener.invoke(scanner) as? Scanner.Listener ?: run {
+        GxLog.w(TAG, "wired guard: ${scanner.javaClass.simpleName} has no listener, not installed")
+        return
+      }
+      setListener.invoke(
+        scanner,
+        object : Scanner.Listener {
+          override fun onDeviceConnected(audioDevice: AudioDevice) = inner.onDeviceConnected(audioDevice)
+
+          override fun onDeviceDisconnected(audioDevice: AudioDevice) {
+            if (audioDevice is AudioDevice.WiredHeadset && wiredOutputConnected()) {
+              GxLog.i(TAG, "wired guard: ignored WiredHeadset disconnect, a wired output is still connected")
+              return
+            }
+            inner.onDeviceDisconnected(audioDevice)
+          }
+        },
+      )
+      GxLog.i(TAG, "wired guard installed on ${scanner.javaClass.simpleName}")
+    } catch (t: Throwable) {
+      GxLog.w(TAG, "wired guard unavailable on this AudioSwitch build, relying on the recheck", t)
+    }
+  }
+
+  /** True while any output AudioSwitch counts as its WiredHeadset is connected (any thread). */
+  private fun wiredOutputConnected(): Boolean = try {
+    AudioRoutePolicy.anyAudioSwitchWired(wiredCandidates().map { it.type })
+  } catch (_: Throwable) {
+    false
+  }
+
+  /** The device list AudioSwitch's scanner reads: communication devices on API 31+, outputs before. */
+  private fun wiredCandidates(): List<AudioDeviceInfo> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      audioManager.availableCommunicationDevices
+    } else {
+      audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+    }
+
+  /** AudioSwitch's scanners call it on the main looper; so do we (no cross-thread switch state). */
+  private fun onSwitchThread(block: () -> Unit) {
+    mainHandler.post {
+      try {
+        block()
+      } catch (t: Throwable) {
+        GxLog.w(TAG, "wired recheck failed", t)
+      }
+    }
+  }
+
+  /**
+   * API 31+: when AudioSwitch already had WiredHeadset selected, the headphones->headset
+   * swap does not reselect it, so the communication device can still point at the removed
+   * id. Point it at the wired device that is there now (headset before headphones).
+   * Handler thread; a no-op when it already matches or the speaker/BT is selected.
+   */
+  private fun reassertWiredCommunicationDevice(switch: AbstractAudioSwitch) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    if (switch.selectedAudioDevice !is AudioDevice.WiredHeadset) return
+    try {
+      val wired = audioManager.availableCommunicationDevices
+        .filter { AudioRoutePolicy.isAudioSwitchWired(it.type) }
+        .minByOrNull { AudioRoutePolicy.wiredPreference(it.type) } ?: return
+      if (audioManager.communicationDevice?.id == wired.id) return
+      val ok = audioManager.setCommunicationDevice(wired)
+      GxLog.i(TAG, "wired recheck: communication device set to wired type ${wired.type} ok=$ok")
+    } catch (t: Throwable) {
+      GxLog.w(TAG, "wired recheck: setCommunicationDevice failed", t)
+    }
+  }
+
+  /**
+   * Handler thread. After a wired output was removed, make AudioSwitch's list
+   * match the platform: add WiredHeadset if a wired output is present but
+   * missing (the swap got through as an unplug), remove it if none is left but
+   * it is still listed (a real unplug the guard held back).
+   */
+  private fun recheckWired() {
+    val switch = audioSwitch ?: return
+    val listed = switch.availableAudioDevices.firstOrNull { it is AudioDevice.WiredHeadset }
+    val wiredNow = wiredOutputConnected()
+    when {
+      wiredNow && listed == null -> {
+        GxLog.i(TAG, "wired recheck: headset still connected, re-adding it to AudioSwitch")
+        onSwitchThread { switch.onDeviceConnected(newWiredHeadset()) }
+      }
+      !wiredNow && listed != null -> {
+        GxLog.i(TAG, "wired recheck: no wired output left, removing the headset from AudioSwitch")
+        onSwitchThread { switch.onDeviceDisconnected(listed) }
+      }
+      wiredNow -> {
+        reassertWiredCommunicationDevice(switch)
+        return
+      }
+      else -> return
+    }
+    // after AudioSwitch selected the re-added headset (main looper), then re-read the routes here
+    mainHandler.post {
+      handler.post {
+        reassertWiredCommunicationDevice(switch)
+        emitRoutes("wiredRecheck")
+      }
+    }
+  }
+
+  // WiredHeadset's constructor is Kotlin-internal (public in bytecode, with the
+  // same default name the scanners use), so Kotlin reaches it by reflection.
+  private fun newWiredHeadset(): AudioDevice =
+    AudioDevice.WiredHeadset::class.java.getConstructor().newInstance()
 
   /** Handler thread. */
   private fun onDevicesChanged(bt: Boolean) {
@@ -306,6 +437,20 @@ internal class GxAudioSwitchManager(private val context: Context) {
   private fun effectiveAudioMode(): Int =
     AudioRoutePolicy.chatroomMode(chatroomEnabled, chatroomMicActive, bluetoothHeadsetAvailable, audioMode)
 
+  /**
+   * 0.14.0 (recordable room audio): runs [block] on the session thread, after
+   * every configure()/start()/stop() posted before it. The playout profile
+   * switch orders its AudioTrack swap against the mode change with this.
+   * False when the session thread is gone (after [dispose]).
+   */
+  fun runOnSessionThread(block: () -> Unit): Boolean = handler.post(block)
+
+  /**
+   * [runOnSessionThread] after [delayMs]. False when the session thread is gone
+   * (after [dispose]): the caller runs it elsewhere.
+   */
+  fun runOnSessionThreadDelayed(delayMs: Long, block: () -> Unit): Boolean = handler.postDelayed(block, delayMs)
+
   // ── 0.4.15 public operations ───────────────────────────────────────────────
 
   /**
@@ -319,7 +464,7 @@ internal class GxAudioSwitchManager(private val context: Context) {
     handler.post {
       val switch = audioSwitch ?: return@post
       if (!isActive) return@post
-      Log.i(TAG, "re-asserting the audio session after an interruption")
+      GxLog.i(TAG, "re-asserting the audio session after an interruption")
       applyConfiguration(switch, sessionConfig)
       switch.deactivate()
       switch.activate()
@@ -344,7 +489,7 @@ internal class GxAudioSwitchManager(private val context: Context) {
     val mode = effectiveAudioMode()
     val engage = mode != audioMode
     if (engage == chatroomEngaged && switch.audioMode == mode) return
-    Log.i(TAG, "chatroom: ${if (engage) "communication mode + Bluetooth microphone" else "back to the configured mode"} ($why)")
+    GxLog.i(TAG, "chatroom: ${if (engage) "communication mode + Bluetooth microphone" else "back to the configured mode"} ($why)")
     chatroomEngaged = engage
     applyConfiguration(switch, sessionConfigSnapshot())
     if (isActive) {
@@ -502,11 +647,28 @@ internal class GxAudioSwitchManager(private val context: Context) {
   // communication-device list, so the platform's output-device callback is the
   // trigger there. Registered on this manager's thread while the session runs.
   private val outputDeviceCallback = object : AudioDeviceCallback() {
-    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = onOutputDevicesChanged("deviceAdded")
+    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+      // 0.14.0: on API 31+ the communication device must follow a newly added wired id
+      if (addedDevices?.any { AudioRoutePolicy.isAudioSwitchWired(it.type) } == true) scheduleWiredRecheck()
+      onOutputDevicesChanged("deviceAdded")
+    }
 
-    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) =
+    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+      // 0.13.2: after AudioSwitch's own scanner has handled the same removal
+      if (removedDevices?.any { AudioRoutePolicy.isAudioSwitchWired(it.type) } == true) scheduleWiredRecheck()
       onOutputDevicesChanged("deviceRemoved")
+    }
+
+    private fun scheduleWiredRecheck() {
+      handler.removeCallbacksAndMessages(wiredRecheckToken)
+      handler.postAtTime(
+        { recheckWired() },
+        wiredRecheckToken,
+        android.os.SystemClock.uptimeMillis() + WIRED_RECHECK_DELAY_MS,
+      )
+    }
   }
+  private val wiredRecheckToken = Any()
   private var outputDeviceCallbackRegistered = false
   private val mediaRecheckToken = Any()
 
@@ -542,13 +704,14 @@ internal class GxAudioSwitchManager(private val context: Context) {
       audioManager.registerAudioDeviceCallback(outputDeviceCallback, handler)
       outputDeviceCallbackRegistered = true
     } catch (t: Throwable) {
-      Log.w(TAG, "output device callback unavailable", t)
+      GxLog.w(TAG, "output device callback unavailable", t)
     }
   }
 
   /** Handler thread. */
   private fun unregisterOutputDeviceCallback() {
     handler.removeCallbacksAndMessages(mediaRecheckToken)
+    handler.removeCallbacksAndMessages(wiredRecheckToken)
     if (!outputDeviceCallbackRegistered) return
     outputDeviceCallbackRegistered = false
     try {
@@ -600,6 +763,8 @@ internal class GxAudioSwitchManager(private val context: Context) {
 
   companion object {
     private const val TAG = "GxAudioSwitchManager"
+    // RN SDK 0.6.1: lets AudioSwitch's scanner handle the same removal first
+    private const val WIRED_RECHECK_DELAY_MS = 300L
     private const val SCO_SETTLE_MS = 1200L
     private val CHATROOM_TOKEN = Any()
     private const val MAX_SETTLE_RECHECKS = 4

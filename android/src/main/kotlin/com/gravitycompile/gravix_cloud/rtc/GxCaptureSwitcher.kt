@@ -9,7 +9,7 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
@@ -96,7 +96,7 @@ internal class GxCaptureSwitcher(
     // set here, applied on the module thread (idempotent: a later call, or
     // the next other-app action, re-applies it if the executor was not up)
     singerSource = source
-    Log.i(TAG, "singer capture source -> ${source ?: "off"}")
+    GxLog.i(TAG, "singer capture source -> ${source ?: "off"}")
     run { applyOnWorker(action, attempt = 0) }
   }
 
@@ -113,7 +113,7 @@ internal class GxCaptureSwitcher(
         try {
           block()
         } catch (t: Throwable) {
-          Log.w(TAG, "capture action failed", t)
+          GxLog.w(TAG, "capture action failed", t)
         }
       }
     } catch (_: RejectedExecutionException) {
@@ -124,7 +124,7 @@ internal class GxCaptureSwitcher(
   private fun applyOnWorker(next: OtherAppAudioPolicy.Action, attempt: Int) {
     val prev = action
     action = next
-    Log.i(TAG, "capture action $prev -> $next")
+    GxLog.i(TAG, "capture action $prev -> $next")
     val singer = singerSource
     val wantSource = singer == null && next == OtherAppAudioPolicy.Action.VOICE_COMMUNICATION
     val wantEffects = singer == null && (next == OtherAppAudioPolicy.Action.PLATFORM_EFFECTS || wantSource)
@@ -175,14 +175,14 @@ internal class GxCaptureSwitcher(
     effectsSession = session
     aec = if (AcousticEchoCanceler.isAvailable()) create { AcousticEchoCanceler.create(session) } else null
     ns = if (NoiseSuppressor.isAvailable()) create { NoiseSuppressor.create(session) } else null
-    Log.i(TAG, "platform effects on session $session: aec=${describe(aec)} ns=${describe(ns)}")
+    GxLog.i(TAG, "platform effects on session $session: aec=${describe(aec)} ns=${describe(ns)}")
     return true
   }
 
   private fun <T : AudioEffect> create(make: () -> T?): T? = try {
     make()?.also { it.enabled = true }
   } catch (t: Throwable) {
-    Log.w(TAG, "platform effect unavailable: $t")
+    GxLog.w(TAG, "platform effect unavailable: $t")
     null
   }
 
@@ -199,7 +199,7 @@ internal class GxCaptureSwitcher(
     try { ns?.release() } catch (_: Throwable) {}
     aec = null
     ns = null
-    Log.i(TAG, "platform effects released (session $effectsSession)")
+    GxLog.i(TAG, "platform effects released (session $effectsSession)")
     effectsSession = 0
   }
 
@@ -211,7 +211,7 @@ internal class GxCaptureSwitcher(
   private fun readSource(input: Any): Int? = try {
     field(input, "audioSource").getInt(input)
   } catch (t: Throwable) {
-    Log.w(TAG, "capture source unreadable: $t")
+    GxLog.w(TAG, "capture source unreadable: $t")
     null
   }
 
@@ -224,7 +224,7 @@ internal class GxCaptureSwitcher(
       sourceField.setInt(input, target)
       if (!running) {
         // not recording: the next start opens with the new source
-        Log.i(TAG, "capture source -> $target (applies at the next start)")
+        GxLog.i(TAG, "capture source -> $target (applies at the next start)")
         return
       }
       releaseEffects()
@@ -257,7 +257,7 @@ internal class GxCaptureSwitcher(
       var frames = init.invoke(input, sampleRate, channels, true) as Int
       var started = frames >= 0 && start.invoke(input) as Boolean
       if (!started && target != original) {
-        Log.w(TAG, "capture source $target refused (init=$frames): back to $original")
+        GxLog.w(TAG, "capture source $target refused (init=$frames): back to $original")
         try {
           if (recorder(input) != null) {
             client.set(false)
@@ -275,7 +275,7 @@ internal class GxCaptureSwitcher(
         started = frames >= 0 && start.invoke(input) as Boolean
       }
       val ms = (System.nanoTime() - t0) / 1_000_000
-      Log.i(TAG, "capture source -> ${sourceField.getInt(input)} restarted=$started in ${ms} ms " +
+      GxLog.i(TAG, "capture source -> ${sourceField.getInt(input)} restarted=$started in ${ms} ms " +
         "(rate=$sampleRate ch=$channels session=${recorder(input)?.audioSessionId})")
     }
   }

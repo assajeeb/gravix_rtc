@@ -26,6 +26,7 @@ import 'gravix_noise_native.dart' show gravixNsNormalizeConfigureReply, gravixNs
 import 'gravix_noise_options.dart';
 import 'gravix_noise_report.dart';
 import 'gravix_noise_resolver.dart';
+import '../gravix_log.dart';
 
 /// Live state (ValueListenable on [GravixNoiseSuppression.state]).
 @immutable
@@ -375,7 +376,7 @@ class GravixNoiseSuppression {
       // re-read each time: the studio model changes when the LL pack arrives
       _facts = await _native.deviceFacts() ?? _facts;
     } catch (e) {
-      debugPrint('[GravixNS] facts unavailable: $e');
+      gravixDebugPrint('[GravixNS] facts unavailable: $e');
     }
     final facts = GravixNsDeviceFacts.fromJson({'platform': _platform, ...?_facts});
     final studioAvailable = _facts?['studioAvailable'] == true;
@@ -393,7 +394,7 @@ class GravixNoiseSuppression {
       benchmarkP95: o.benchmarkP95,
     );
     if (r.needsBenchmark && benchKey != null) _startBenchmark(o, benchKey);
-    debugPrint(
+    gravixDebugPrint(
       gravixNsLogLine(
         GravixNsStep.policy,
         engine: r.engine,
@@ -441,7 +442,7 @@ class GravixNoiseSuppression {
         },
       });
     } catch (e) {
-      debugPrint('[GravixNS] configure failed: $e');
+      gravixDebugPrint('[GravixNS] configure failed: $e');
     }
     _listen();
     var engine = r.engine;
@@ -482,7 +483,7 @@ class GravixNoiseSuppression {
       final raw = await _native.readBenchmarkCache();
       if (raw != null) _bench = (json.decode(raw) as Map).cast<String, dynamic>();
     } catch (e) {
-      debugPrint('[GravixNS] benchmark cache unreadable: $e');
+      gravixDebugPrint('[GravixNS] benchmark cache unreadable: $e');
     }
   }
 
@@ -495,7 +496,7 @@ class GravixNoiseSuppression {
       try {
         final m = await _native.benchmark(o.benchmarkP95.inMicroseconds);
         final ok = m != null && m['ok'] == true;
-        debugPrint(
+        gravixDebugPrint(
           gravixNsLogLine(
             GravixNsStep.bench,
             engine: _state.value.engine,
@@ -526,7 +527,7 @@ class GravixNoiseSuppression {
         final cur = _options;
         if (cur != null) await _apply(cur, _state.value.mode);
       } catch (e) {
-        debugPrint('[GravixNS] benchmark failed: $e');
+        gravixDebugPrint('[GravixNS] benchmark failed: $e');
       } finally {
         _benchRun = null;
       }
@@ -539,7 +540,7 @@ class GravixNoiseSuppression {
 
   void _set(GravixNsState s, GravixNoiseSuppressionOptions o, String step, {Duration? elapsed, String? detail}) {
     _state.value = s;
-    debugPrint(
+    gravixDebugPrint(
       gravixNsLogLine(
         step,
         engine: s.engine,
@@ -657,7 +658,7 @@ class GravixNoiseSuppression {
     final o = _options;
     if (o == null) return;
     if (gravixProcessingHeld?.call() ?? false) {
-      debugPrint('[GravixNS] singer mode holds the microphone processing: not re-applied');
+      gravixDebugPrint('[GravixNS] singer mode holds the microphone processing: not re-applied');
       return;
     }
     for (final w in List.of(_tracks)) {
@@ -667,11 +668,11 @@ class GravixNoiseSuppression {
       final want = gravixNsProcessing(base, o, _resolvedEngine);
       try {
         await t.setAudioProcessingOptions(want);
-        debugPrint(
+        gravixDebugPrint(
           '[GravixNS] webrtc processing ns=${want.noiseSuppression} agc=${want.autoGainControl} track=${t.mediaStreamTrack.id}',
         );
       } catch (e) {
-        debugPrint('[GravixNS] webrtc processing not changed: $e');
+        gravixDebugPrint('[GravixNS] webrtc processing not changed: $e');
       }
     }
   }

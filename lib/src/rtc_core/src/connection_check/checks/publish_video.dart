@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import '../../support/gravix_camera_guard.dart';
 import '../../track/local/video.dart';
 import 'checker.dart';
 
@@ -26,6 +27,12 @@ class PublishVideoCheck extends Checker {
 
   @override
   Future<void> perform() async {
+    // GRAVIX (camera guard): a camera effect owns the camera for a live: no test camera now
+    if (GravixCameraGuard.blocks(const {'video': true})) {
+      appendWarning('skipped: a Gravix camera effect owns the camera (live); the camera test would take it away');
+      skip();
+      return;
+    }
     final room = await connect();
 
     final track = await LocalVideoTrack.createCameraTrack();

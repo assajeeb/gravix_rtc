@@ -15,7 +15,7 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
@@ -31,6 +31,7 @@ import '../stats/stats.dart';
 import '../support/disposable.dart';
 import '../types/other.dart';
 import '../support/gravix_native_gate.dart';
+import '../../../gravix_log.dart';
 
 /// Wrapper around a MediaStreamTrack with additional metadata.
 /// Base for [AudioTrack] and [VideoTrack],
@@ -95,7 +96,7 @@ abstract class Track extends DisposableChangeNotifier with EventsEmittable<Track
   void _logStatsOnce(String detail) {
     if (_gravixStatsLogged) return;
     _gravixStatsLogged = true;
-    debugPrint('[GravixStats] track-scoped kind=${kind.name} source=${source.name} $detail');
+    gravixDebugPrint('[GravixStats] track-scoped kind=${kind.name} source=${source.name} $detail');
   }
 
   Track(this.kind, this.source, this._mediaStream, this._mediaStreamTrack, {this.receiver}) {

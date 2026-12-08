@@ -18,6 +18,7 @@ import 'package:flutter/foundation.dart';
 import '../../options.dart';
 import '../../publication/local.dart';
 import '../../stats/stats.dart';
+import '../../support/gravix_camera_guard.dart';
 import '../../track/local/video.dart';
 import '../../types/video_encoding.dart';
 import 'checker.dart';
@@ -70,6 +71,12 @@ class ConnectionProtocolCheck extends Checker {
 
   @override
   Future<void> perform() async {
+    // GRAVIX (camera guard): a camera effect owns the camera for a live: no test camera now
+    if (GravixCameraGuard.blocks(const {'video': true})) {
+      appendWarning('skipped: a Gravix camera effect owns the camera (live); the camera test would take it away');
+      skip();
+      return;
+    }
     final udpStats = await _checkConnectionProtocol(CheckProtocol.udp);
     final tcpStats = await _checkConnectionProtocol(CheckProtocol.tcp);
     _bestStats = udpStats;

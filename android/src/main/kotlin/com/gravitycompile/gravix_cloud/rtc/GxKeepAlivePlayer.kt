@@ -5,7 +5,7 @@ package com.gravitycompile.gravix_cloud.rtc
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -59,7 +59,7 @@ internal class GxKeepAlivePlayer(
 
   private fun run() {
     if (webRtcPlaying()) {
-      Log.i(TAG, "keep-alive not started: WebRTC playout already runs")
+      GxLog.i(TAG, "keep-alive not started: WebRTC playout already runs")
       return
     }
     var track: AudioTrack? = null
@@ -86,13 +86,13 @@ internal class GxKeepAlivePlayer(
         .build()
       val zeros = ByteArray(SAMPLE_RATE / 50 * 2) // 20 ms
       track.play()
-      Log.i(TAG, "keep-alive playing (usage ${me.usage})")
+      GxLog.i(TAG, "keep-alive playing (usage ${me.usage})")
       // write() blocks once the buffer is full: paced by the device, ~50 wakeups/s of a few bytes
       while (running && !Thread.currentThread().isInterrupted) {
         if (track.write(zeros, 0, zeros.size) < 0) break
       }
     } catch (t: Throwable) {
-      Log.w(TAG, "keep-alive player failed", t)
+      GxLog.w(TAG, "keep-alive player failed", t)
     } finally {
       try {
         track?.pause()
@@ -103,7 +103,7 @@ internal class GxKeepAlivePlayer(
       track?.release()
       // after release: a configuration still listing it never reads as another app
       if (added != null) started.remove(added)
-      Log.i(TAG, "keep-alive stopped")
+      GxLog.i(TAG, "keep-alive stopped")
     }
   }
 

@@ -18,6 +18,7 @@ import 'gravix_init_measure.dart' show gravixRegionMeasurement;
 import 'gravix_region_media.dart' show GravixRegionLog, gravixLastRegionDirectory, gravixLastRegionShortlist;
 import 'gravix_region_report.dart';
 import 'gravix_region_selection.dart' show GravixRegionHomeGuard;
+import '../gravix_log.dart';
 
 /// Probes one region URL. Completes normally if the region answered, throws
 /// otherwise. Injected so the race is testable without a network.
@@ -492,7 +493,7 @@ Future<String> gravixConnectWithLadder({
         return appUrl;
       }
       if (i == urls.length - 1 || !isRetryable(e)) rethrow;
-      debugPrint('🌍 region ${urls[i]} refused the connection ($e); trying ${urls[i + 1]}');
+      gravixDebugPrint('🌍 region ${urls[i]} refused the connection ($e); trying ${urls[i + 1]}');
     }
   }
   throw StateError('unreachable: the loop returns or rethrows');

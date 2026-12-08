@@ -1,7 +1,7 @@
 package com.gravitycompile.gravix_cloud.rtc
 
 import android.content.Context
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -56,7 +56,7 @@ internal object GxCaptureDump {
     dropped = 0
     active = true
     writer = Thread({ writeLoop(pre, post, rate) }, "GravixCapDump").apply { start() }
-    Log.i(TAG, "[GravixNS] capdump start rate=$rate pre=${pre.absolutePath}")
+    GxLog.i(TAG, "[GravixNS] capdump start rate=$rate pre=${pre.absolutePath}")
   }
 
   /** Audio thread, before NS. */
@@ -107,9 +107,9 @@ internal object GxCaptureDump {
           patch(a, rate, samples); patch(b, rate, samples)
         }
       }
-      Log.i(TAG, "[GravixNS] capdump end seconds=${samples / rate} dropped=$dropped")
+      GxLog.i(TAG, "[GravixNS] capdump end seconds=${samples / rate} dropped=$dropped")
     } catch (t: Throwable) {
-      Log.w(TAG, "[GravixNS] capdump failed: $t")
+      GxLog.w(TAG, "[GravixNS] capdump failed: $t")
     } finally {
       active = false
     }

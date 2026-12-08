@@ -406,7 +406,7 @@ public class GravixClientPlugin: NSObject, FlutterPlugin {
         // engine state (when category selection is enabled), matching what the
         // engine-lifecycle callbacks would apply.
         if let error = audioEngineObserver?.applyCachedConfiguration() {
-            print("[Gravix] Configure audio error: ", error)
+            GxLog.e("[Gravix] Configure audio error: \(error)")
             result(FlutterError(code: "configure", message: error.localizedDescription, details: nil))
         } else {
             result(true)
@@ -430,7 +430,7 @@ public class GravixClientPlugin: NSObject, FlutterPlugin {
         result(FlutterMethodNotImplemented)
         #else
         if let error = GravixClientPlugin.deactivateAudioSession() {
-            print("[Gravix] Deactivate audio session error: ", error)
+            GxLog.e("[Gravix] Deactivate audio session error: \(error)")
             result(FlutterError(code: "deactivateAudioSession", message: error.localizedDescription, details: nil))
         } else {
             result(true)
@@ -517,11 +517,11 @@ public class GravixClientPlugin: NSObject, FlutterPlugin {
         // module) if needed. That is intentional here, so the gate is in
         // place before anything else can start the engine.
         guard let adm = FlutterWebRTCPlugin.sharedSingleton()?.peerConnectionFactory?.audioDeviceModule else {
-            print("[Gravix] engine availability pending but audio device module is unavailable")
+            GxLog.i("[Gravix] engine availability pending but audio device module is unavailable")
             return
         }
         if adm.setEngineAvailability(pending) != 0 {
-            print("[Gravix] failed to apply pending engine availability")
+            GxLog.e("[Gravix] failed to apply pending engine availability")
         }
     }
 
@@ -886,7 +886,7 @@ public class GravixClientPlugin: NSObject, FlutterPlugin {
             result(true)
         #endif
         default:
-            print("[Gravix] method not found: ", call.method)
+            GxLog.w("[Gravix] method not found: \(call.method)")
             result(FlutterMethodNotImplemented)
         }
     }
@@ -970,7 +970,7 @@ extension GravixClientPlugin {
                     // succeeded and the override is re-applied on the next
                     // engine lifecycle event.
                     guard !isActive else { throw error }
-                    print("[Gravix] overrideOutputAudioPort skipped, session not active yet: \(error)")
+                    GxLog.i("[Gravix] overrideOutputAudioPort skipped, session not active yet: \(error)")
                 }
             }
             return nil
@@ -1137,7 +1137,7 @@ class GxAudioEngineObserver: NSObject, RTCAudioDeviceModuleDelegate {
         // unsuitable category. Only a policy the app actually pushed aborts
         // the engine operation when it cannot be applied.
         if resolved.isDefaultPreset {
-            print("[Gravix] AudioEngine: default audio session preset not applied, continuing: \(error)")
+            GxLog.e("[Gravix] AudioEngine: default audio session preset not applied, continuing: \(error)")
             return nil
         }
         return error
@@ -1230,7 +1230,7 @@ class GxAudioEngineObserver: NSObject, RTCAudioDeviceModuleDelegate {
         #if !os(macOS)
         if isPlayoutEnabled || isRecordingEnabled {
             if let error = applyManagedConfiguration(isRecordingEnabled: isRecordingEnabled) {
-                print("[Gravix] AudioEngine willEnable: failed to configure audio session: \(error)")
+                GxLog.e("[Gravix] AudioEngine willEnable: failed to configure audio session: \(error)")
                 resultCode = GravixClientPlugin.kAudioEngineErrorFailedToConfigureAudioSession
             }
             if resultCode == 0 {
@@ -1255,7 +1255,7 @@ class GxAudioEngineObserver: NSObject, RTCAudioDeviceModuleDelegate {
             // example, mic off while remote playout continues). Re-apply so
             // dynamic category selection follows the new engine state.
             if let error = applyManagedConfiguration(isRecordingEnabled: isRecordingEnabled) {
-                print("[Gravix] AudioEngine didDisable: failed to configure audio session: \(error)")
+                GxLog.e("[Gravix] AudioEngine didDisable: failed to configure audio session: \(error)")
                 resultCode = GravixClientPlugin.kAudioEngineErrorFailedToConfigureAudioSession
             }
         } else {
@@ -1268,7 +1268,7 @@ class GxAudioEngineObserver: NSObject, RTCAudioDeviceModuleDelegate {
                 // keeps reflecting the live session. Flipping it to false here
                 // would make a later configureNativeAudio(automatic:) cache-only
                 // while the session is in fact still active.
-                print("[Gravix] AudioEngine didDisable: failed to deactivate audio session: \(error)")
+                GxLog.e("[Gravix] AudioEngine didDisable: failed to deactivate audio session: \(error)")
                 resultCode = GravixClientPlugin.kAudioEngineErrorFailedToConfigureAudioSession
             }
         }

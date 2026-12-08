@@ -2,12 +2,11 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show debugPrint;
-
 import '../rtc_core/src/core/room.dart';
 import '../rtc_core/src/exceptions.dart' show RetiredServerException;
 import '../rtc_core/src/support/websocket/standby.dart';
 import '../rtc_core/src/utils.dart';
+import '../gravix_log.dart';
 
 /// The standby pre-connect, without a `GravixRoomService` (0.4.8).
 ///
@@ -38,7 +37,7 @@ abstract final class GravixStandby {
     // standby that could not open; the join itself throws RetiredServerException).
     final retired = RetiredServerException.retiredHostOf(url);
     if (retired != null) {
-      debugPrint('Gravix standby: ${RetiredServerException(retired).message}');
+      gravixDebugPrint('Gravix standby: ${RetiredServerException(retired).message}');
       return false;
     }
     try {

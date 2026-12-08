@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../audio/gravix_audio_host.dart';
 import '../audio/gravix_audio_routing.dart';
+import '../audio/gravix_recordable_playout.dart';
 import '../audio/gravix_early_call_audio.dart';
 import '../backend/gravix_token_provider.dart';
 import '../beauty/gravix_beauty_filter.dart';
@@ -43,6 +44,8 @@ import '../rtc_core/src/support/http_client.dart' show sdkHttpHead;
 import '../rtc_core/src/support/region_url_provider.dart' show toHttpUrl;
 import '../rtc_core/src/support/websocket/standby.dart';
 import 'gravix_data_saver.dart';
+import 'gravix_diagnostics.dart';
+import 'gravix_ping.dart';
 import 'gravix_red_mode.dart';
 import 'gravix_singer_mode.dart';
 import '../noise/gravix_noise_native.dart' show GravixNoiseNative;
@@ -61,6 +64,7 @@ import '../rtc_core/src/internal/events.dart'
         SignalJoinResponseEvent,
         SignalOfferEvent,
         SignalParticipantUpdateEvent;
+import '../gravix_log.dart';
 
 /// ════════════════════════════════════════════════════════════════════════════
 ///  GravixRoomService — ONE service for ALL room/call work in the app.
@@ -107,6 +111,7 @@ import '../rtc_core/src/internal/events.dart'
 ///   [videoEffectActive] stays false.
 class GravixRoomService implements GravixAudioHost {
   GravixRoomService({
+    GravixLogLevel? logLevel,
     GravixVideoEffect? videoEffect,
     List<GravixVideoEffect>? videoEffects,
     @Deprecated('Pass videoEffect: (a GravixVideoEffect). Removal no earlier than 2027-09.') GravixBeautyFilter? beauty,
@@ -119,6 +124,7 @@ class GravixRoomService implements GravixAudioHost {
     this.regionWait = kGravixJoinMeasureWait,
     this.noiseSuppression = const GravixNoiseSuppressionOptions(),
     this.muteReleasesMic = true,
+    this.recordableAudio = false,
     bool videoEffectActiveFollowsEnabled = true,
     this.videoEffectIdleRelease,
     this.mutedMusicNotSpeaking = true,
@@ -130,7 +136,9 @@ class GravixRoomService implements GravixAudioHost {
     @visibleForTesting Future<bool> Function()? requestMicPermission,
     @visibleForTesting Future<void> Function(bool enabled)? applyMic,
     @visibleForTesting Future<LocalAudioTrack> Function(AudioCaptureOptions options)? createMicTrack,
+    @visibleForTesting GravixRecordablePlayout? recordablePlayout,
   }) : _applyMic = applyMic,
+       _recordable = recordablePlayout ?? GravixRecordablePlayout(),
        _createMicTrackSeam = createMicTrack,
        _prepareConnection = prepareConnection ?? _defaultPrepareConnection,
        _requestMicPermission = requestMicPermission ?? _defaultRequestMicPermission,
@@ -150,6 +158,8 @@ class GravixRoomService implements GravixAudioHost {
        _regionCache = regionDecisionCache ?? GravixRegionDecisionCache.shared,
        _connectRoomSeam = connectRoom,
        _createRoomSeam = createRoom {
+    // The SDK's log level (default off in a release build): see GravixLog.
+    if (logLevel != null) GravixLog.level = logLevel;
     this.roomMusic.gravixMicProfileHeld = () => _singer.active;
     GravixNoiseSuppression.instance.gravixProcessingHeld = () => _singer.active;
   }
@@ -209,9 +219,9 @@ class GravixRoomService implements GravixAudioHost {
   /// card's monitor; on the loudspeaker pass `echoCancellation: true`. Never
   /// switched on by the SDK (not on a wired route either).
   Future<GravixSingerModeState> setSingerMode(bool on, {GravixSingerOptions options = const GravixSingerOptions()}) {
-    debugPrint('singer mode -> ${on ? options : 'off'}');
+    gravixDebugPrint('singer mode -> ${on ? options : 'off'}');
     return _singer.set(on, options).then((s) {
-      debugPrint('singer mode: $s');
+      gravixDebugPrint('singer mode: $s');
       return s;
     });
   }
@@ -284,11 +294,11 @@ class GravixRoomService implements GravixAudioHost {
     return false;
   }
 
-  /// This SDK always publishes and plays out on the voice-communication
-  /// profile (see `_configureAudioSession`), so the media-usage path the
-  /// reference guards against does not arise here.
+  /// The room plays on the media profile right now: a listener with
+  /// [recordableAudio] (0.14.0). False otherwise: the voice-communication
+  /// profile, whose `MODE_IN_COMMUNICATION` the session guard checks.
   @override
-  bool get recordableRoomAudio => false;
+  bool get recordableRoomAudio => recordableAudio && _recordable.mediaNow;
 
   Room? _room;
   Timer? _statsTimer; // debug video stats loop
@@ -323,7 +333,7 @@ class GravixRoomService implements GravixAudioHost {
   void Function(GravixDataSaverEvent event)? onDataSaverEvent;
 
   void _onDataSaverEvent(GravixDataSaverEvent event) {
-    debugPrint('📶 data-saver event: $event');
+    gravixDebugPrint('📶 data-saver event: $event');
     if (_disposed) return;
     dataSaverEvent.value = event;
     onDataSaverEvent?.call(event);
@@ -482,7 +492,7 @@ class GravixRoomService implements GravixAudioHost {
       if (before != null) await before;
       await step();
     } catch (e) {
-      debugPrint('video effect camera swap failed: $e');
+      gravixDebugPrint('video effect camera swap failed: $e');
     } finally {
       if (identical(_effectSwap, done.future)) _effectSwap = null;
       done.complete();
@@ -511,26 +521,31 @@ class GravixRoomService implements GravixAudioHost {
       return;
     }
     if (_swapStale(room)) return;
-    debugPrint(
+    gravixDebugPrint(
       'video effect "${_effect.effect?.name}" disabled for ${videoEffectIdleRelease!.inMilliseconds} ms: normal camera',
     );
     _effectReleased = true;
     final calls = _cameraCalls;
-    if (pub?.sid != null) await local!.removePublishedTrack(pub!.sid);
-    if (_effect.target != null) {
-      await _effect.onCameraStopped(); // the owner's detach closes its camera
-    } else {
-      try {
-        await _effect.cameraOwner?.detach(); // published but not yet attached: close it directly
-      } catch (e) {
-        debugPrint('video effect release: detach failed: $e');
+    try {
+      _ownerTrackId = null;
+      if (pub?.sid != null) await local!.removePublishedTrack(pub!.sid);
+      if (_effect.target != null) {
+        await _effect.onCameraStopped(); // the owner's detach closes its camera
+      } else {
+        try {
+          await _effect.cameraOwner?.detach(); // published but not yet attached: close it directly
+        } catch (e) {
+          gravixDebugPrint('video effect release: detach failed: $e');
+        }
       }
+    } finally {
+      _markEffectCamera(false); // closed (or failing): the normal camera below may open
     }
     // the app set the camera meanwhile (its call decides), or the room is leaving
     if (calls != _cameraCalls || _swapStale(room)) return;
     await _setCameraEnabledNow(true); // the owner declines while released: the normal camera
     if (!_swapStale(room) && localParticipant?.getTrackPublicationBySource(TrackSource.camera) == null) {
-      debugPrint('video effect release: the normal camera did not open; the effect camera again');
+      gravixDebugPrint('video effect release: the normal camera did not open; the effect camera again');
       _effectReleased = false;
       await _setCameraEnabledNow(true);
       // still disabled: try once more later, then leave the effect camera on (no gap every period)
@@ -570,7 +585,7 @@ class GravixRoomService implements GravixAudioHost {
         localParticipant?.getTrackPublicationBySource(TrackSource.camera) == null) {
       // the effect's camera did not open: the normal camera again, not a dark one (the next camera on
       // tries the effect again)
-      debugPrint('video effect camera restore failed: back to the normal camera');
+      gravixDebugPrint('video effect camera restore failed: back to the normal camera');
       _effectReleased = true;
       try {
         await _setCameraEnabledNow(true);
@@ -636,6 +651,28 @@ class GravixRoomService implements GravixAudioHost {
   /// instant and room music continues under a mute
   /// ([GravixMusicOptions.continueWhileMicMuted]).
   final bool muteReleasesMic;
+
+  /// Screen recordings capture the room's audio (0.14.0, opt-in, Android; off
+  /// = exactly the 0.13 behaviour).
+  ///
+  /// Android's playback capture (a screen recorder's "internal audio") never
+  /// records voice-communication audio, and the room plays on that profile so
+  /// the platform echo cancellation works. With this on, a listener (the
+  /// microphone off) plays the room as media (USAGE_MEDIA, capture allowed,
+  /// `MODE_NORMAL`: the speaker or the headset, the media volume), which a
+  /// recorder captures; turning the microphone on (a seat) switches back to the
+  /// voice-communication profile before the capture opens, and turning it off
+  /// returns to media after ~1.2 s. Each switch restarts the playout in place
+  /// (a short gap) and moves the volume keys between the call and the media
+  /// volume. A seat's audio is still not recordable. The app manifest must not
+  /// set `android:allowAudioPlaybackCapture="false"`. iOS: unchanged (a
+  /// listener already plays on the playback category).
+  final bool recordableAudio;
+
+  final GravixRecordablePlayout _recordable;
+
+  @visibleForTesting
+  GravixRecordablePlayout get debugRecordablePlayout => _recordable;
 
   /// A participant whose microphone is muted while room music keeps playing for the room
   /// (Android) is not in [activeSpeakers] (0.12.3, default true): the room's speaker levels under
@@ -829,6 +866,51 @@ class GravixRoomService implements GravixAudioHost {
 
   /// True once connected to a room.
   final ValueNotifier<bool> isConnected = ValueNotifier<bool>(false);
+
+  /// The network ping in ms: the round trip of the live media path to the
+  /// Gravix server this room is on (null while not connected or before the
+  /// first measurement). Measured only while listened to, every 2 s; show it
+  /// with `GravixPingChip(ping: service.ping)`.
+  late final GravixPing ping = GravixPing(readPingMs, connected: isConnected);
+
+  /// Developer diagnostics: every 2 s while listened to, what the call really
+  /// does (camera / beauty fps, encoder hardware or software, CPU or bandwidth
+  /// limit, loss, round trip, what this device receives), plain-language
+  /// warnings and recent errors. Show it with
+  /// `GravixDiagnosticsOverlay(diagnostics: service.diagnostics)` (debug builds
+  /// only by default). No server address is ever in it.
+  late final GravixDiagnostics diagnostics = GravixDiagnostics(_readDiagnosticsStats, connected: isConnected);
+
+  Future<({List<GravixStat> publisher, List<GravixStat> subscriber, Map<String, String> owners})>
+  _readDiagnosticsStats() async {
+    final room = _room;
+    const empty = <GravixStat>[];
+    if (room == null) return (publisher: empty, subscriber: empty, owners: const <String, String>{});
+    Future<List<GravixStat>> read(RTCPeerConnection? pc) async {
+      if (pc == null) return empty;
+      try {
+        return [
+          for (final r in await pc.getStats()) (id: r.id, type: r.type, timestampUs: r.timestamp, values: r.values),
+        ];
+      } catch (_) {
+        return empty;
+      }
+    }
+
+    final engine = room.engine;
+    final pubPc = engine.publisher?.pc;
+    final subPc = engine.subscriber?.pc;
+    final pub = await read(pubPc);
+    final sub = identical(subPc, pubPc) ? pub : await read(subPc);
+    final owners = <String, String>{};
+    for (final p in room.remoteParticipants.values) {
+      for (final t in p.trackPublications.values) {
+        final id = t.track?.mediaStreamTrack.id;
+        if (id != null) owners[id] = p.identity;
+      }
+    }
+    return (publisher: pub, subscriber: sub, owners: owners);
+  }
 
   /// 0.4.13: true while a [connect] is joining (from the call until it
   /// returns). Gate join-dependent UI ("Take seat", the mic button) on
@@ -1055,7 +1137,7 @@ class GravixRoomService implements GravixAudioHost {
     final key = gravixSessionKey(token);
     final inFlight = _connectInFlight;
     if (inFlight != null && key != null && inFlight.key == key && inFlight.token == token) {
-      debugPrint('Gravix connect: the same room/identity is already joining; not starting a second session');
+      gravixDebugPrint('Gravix connect: the same room/identity is already joining; not starting a second session');
       return inFlight.done.future;
     }
     final room = _room;
@@ -1067,7 +1149,9 @@ class GravixRoomService implements GravixAudioHost {
           sessionToken: _sessionToken,
           state: room?.connectionState,
         )) {
-      debugPrint('Gravix connect: already in this room as this identity (${room?.connectionState.name}); session kept');
+      gravixDebugPrint(
+        'Gravix connect: already in this room as this identity (${room?.connectionState.name}); session kept',
+      );
       return Future<bool>.value(true);
     }
     // 0.4.13: a connect for another session supersedes the one still joining:
@@ -1357,6 +1441,9 @@ class GravixRoomService implements GravixAudioHost {
       earlyCallAudioStarted = false;
       // </candidate:earlyCallAudio>
       timeline?.mark(GravixJoinStep.audioSessionStart);
+      // recordableAudio (0.14.0): the first playout profile, before the room's
+      // session start applies it (a listener joins on the media profile)
+      if (recordableAudio) await _recordable.enterRoom(seat: publishMic);
       // Until 2026-09-19 this was awaited HERE, before any network work: every
       // join paid the audio-session bring-up (a platform round trip or several,
       // more on a cold start) before it sent its first byte, although nothing
@@ -1544,7 +1631,7 @@ class GravixRoomService implements GravixAudioHost {
         );
         report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: measuredPick.url);
         connectionReport.value = report;
-        debugPrint('🌍 region: ${measuredPick.url} measured at start-up');
+        gravixDebugPrint('🌍 region: ${measuredPick.url} measured at start-up');
       } else if (homeFastHit != null) {
         connectUrl = homeFastHit.entry.url;
         joinSource = 'home-warm';
@@ -1582,7 +1669,7 @@ class GravixRoomService implements GravixAudioHost {
         );
         report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: remembered.url);
         connectionReport.value = report;
-        debugPrint('🌍 region: ${remembered.url} from memory (${remembered.rtt.inMilliseconds}ms last race)');
+        gravixDebugPrint('🌍 region: ${remembered.url} from memory (${remembered.rtt.inMilliseconds}ms last race)');
       } else if (regionProbe && effectiveRegionUrls.isNotEmpty) {
         _probeStartedAt = DateTime.now();
         // raceEntries, not race: an entry carrying the gateway's probe_url is
@@ -1614,7 +1701,7 @@ class GravixRoomService implements GravixAudioHost {
           fallbackReason: outcome.fallbackReason,
         );
         connectionReport.value = report;
-        debugPrint(
+        gravixDebugPrint(
           outcome.winner == null
               ? '🌍 region probe: no responder (${outcome.fallbackReason.name}), using pinned $url'
               : '🌍 region probe: ${outcome.winner} won in ${outcome.elapsed.inMilliseconds}ms',
@@ -1935,7 +2022,7 @@ class GravixRoomService implements GravixAudioHost {
         try {
           await music.install();
         } catch (e) {
-          debugPrint('Music mixer install skipped: $e');
+          gravixDebugPrint('Music mixer install skipped: $e');
         }
         timeline?.notePath('svc:musicInstallEnd');
 
@@ -1992,7 +2079,7 @@ class GravixRoomService implements GravixAudioHost {
               if (!micGate.isCompleted) micGate.complete();
             })
             .catchError((Object e) {
-              debugPrint('Gravix background publish failed: $e');
+              gravixDebugPrint('Gravix background publish failed: $e');
             });
         _initialPublish = publishing;
         unawaited(
@@ -2007,7 +2094,7 @@ class GravixRoomService implements GravixAudioHost {
       _redMode = red;
       if (red == GravixRedMode.auto && publishMic) _startRedAuto(redLossThresholdPct);
 
-      debugPrint('✅ Gravix connected room="${room.name}" id="${localParticipant?.identity}"');
+      gravixDebugPrint('✅ Gravix connected room="${room.name}" id="${localParticipant?.identity}"');
 
       if (timeline != null) {
         timeline.mark(GravixJoinStep.connectReturned);
@@ -2028,7 +2115,7 @@ class GravixRoomService implements GravixAudioHost {
       );
       return true;
     } catch (e) {
-      debugPrint('❌ Gravix connect error: $e');
+      gravixDebugPrint('❌ Gravix connect error: $e');
       _joiningRoom = null;
       _attemptConnectOptions = null;
       // publishMicOnJoin: a capture the room never took (the join failed before
@@ -2046,6 +2133,9 @@ class GravixRoomService implements GravixAudioHost {
       unawaited(_earlyCallAudioCancel?.call());
       _earlyCallAudioCancel = null;
       // </candidate:earlyCallAudio>
+      // recordableAudio (0.14.0): a failed or abandoned join gives the engine-wide
+      // playout profile back (voice), like a leave; a next attempt enters again
+      if (recordableAudio) await _recordable.leaveRoom();
       // A join that failed still reports how far it got.
       _queueJoinAnalytics(
         analyticsSink,
@@ -2152,6 +2242,39 @@ class GravixRoomService implements GravixAudioHost {
     final sub = await read(engine.subscriber?.pc);
     return (publisherMs: pub, subscriberMs: sub);
   }
+
+  /// One [ping] measurement: the selected ICE pair's round trip on the primary
+  /// peer connection, else on whichever one has a measurement. Never throws.
+  @visibleForTesting
+  Future<double?> readPingMs() async {
+    final room = _room;
+    if (room == null) return null;
+    final seam = debugPingStats;
+    if (seam != null) {
+      try {
+        return gravixSelectedPairRttMs(await seam(room));
+      } catch (_) {
+        return null;
+      }
+    }
+    final engine = room.engine;
+    final seen = <RTCPeerConnection>{};
+    for (final pc in [engine.primary?.pc, engine.subscriber?.pc, engine.publisher?.pc]) {
+      if (pc == null || !seen.add(pc)) continue;
+      try {
+        final reports = await pc.getStats();
+        final ms = gravixSelectedPairRttMs([
+          for (final r in reports) (id: r.id, type: r.type, timestampUs: r.timestamp, values: r.values),
+        ]);
+        if (ms != null) return ms;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Test seam for [readPingMs].
+  @visibleForTesting
+  Future<List<GravixStat>> Function(Room room)? debugPingStats;
 
   // ══ PREWARM (call when the room list opens) ════════════════════════════════
 
@@ -2317,7 +2440,7 @@ class GravixRoomService implements GravixAudioHost {
       micPermissionGranted: micGranted,
       errors: List<String>.unmodifiable(errors),
     );
-    debugPrint('🔥 Gravix prewarm: ${report.toJson()}');
+    gravixDebugPrint('🔥 Gravix prewarm: ${report.toJson()}');
     return report;
   }
 
@@ -2373,7 +2496,7 @@ class GravixRoomService implements GravixAudioHost {
       credentials = await tokenProvider.getCredentials(request);
     } on GravixTokenException catch (e) {
       _earlyRace = null;
-      debugPrint('❌ Gravix token error: $e');
+      gravixDebugPrint('❌ Gravix token error: $e');
       lastTokenError = e;
       return false;
     }
@@ -2514,7 +2637,7 @@ class GravixRoomService implements GravixAudioHost {
       // Headphones unplugged mid-call — not a call interruption, just route
       // change. The OS / RTC core usually fall back to speaker on their own;
       // log it so it's visible if users report sudden loud audio.
-      debugPrint('🔌 Audio route becoming noisy (headphones unplugged?)');
+      gravixDebugPrint('🔌 Audio route becoming noisy (headphones unplugged?)');
     });
   }
 
@@ -2524,15 +2647,15 @@ class GravixRoomService implements GravixAudioHost {
     // those toggles the mic off and is the cause of the auto-mute. Ignore them;
     // only handle a genuine interruption (incoming phone call = unknown/pause).
     if (event.type == AudioInterruptionType.duck) {
-      debugPrint('🔉 Transient duck — ignoring, keeping mic as-is');
+      gravixDebugPrint('🔉 Transient duck — ignoring, keeping mic as-is');
       return;
     }
 
     if (event.begin) {
-      debugPrint('☎️ Audio interruption STARTED (type=${event.type})');
+      gravixDebugPrint('☎️ Audio interruption STARTED (type=${event.type})');
       _wasMicEnabledBeforeInterruption = !isMicMuted.value;
     } else {
-      debugPrint('✅ Audio interruption ENDED — restoring mic/session');
+      gravixDebugPrint('✅ Audio interruption ENDED — restoring mic/session');
       _recoverAfterInterruption();
     }
   }
@@ -2566,12 +2689,12 @@ class GravixRoomService implements GravixAudioHost {
         await _routeAudioPreferringExternal(); // re-assert route post-call
       }
 
-      debugPrint(
+      gravixDebugPrint(
         '🎤 Mic state restored after interruption: '
         'enabled=$_wasMicEnabledBeforeInterruption',
       );
     } catch (e) {
-      debugPrint('Error recovering audio after interruption: $e');
+      gravixDebugPrint('Error recovering audio after interruption: $e');
     }
   }
 
@@ -2671,7 +2794,7 @@ class GravixRoomService implements GravixAudioHost {
     _restartDropped = null;
     if (gone == null) return;
     for (final uid in gone) {
-      debugPrint('Remote user $uid left (during the reconnect)');
+      gravixDebugPrint('Remote user $uid left (during the reconnect)');
       onUserOffline?.call(uid);
     }
   }
@@ -2680,7 +2803,7 @@ class GravixRoomService implements GravixAudioHost {
     _restartDropped = null; // a new room never inherits a restart in progress
     listener
       ..on<RoomJoinRetryEvent>((e) {
-        debugPrint('Gravix join: attempt failed (${e.error}); joining again, retry ${e.retry}/${e.maxRetries}');
+        gravixDebugPrint('Gravix join: attempt failed (${e.error}); joining again, retry ${e.retry}/${e.maxRetries}');
         _timeline?.notePath('svc:joinRetry', detail: e.retry);
         if (!_disposed) joinRetry.value = e;
         onJoinRetry?.call(e);
@@ -2694,7 +2817,7 @@ class GravixRoomService implements GravixAudioHost {
         final uid = e.participant.identity;
         // re-announced after a full restart and never really gone: no callback
         if (_restartDropped?.remove(uid) ?? false) return;
-        debugPrint('Remote user $uid joined');
+        gravixDebugPrint('Remote user $uid joined');
         onUserJoined?.call(uid);
       })
       ..on<ParticipantDisconnectedEvent>((e) {
@@ -2706,7 +2829,7 @@ class GravixRoomService implements GravixAudioHost {
           dropped.add(uid);
           return;
         }
-        debugPrint('Remote user $uid left');
+        gravixDebugPrint('Remote user $uid left');
         onUserOffline?.call(uid);
       })
       // ActiveSpeakers gives the full speaking set each change → replace
@@ -2756,10 +2879,11 @@ class GravixRoomService implements GravixAudioHost {
       })
       ..on<RoomDisconnectedEvent>((e) {
         if (_ignoreJoinFailureEvents && e.reason == DisconnectReason.joinFailure) {
-          debugPrint('🌍 a region refused the join; the connect ladder is handling it');
+          gravixDebugPrint('🌍 a region refused the join; the connect ladder is handling it');
           return;
         }
-        debugPrint('⚠️ Gravix disconnected: ${e.reason}');
+        gravixDebugPrint('⚠️ Gravix disconnected: ${e.reason}');
+        diagnostics.reportError('disconnected (${e.reason})');
         _flushRestartDropped();
         isConnected.value = false;
         onDisconnected?.call();
@@ -2773,20 +2897,29 @@ class GravixRoomService implements GravixAudioHost {
       // GRAVIX (0.8.4): a track a reconnect could not bring back: the app shows the truth
       ..on<LocalTrackRepublishFailedEvent>((e) {
         if (_disposed) return;
+        diagnostics.reportError('${e.publication.source.name} could not be republished after a reconnect');
         if (e.publication.source == TrackSource.microphone) {
           _micApplied = false;
           isMicMuted.value = true;
+          if (recordableAudio) _recordable.toListenerSoon();
         } else if (e.publication.source == TrackSource.camera) {
           isCameraEnabled.value = false;
-          unawaited(_effect.onCameraStopped());
+          unawaited(
+            _effect.onCameraStopped().whenComplete(() {
+              // not the mark of a camera a reopen is opening or has published meanwhile
+              final live = localParticipant?.getTrackPublicationBySource(TrackSource.camera)?.track;
+              final reopened = _ownerCameraPublished() && !identical(live, e.publication.track);
+              if (!_effectCameraOnInFlight && !reopened) _markEffectCamera(false);
+            }),
+          );
         }
       })
       ..on<RoomReconnectingEvent>((_) {
-        debugPrint('Gravix reconnecting…');
+        gravixDebugPrint('Gravix reconnecting…');
         _restartDropped ??= <String>{};
       })
       ..on<RoomReconnectedEvent>((_) {
-        debugPrint('Gravix reconnected');
+        gravixDebugPrint('Gravix reconnected');
         _flushRestartDropped();
       })
       ..on<ParticipantAttributesChanged>((e) {
@@ -3045,10 +3178,10 @@ class GravixRoomService implements GravixAudioHost {
         // Loud, because nothing else in the SDK says it: this join did not get
         // direct UDP to the SFU. It will have been slower, and media quality on
         // TCP/TURN is worse under loss.
-        debugPrint('⚠️ Gravix join fell back to ${found.pair!.transport} (no direct UDP path to the SFU)');
+        gravixDebugPrint('⚠️ Gravix join fell back to ${found.pair!.transport} (no direct UDP path to the SFU)');
       }
     } catch (e) {
-      debugPrint('join timeline: could not read the selected pair: $e');
+      gravixDebugPrint('join timeline: could not read the selected pair: $e');
     }
   }
 
@@ -3198,12 +3331,12 @@ class GravixRoomService implements GravixAudioHost {
 
   Future<void> _seedRemoteFacing() async {
     final participants = _room?.remoteParticipants.values ?? [];
-    debugPrint("got remote users ${participants.map((e) => e.attributes)}");
+    gravixDebugPrint("got remote users ${participants.map((e) => e.attributes)}");
     for (final p in participants) {
       final uid = p.identity;
       final facing = p.attributes['cameraFacing'];
       if (facing != null) {
-        debugPrint("got user cameraFacing ${uid} ${facing}");
+        gravixDebugPrint("got user cameraFacing ${uid} ${facing}");
         remoteFacing.value = {...remoteFacing.value, uid: facing};
       }
     }
@@ -3327,14 +3460,14 @@ class GravixRoomService implements GravixAudioHost {
         final st = await track.getSenderStats();
         final rtt = st?.roundTripTime;
         if (!auto.feed(st?.packetsSent, st?.packetsLost, rttMs: rtt == null ? null : rtt * 1000.0)) return;
-        debugPrint(
+        gravixDebugPrint(
           '🔁 uplink loss ${auto.lastLossPct?.toStringAsFixed(1)} % >= $thresholdPct %: republishing the mic with RED',
         );
         await _republishMicWithRed(track);
         _redAutoTimer?.cancel();
         _redAutoTimer = null;
       } catch (e) {
-        debugPrint('RED auto: $e');
+        gravixDebugPrint('RED auto: $e');
       } finally {
         busy = false;
       }
@@ -3360,7 +3493,7 @@ class GravixRoomService implements GravixAudioHost {
       // still this room, connected and not leaving (0.4.12)
       stillWanted: () => identical(_room, room) && (room?.gravixCanRepublish ?? false),
     );
-    debugPrint('RED auto: microphone republished=${fresh != null} red=$ok');
+    gravixDebugPrint('RED auto: microphone republished=${fresh != null} red=$ok');
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -3420,7 +3553,7 @@ class GravixRoomService implements GravixAudioHost {
           try {
             await localParticipant?.setMicrophoneEnabled(false);
           } catch (e) {
-            debugPrint('Error recycling the mic: $e');
+            gravixDebugPrint('Error recycling the mic: $e');
           }
           await Future<void>.delayed(_micRecyclePause);
           _micApplied = false;
@@ -3448,6 +3581,9 @@ class GravixRoomService implements GravixAudioHost {
   }
 
   Future<void> _setMicEnabledNow(bool enabled) async {
+    // recordableAudio (0.14.0): the voice profile (MODE_IN_COMMUNICATION) before
+    // the capture opens; media again once the mic stays off
+    if (recordableAudio && enabled) await _recordable.toSeat();
     try {
       final apply = _applyMic;
       final early = _earlyMic;
@@ -3461,7 +3597,7 @@ class GravixRoomService implements GravixAudioHost {
         try {
           track = await early;
         } catch (e) {
-          debugPrint('early mic track failed ($e), creating it now');
+          gravixDebugPrint('early mic track failed ($e), creating it now');
         }
         if (track == null) {
           await local.setMicrophoneEnabled(enabled);
@@ -3484,16 +3620,18 @@ class GravixRoomService implements GravixAudioHost {
       }
       isMicMuted.value = !enabled;
       _micApplied = enabled;
+      if (recordableAudio && !enabled) _recordable.toListenerSoon();
       // Enabling the mic opens a new AudioTrack, which reprograms AudioManager
       // and wipes the speakerphone flag. Re-assert on the ladder.
       if (_v2Active && enabled) {
         GravixAudioRouting.routeManager.applyAfterTrackStart(reason: 'micEnable');
       }
     } catch (e) {
-      debugPrint('Error setMicEnabled($enabled): $e');
+      gravixDebugPrint('Error setMicEnabled($enabled): $e');
       // show what is actually published, not the request that failed
       final pub = localParticipant?.getTrackPublicationBySource(TrackSource.microphone);
       isMicMuted.value = pub == null || pub.muted;
+      if (recordableAudio && isMicMuted.value) _recordable.toListenerSoon();
     }
   }
 
@@ -3548,17 +3686,21 @@ class GravixRoomService implements GravixAudioHost {
     if (await _setOwnedCameraEnabled(enabled)) return isCameraEnabled.value == enabled;
     final local = localParticipant;
     try {
-      final published = await local?.setCameraEnabled(
-        enabled,
-        cameraCaptureOptions: CameraCaptureOptions(
-          cameraPosition: cameraPosition,
-          // Capture at ~540p, not 720p. 720p is ~2x the pixels and was
-          // overloading the encoder on weak links.
-          params: VideoParametersPresets.h540_169,
-          // 24, or the video effect's minFps hint when that is higher.
-          maxFrameRate: _effect.captureFps(24),
-          processor: null,
-          stopCameraCaptureOnMute: stopCameraCaptureOnMute,
+      // GRAVIX (camera guard): a refusal of this call is reported to this room's diagnostics
+      final published = await GravixCameraGuard.runAsCaller(
+        _reportCameraGuardBlock,
+        () async => local?.setCameraEnabled(
+          enabled,
+          cameraCaptureOptions: CameraCaptureOptions(
+            cameraPosition: cameraPosition,
+            // Capture at ~540p, not 720p. 720p is ~2x the pixels and was
+            // overloading the encoder on weak links.
+            params: VideoParametersPresets.h540_169,
+            // 24, or the video effect's minFps hint when that is higher.
+            maxFrameRate: _effect.captureFps(24),
+            processor: null,
+            stopCameraCaptureOnMute: stopCameraCaptureOnMute,
+          ),
         ),
       );
       // turned off while the session moved: that call has the last word
@@ -3585,7 +3727,7 @@ class GravixRoomService implements GravixAudioHost {
       }
       return true;
     } catch (e) {
-      debugPrint('Error setCameraEnabled($enabled): $e');
+      gravixDebugPrint('Error setCameraEnabled($enabled): $e');
       return false;
     }
   }
@@ -3628,6 +3770,36 @@ class GravixRoomService implements GravixAudioHost {
   Future<void>? _ownedCameraBusy;
   int _ownedCameraInFlight = 0; // owner-path camera calls running now (the idle release waits)
 
+  // GRAVIX (camera guard, RN 0.6.2): this service's effect camera is open or opening. Marked BEFORE
+  // the effect's openCamera (a second camera open during it evicts it too); unmarked on every close.
+  // An off call while an on runs leaves the unmark to that on (it closes the camera it opened).
+  bool _effectCameraOnInFlight = false;
+
+  void _markEffectCamera(bool open) =>
+      GravixCameraGuard.mark(this, open, onBlocked: open ? _reportCameraGuardBlock : null);
+
+  /// The effect's track ended or the server unpublished it (no call of ours): the effect camera
+  /// closes and the mark goes; the data saver may open the camera again.
+  Future<void> _onEffectTrackLost(LocalVideoTrack track) async {
+    if (_disposed || track.mediaStreamTrack.id != _ownerTrackId) return;
+    _ownerTrackId = null;
+    gravixDebugPrint('video effect camera track lost (ended or unpublished): the effect camera closes');
+    final owner = _effect.cameraOwner;
+    final hadTarget = _effect.target != null;
+    try {
+      await _effect.onCameraStopped();
+      if (!hadTarget) await owner?.detach();
+    } catch (e) {
+      gravixDebugPrint('video effect camera loss: detach failed: $e');
+    } finally {
+      if (!_effectCameraOnInFlight) _markEffectCamera(false);
+    }
+  }
+
+  void _reportCameraGuardBlock(String message) {
+    if (!_disposed) diagnostics.reportError(message);
+  }
+
   Future<bool> _setOwnedCameraEnabledNow(
     bool enabled,
     GravixCameraEffect owner,
@@ -3649,50 +3821,12 @@ class GravixRoomService implements GravixAudioHost {
       if (!enabled) local.gravixCameraWanted = false;
       if (enabled) {
         if (ownsTrack) return true;
-        final track = await owner.openCamera(
-          CameraCaptureOptions(
-            cameraPosition: cameraPosition,
-            params: VideoParametersPresets.h540_169,
-            maxFrameRate: _effect.captureFps(24),
-            stopCameraCaptureOnMute: stopCameraCaptureOnMute,
-          ),
-        );
-        _ownerTrackId = track.mediaStreamTrack.id;
-        // GRAVIX (0.8.4): after every wait the newest call decides: an off during it closes this camera
-        bool turnedOff() => offs != _ownedCameraOffs;
-        Future<void> undoIfTurnedOff() async {
-          if (!turnedOff()) return;
-          final up = local.getTrackPublicationBySource(TrackSource.camera);
-          if (up != null && identical(up.track, track)) await local.removePublishedTrack(up.sid);
-          await _effect.onCameraStopped();
-          await owner.detach();
-          if (!local.gravixCameraWanted) isCameraEnabled.value = false;
-        }
-
-        if (turnedOff()) {
-          await undoIfTurnedOff();
-          return true;
-        }
+        _effectCameraOnInFlight = true;
         try {
-          await local.publishVideoTrack(track);
-        } catch (_) {
-          await owner.detach();
-          rethrow;
+          return await _openOwnedCamera(owner, local, offs);
+        } finally {
+          _effectCameraOnInFlight = false;
         }
-        if (turnedOff()) {
-          await undoIfTurnedOff();
-          return true;
-        }
-        await _publishFacing();
-        if (turnedOff()) {
-          await undoIfTurnedOff();
-          return true;
-        }
-        isCameraEnabled.value = true;
-        await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
-        await undoIfTurnedOff();
-        // GRAVIX (0.12.3): the effect camera opened while the effect is off: the idle release counts
-        if (!_effect.enabled && _effectIdleTimer == null) _scheduleEffectIdleRelease(false);
       } else {
         // GRAVIX (0.8.4): off from here on, whatever the effect's close takes
         isCameraEnabled.value = false;
@@ -3701,13 +3835,86 @@ class GravixRoomService implements GravixAudioHost {
         // GRAVIX (0.8.4): a full rejoin may hold the camera to publish again
         await local.gravixDropPendingRepublish(TrackSource.camera);
         await _effect.onCameraStopped();
+        // an on still running closes the camera it opens, and unmarks then
+        if (!_effectCameraOnInFlight) _markEffectCamera(false);
         isCameraEnabled.value = false;
       }
     } catch (e) {
-      debugPrint('Error setCameraEnabled($enabled) via "${owner.name}": $e');
+      gravixDebugPrint('Error setCameraEnabled($enabled) via "${owner.name}": $e');
       // GRAVIX (0.8.4): a later move must not open it; a newer call answers for itself
       if (enabled && call == _ownedCameraCall) local.gravixCameraEnableFailed();
     }
+    return true;
+  }
+
+  /// The on step of [_setOwnedCameraEnabledNow]: the effect opens its camera and the track is published.
+  Future<bool> _openOwnedCamera(GravixCameraEffect owner, LocalParticipant local, int offs) async {
+    _markEffectCamera(true); // before the open: a second camera open during it evicts it too
+    final LocalVideoTrack track;
+    try {
+      // the effect's own camera open (an app-written owner may use createCameraTrack) is not refused
+      track = await GravixCameraGuard.runAsEffectOwner(
+        () => owner.openCamera(
+          CameraCaptureOptions(
+            cameraPosition: cameraPosition,
+            params: VideoParametersPresets.h540_169,
+            maxFrameRate: _effect.captureFps(24),
+            stopCameraCaptureOnMute: stopCameraCaptureOnMute,
+          ),
+        ),
+      );
+    } catch (_) {
+      _markEffectCamera(false);
+      rethrow;
+    }
+    // GRAVIX (camera guard): the core's restartTrack / setCameraPosition / switchCamera on this
+    // track would stop it and open a plain camera: no-ops (switchCamera() flips the effect)
+    track.gravixEffectCamera = true;
+    track.gravixOnEffectLost = () => unawaited(_onEffectTrackLost(track));
+    _ownerTrackId = track.mediaStreamTrack.id;
+    // GRAVIX (0.8.4): after every wait the newest call decides: an off during it closes this camera
+    bool turnedOff() => offs != _ownedCameraOffs;
+    Future<void> undoIfTurnedOff() async {
+      if (!turnedOff()) return;
+      final up = local.getTrackPublicationBySource(TrackSource.camera);
+      if (up != null && identical(up.track, track)) await local.removePublishedTrack(up.sid);
+      try {
+        await _effect.onCameraStopped();
+        await owner.detach();
+      } finally {
+        _markEffectCamera(false);
+      }
+      if (!local.gravixCameraWanted) isCameraEnabled.value = false;
+    }
+
+    if (turnedOff()) {
+      await undoIfTurnedOff();
+      return true;
+    }
+    try {
+      await local.publishVideoTrack(track);
+    } catch (_) {
+      try {
+        await owner.detach();
+      } finally {
+        _markEffectCamera(false);
+      }
+      rethrow;
+    }
+    if (turnedOff()) {
+      await undoIfTurnedOff();
+      return true;
+    }
+    await _publishFacing();
+    if (turnedOff()) {
+      await undoIfTurnedOff();
+      return true;
+    }
+    isCameraEnabled.value = true;
+    await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
+    await undoIfTurnedOff();
+    // GRAVIX (0.12.3): the effect camera opened while the effect is off: the idle release counts
+    if (!_effect.enabled && _effectIdleTimer == null) _scheduleEffectIdleRelease(false);
     return true;
   }
 
@@ -3764,8 +3971,11 @@ class GravixRoomService implements GravixAudioHost {
       }
 
       final owner = _effect.cameraOwner;
-      // attached, not active: a disabled (bypassed) effect still owns the camera
-      if (owner != null && _effect.attached.value && _effect.target?.trackId == track.mediaStreamTrack.id) {
+      // attached, not active: a disabled (bypassed) effect still owns the camera. GRAVIX (camera
+      // guard): so does its track before the attach answered (the core cannot flip that track)
+      if (owner != null &&
+          (track.gravixEffectCamera ||
+              (_effect.attached.value && _effect.target?.trackId == track.mediaStreamTrack.id))) {
         // The effect owns the camera: it flips its own lens; the track stays.
         cameraPosition = await owner.switchCamera();
         flipped = true;
@@ -3782,14 +3992,14 @@ class GravixRoomService implements GravixAudioHost {
       // setCameraPosition keeps the SAME VideoSource, so the processor
       // we already attached survives. Do NOT disable() — that just sets
       // bypass=true and forces a racy re-enable.
-      await track.setCameraPosition(next);
+      await GravixCameraGuard.runAsCaller(_reportCameraGuardBlock, () => track.setCameraPosition(next));
       final deviceAfter = '${track.mediaStreamTrack.getSettings()['deviceId'] ?? ''}';
       if (flipDetectsSameCamera && deviceBefore.isNotEmpty && deviceBefore == deviceAfter) {
         // the plugin opened the same camera again: there is none on that side
         track.currentOptions = optionsBefore;
         track.events.emit(LocalTrackOptionsUpdatedEvent(track: track, options: optionsBefore)); // mirror back
         await _reattachEffectIfNew(track, idBefore);
-        debugPrint('switchCamera: no camera on the ${next.name} side (same device $deviceAfter)');
+        gravixDebugPrint('switchCamera: no camera on the ${next.name} side (same device $deviceAfter)');
         return GravixCameraSwitchResult(GravixCameraSwitchStatus.noCamera, cameraPosition, code: 'E_NO_CAMERA');
       }
       cameraPosition = next;
@@ -3803,10 +4013,10 @@ class GravixRoomService implements GravixAudioHost {
         await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
       }
 
-      debugPrint('switch camera done');
+      gravixDebugPrint('switch camera done');
       return GravixCameraSwitchResult(GravixCameraSwitchStatus.switched, cameraPosition);
     } catch (e) {
-      debugPrint('Error switchCamera: $e');
+      gravixDebugPrint('Error switchCamera: $e');
       // the flip itself worked; a later step (facing write, effect re-attach) failed
       if (flipped) return GravixCameraSwitchResult(GravixCameraSwitchStatus.switched, cameraPosition, error: e);
       // a failed flip may have reopened the previous camera as a new track: the effect follows it
@@ -3833,7 +4043,7 @@ class GravixRoomService implements GravixAudioHost {
     try {
       await _effect.onCameraTrack(GravixVideoEffectTarget.fromTrack(track));
     } catch (e) {
-      debugPrint('switchCamera: effect re-attach failed: $e');
+      gravixDebugPrint('switchCamera: effect re-attach failed: $e');
     }
   }
 
@@ -3852,7 +4062,7 @@ class GravixRoomService implements GravixAudioHost {
     try {
       await _room?.localParticipant?.setAttributes({'cameraFacing': isFront ? 'front' : 'back'});
     } catch (e) {
-      debugPrint('cameraFacing attribute not published: $e');
+      gravixDebugPrint('cameraFacing attribute not published: $e');
     }
   }
 
@@ -3881,7 +4091,7 @@ class GravixRoomService implements GravixAudioHost {
           await pub.subscribe();
         }
       } catch (e) {
-        debugPrint('Error muteRemoteAudio($uid,$mute): $e');
+        gravixDebugPrint('Error muteRemoteAudio($uid,$mute): $e');
       }
     }
     if (mute) {
@@ -3923,14 +4133,14 @@ class GravixRoomService implements GravixAudioHost {
       try {
         final stats = await localTrack.getSenderStats();
         for (final s in stats) {
-          debugPrint(
+          gravixDebugPrint(
             '📤 OUT layer=${s.rid ?? "-"} '
             '${s.frameWidth}x${s.frameHeight} @${s.framesPerSecond}fps  '
             'limit=${s.qualityLimitationReason}',
           );
         }
       } catch (e) {
-        debugPrint('📤 OUT stats unavailable ($e)');
+        gravixDebugPrint('📤 OUT stats unavailable ($e)');
       }
     }
 
@@ -3941,12 +4151,12 @@ class GravixRoomService implements GravixAudioHost {
         if (t is RemoteVideoTrack) {
           try {
             final s = await t.getReceiverStats();
-            debugPrint(
+            gravixDebugPrint(
               '📥 IN ${p.identity} '
               '${s?.frameWidth}x${s?.frameHeight} @${s?.framesPerSecond}fps',
             );
           } catch (e) {
-            debugPrint('📥 IN ${p.identity} stats unavailable ($e)');
+            gravixDebugPrint('📥 IN ${p.identity} stats unavailable ($e)');
           }
         }
       }
@@ -4054,7 +4264,7 @@ class GravixRoomService implements GravixAudioHost {
         try {
           await roomMusic.stopForLeave();
         } catch (e) {
-          debugPrint('room music stop on leave: $e');
+          gravixDebugPrint('room music stop on leave: $e');
         }
       }
       // A session that ends before audio arrives still gets the event, with
@@ -4063,6 +4273,7 @@ class GravixRoomService implements GravixAudioHost {
       _emitFirstAudioReport(null);
       _emitTimeline(GravixJoinTimelineEnd.disconnect);
       await _effect.onCameraStopped();
+      _markEffectCamera(false);
       await _disposeAudioSession();
       await _listener?.dispose();
       _listener = null;
@@ -4080,7 +4291,7 @@ class GravixRoomService implements GravixAudioHost {
       await _room?.disconnect();
       await _room?.dispose();
     } catch (e) {
-      debugPrint('Error during Gravix disconnect: $e');
+      gravixDebugPrint('Error during Gravix disconnect: $e');
     } finally {
       _statsTimer?.cancel();
       _statsTimer = null;
@@ -4104,11 +4315,15 @@ class GravixRoomService implements GravixAudioHost {
       if (joinMic != null) await _disposeEarlyMic(joinMic);
       _room = null;
       _joinWatch = null;
+      _markEffectCamera(false); // GRAVIX (camera guard): no open mark outlives the leave
       GravixForegroundService.removeBackgroundSink(this);
       cameraPosition = CameraPosition.front;
       // the mic may have been muted in the audio device module (engine-wide);
       // the next room's microphone must not start silent
       await GravixEngineMicMute.release();
+      // recordableAudio (0.14.0): the voice profile again, the default of every
+      // other room (the playout attributes are engine-wide)
+      if (recordableAudio) await _recordable.leaveRoom();
     }
   }
 
@@ -4126,11 +4341,14 @@ class GravixRoomService implements GravixAudioHost {
     _effectIdleTimer?.cancel();
     _effectIdleTimer = null;
     await _effect.dispose();
+    _markEffectCamera(false);
     music.dispose();
     await roomMusic.dispose();
     lowDataActive.dispose();
     dataSaverEvent.dispose();
     activeSpeakers.dispose();
+    ping.dispose();
+    diagnostics.dispose();
     isConnected.dispose();
     isJoining.dispose();
     joinRetry.dispose();

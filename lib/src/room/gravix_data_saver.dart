@@ -44,6 +44,7 @@ import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc show RTCRtpEncoding, RTCRtpSender;
 
 import '../rtc_core/gravix_client.dart';
+import '../gravix_log.dart';
 
 /// What the data saver did to the host camera's publication.
 enum GravixDataSaverEventKind {
@@ -252,7 +253,7 @@ class GravixDataSaver {
       }
       if (_pausedLogged) {
         _pausedLogged = false;
-        debugPrint('📶 auto data-saver: camera live again, quality samples count');
+        gravixDebugPrint('📶 auto data-saver: camera live again, quality samples count');
       }
     }
 
@@ -313,7 +314,7 @@ class GravixDataSaver {
       _failed(lowData, StateError('the camera sender has no encodings'));
       return;
     }
-    debugPrint(
+    gravixDebugPrint(
       '📶 auto data-saver: switching to '
       '${lowData ? "LOW (600k top cap, in place)" : "NORMAL (in place)"} '
       '(quality=${lp.connectionQuality})',
@@ -406,7 +407,7 @@ class GravixDataSaver {
     final track = pub?.track;
     if (lp == null || pub == null || track is! LocalVideoTrack) return;
 
-    debugPrint(
+    gravixDebugPrint(
       '📶 auto data-saver: switching to '
       '${lowData ? "LOW (single-layer 600k)" : "NORMAL (simulcast 800k)"} '
       '(quality=${lp.connectionQuality})',
@@ -421,7 +422,7 @@ class GravixDataSaver {
       _switched();
       _emit(lowData ? GravixDataSaverEventKind.engaged : GravixDataSaverEventKind.released, lowData: lowData);
     } catch (e) {
-      debugPrint('Error applying publish profile: $e');
+      gravixDebugPrint('Error applying publish profile: $e');
       _failed(lowData, e);
       if (lp.getTrackPublicationBySource(TrackSource.camera) != null) return;
       // ROLLBACK (2026-10-11, a pure bug fix in both modes): the camera was
@@ -446,7 +447,7 @@ class GravixDataSaver {
     _graceUntil = now.add(resumeGrace);
     if (!_pausedLogged) {
       _pausedLogged = true;
-      debugPrint('📶 auto data-saver: camera paused ($why): quality samples ignored');
+      gravixDebugPrint('📶 auto data-saver: camera paused ($why): quality samples ignored');
     }
   }
 
@@ -502,7 +503,7 @@ class GravixDataSaver {
     final last = _lastReopen;
     if (last != null && now.difference(last) < reopenGap) return;
     _lastReopen = now;
-    debugPrint('📶 auto data-saver: the camera is on but not published: reopening it');
+    gravixDebugPrint('📶 auto data-saver: the camera is on but not published: reopening it');
     _busy = true;
     Object? error;
     var ok = false;
@@ -534,7 +535,7 @@ class GravixDataSaver {
     try {
       return await reopen();
     } catch (e) {
-      debugPrint('📶 auto data-saver: camera reopen failed: $e');
+      gravixDebugPrint('📶 auto data-saver: camera reopen failed: $e');
       return false;
     }
   }
@@ -548,7 +549,7 @@ class GravixDataSaver {
   }
 
   void _failed(bool lowData, Object error) {
-    debugPrint('📶 auto data-saver: ${lowData ? "LOW" : "NORMAL"} not applied: $error');
+    gravixDebugPrint('📶 auto data-saver: ${lowData ? "LOW" : "NORMAL"} not applied: $error');
     // no new attempt for the switch gap: not every 3 s
     _switched();
     _emit(GravixDataSaverEventKind.failed, lowData: lowData, error: error);
@@ -559,7 +560,7 @@ class GravixDataSaver {
     try {
       onEvent?.call(e);
     } catch (err) {
-      debugPrint('onDataSaverEvent threw: $err');
+      gravixDebugPrint('onDataSaverEvent threw: $err');
     }
   }
 }

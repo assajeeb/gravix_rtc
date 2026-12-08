@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.14.0 — 2026-12-08
+
+### Added
+- **Network ping.** `GravixRoomService.ping` (`ValueListenable<int?>` in ms, polled every 2 s only
+  while listened to and connected) and the `GravixPingChip` widget.
+- **Diagnostics.** `GravixRoomService.diagnostics`, `GravixDiagnosticsOverlay` (nothing in a release
+  build unless `enabledInRelease`), `sample()`, `reportError`, `toJsonString()` and the snapshot's
+  `toLine()`. Received video now warns when it froze since the last check (`freezesNew`) or dropped
+  10% or more of its frames (`droppedPct`, per-sample deltas of the WebRTC counters).
+- **SDK log level.** `GravixLog.level` / `GravixRoomService(logLevel:)` with `GravixLogLevel`: off,
+  error, warn, info, debug. Release builds default to off (no SDK lines in the device log); debug
+  and profile to info.
+- **Camera guard.** `GravixCameraGuard` (`enabled`, default true; `effectCameraOpen`;
+  `blocks(constraints)`) and `GravixCameraGuardException`; see Changed.
+- **Android: screen recordings can capture the room audio (opt-in).**
+  `GravixRoomService(recordableAudio: true)`. A listener (microphone off) plays the room as media,
+  which screen recorders with internal audio can capture. When the microphone goes live the SDK
+  switches to the voice-call profile, so echo cancellation works; about 1.2 s after the microphone
+  goes off it switches back to media. Each switch has a short playout gap and moves the volume keys
+  between call volume and media volume. The SDK does not switch to media while room music plays.
+  Audio heard while on a seat (microphone live) is not recordable. Default is `false` (unchanged).
+  iOS is unchanged.
+
+### Changed
+- **Native logs follow the log level.** The Android (`GxLog`) and iOS (`GxLog`) native logs now
+  follow `GravixLog.level` and stay off until Dart sets it. The only line that is not gated is the
+  opt-in join-timeline log (`logJoinTimelines`). Behaviour change: native lines written before
+  Dart's first log check are dropped, even in a debug build. This includes the noise-suppression
+  C code and the effects package: `gravix_effects_webrtc` `^1.5.1` is now required and receives
+  the same level.
+- **WebRTC engine logs off in release (Android).** Before, a release app printed the WebRTC
+  engine's ICE/TURN lines to logcat, including the media server's host name and public IPs. With
+  the level at `off`, the SDK no longer attaches flutter_webrtc's log listener, so the engine
+  prints none of these lines. The setting applies from the next WebRTC initialize; set
+  `GravixLog.level` before the first join to change it. The WebRTC Java housekeeping lines
+  (audio setup, renderer, network monitor, which printed the phone's local Wi-Fi IP) are off too:
+  libwebrtc's logging class reset its fallback logger to "all" when it loaded at the first room,
+  undoing the SDK's off; the SDK now loads that class before switching it off and re-applies after
+  each peer connection. flutter_webrtc's own short plugin lines (`FlutterWebRTCPlugin`, e.g.
+  `onIceCandidate`, no addresses) are outside the SDK's control and still print.
+- **Camera guard (behaviour change).** While the beauty / effect camera is live or opening, camera
+  opens through the SDK and its core (`LocalVideoTrack.createCameraTrack`, the core's
+  `setCameraEnabled`, `Hardware.openCamera`, restart / switch on a plain camera track) are refused
+  with `GravixCameraGuardException`, because a second open makes Android evict the effect camera
+  and the live video stops for about a second. On the effect's own track the restart and position
+  calls do nothing (use `GravixRoomService.switchCamera`). Each refusal is added to the room's
+  `diagnostics` errors. `GravixCameraGuard.enabled = false` restores the old behaviour.
+  Limitation: an app calling flutter_webrtc's `navigator.mediaDevices.getUserMedia` itself cannot
+  be intercepted (flutter_webrtc keeps its instances static final). Such an app should check
+  `GravixCameraGuard.effectCameraOpen` or `GravixCameraGuard.blocks(constraints)` before it opens a
+  camera.
+
+### Fixed
+- **Android: a 3.5 mm wired headset plugged in mid-call stays the output.** Some phones report
+  headphones and then a headset, and AudioSwitch treated that swap as an unplug and fell back to
+  the speaker. Also covered on API 31+ communication-device routing. No app change needed.
+  `android/consumer-rules.pro` keeps the AudioSwitch members the fix reaches by reflection, so
+  R8 / minified release builds work.
+
 ## 0.13.1 — 2026-12-06
 
 ### Changed

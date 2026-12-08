@@ -489,7 +489,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       final listener = track.createListener();
       listener.on((TrackEndedEvent event) async {
         logger.fine('TrackEndedEvent: ${event.track}');
-        await _gravixRemovePublished(pub.sid, notify: true); // no request of the app's: it may still want it
+        await gravixPublicationLost(pub.sid); // no request of the app's: it may still want it
       });
 
       if (!_gravixWithholdPublished(track)) {
@@ -1039,7 +1039,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     final listener = track.createListener();
     listener.on((TrackEndedEvent event) async {
       logger.fine('TrackEndedEvent: ${event.track}');
-      await _gravixRemovePublished(pub.sid, notify: true); // no request of the app's: it may still want it
+      await gravixPublicationLost(pub.sid); // no request of the app's: it may still want it
     });
 
     if (!_gravixWithholdPublished(track)) {
@@ -1081,7 +1081,18 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   /// GRAVIX (0.8.4): the server took it, or the capture ended: no request of the app's, which may
   /// still want it (the data saver reopens such a camera).
   @internal
-  Future<void> gravixPublicationLost(String trackSid) => _gravixRemovePublished(trackSid, notify: true);
+  Future<void> gravixPublicationLost(String trackSid) {
+    // GRAVIX (camera guard): the effect's own camera track lost: its service closes the effect camera
+    final track = trackPublications[trackSid]?.track;
+    if (track != null && track.gravixEffectCamera) {
+      try {
+        track.gravixOnEffectLost?.call();
+      } catch (e) {
+        logger.warning('effect camera loss hook: $e');
+      }
+    }
+    return _gravixRemovePublished(trackSid, notify: true);
+  }
 
   Future<void> _gravixRemovePublished(String trackSid, {required bool notify}) async {
     logger.finer('Unpublish track sid: $trackSid, notify: $notify');

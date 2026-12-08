@@ -18,6 +18,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
 import 'package:gravix_rtc/gravix_rtc.dart';
 
 import 'harness.dart';
@@ -71,8 +72,28 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
     _status.value = '$step ${data.isEmpty ? '' : data}';
   }
 
+  // 2026-12-08 (0.14.0 checks): ping + diagnostics samples, one line each.
+  VoidCallback? _diagOff;
+  void _watchDiagnostics(GravixRoomService r) {
+    void onDiag() {
+      final v = r.diagnostics.value;
+      if (v != null) _log('diag', {'snap': v.toJson()});
+    }
+
+    void onPing() => _log('ping', {'ms': r.ping.value});
+    r.diagnostics.addListener(onDiag);
+    r.ping.addListener(onPing);
+    _diagOff = () {
+      r.diagnostics.removeListener(onDiag);
+      r.ping.removeListener(onPing);
+    };
+  }
+
   GravixRoomService _newRoom() {
-    final r = GravixRoomService(videoEffect: _fx);
+    _diagOff?.call();
+    // rec=1: the 0.14.0 opt-in recordable room audio.
+    final r = GravixRoomService(videoEffect: _fx, recordableAudio: widget.config.str('rec') == '1');
+    if (widget.config.str('diag') == '1') _watchDiagnostics(r);
     r.onRemoteVideoTrack = (uid, track) {
       _log('remote_track', {'uid': uid});
       setState(() => _remote = track);
@@ -92,6 +113,34 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
 
   Future<void> _wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
 
+  // seatAtSec=N / unseatAtSec=M: the local mic on at N s and off at M s after
+  // each join, through the service's normal mic API. Absent: nothing scheduled.
+  final List<Timer> _seatTimers = [];
+  void _scheduleSeat() {
+    for (final t in _seatTimers) {
+      t.cancel();
+    }
+    _seatTimers.clear();
+    final r = _room;
+    void at(String key, String step, bool on) {
+      final sec = int.tryParse(widget.config.str(key));
+      if (sec == null) return;
+      _seatTimers.add(Timer(Duration(seconds: sec), () async {
+        if (_stopped || !identical(r, _room)) return;
+        final sw = Stopwatch()..start();
+        try {
+          await r.setMicEnabled(on);
+          _log(step, {'ok': true, 'ms': sw.elapsedMilliseconds, 'atSec': sec});
+        } catch (e) {
+          _log(step, {'ok': false, 'ms': sw.elapsedMilliseconds, 'atSec': sec, 'error': '$e'.split('\n').first});
+        }
+      }));
+    }
+
+    at('seatAtSec', 'seat', true);
+    at('unseatAtSec', 'unseat', false);
+  }
+
   Future<bool> _join(int n) async {
     _room = _newRoom();
     final c = widget.config;
@@ -102,7 +151,7 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
       room: c.str('room'),
       identity: '${c.str('identity').isEmpty ? _role : c.str('identity')}-$n',
       name: _role,
-      canPublish: publisher,
+      canPublish: publisher || c.str('canPub') == '1',
     ));
     final tokenMs = sw.elapsedMilliseconds;
     final ok = await _room.connect(url: creds.url, token: creds.token, enableVideo: publisher);
@@ -137,6 +186,9 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
       'n': n, 'ok': ok, 'firstFrameMs': firstFrameMs, 'tokenMs': tokenMs, 'connectMs': connectMs, 'cameraPublishedMs': publishedMs,
       'cameraOpenMs': _fx?.lastOpenMs, 'effectActive': _room.videoEffectActive.value, 'effectAttached': _room.videoEffectAttached.value,
     });
+    if (ok) _scheduleSeat();
+    // What the SDK could do about the WebRTC engine's own logs (our line: prints in release).
+    _log('engine_log_gate', {'result': await GravixLog.applyEngineLogGate()});
     setState(() {});
     return ok;
   }
@@ -146,6 +198,7 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
       if (!await _join(n)) return;
       await _wait(4000);
       await _faceAndStats('after_join');
+      if (n == 1 && widget.config.str('gum') == '1') await _secondCameraRequest();
       if (_fx != null) {
         for (final look in const ['glow', 'natural', 'rosy']) {
           final ms = await _timed(() => _room.setVideoEffectParams({'look': look}));
@@ -183,6 +236,23 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
       await _wait(3000);
     }
     _log('done');
+  }
+
+  /// 2026-12-08 camera-guard check: the app asks for the camera again while live.
+  Future<void> _secondCameraRequest() async {
+    _log('second_gum_start');
+    try {
+      final st = await webrtc.navigator.mediaDevices.getUserMedia({'audio': false, 'video': true});
+      _log('second_gum_result', {'ok': true});
+      for (final t in st.getTracks()) {
+        await t.stop();
+      }
+      await st.dispose();
+    } catch (e) {
+      _log('second_gum_result', {'ok': false, 'error': '$e'.split('\n').first});
+    }
+    await _wait(4000);
+    await _faceAndStats('after_second_gum');
   }
 
   Future<void> _faceAndStats(String at) async {
@@ -243,6 +313,9 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
   void dispose() {
     _stopped = true;
     _poll?.cancel();
+    for (final t in _seatTimers) {
+      t.cancel();
+    }
     super.dispose();
   }
 

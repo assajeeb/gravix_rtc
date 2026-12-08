@@ -4,7 +4,7 @@ package com.gravitycompile.gravix_cloud.music
 
 import android.media.AudioRecord
 import android.os.SystemClock
-import android.util.Log
+import com.gravitycompile.gravix_cloud.GxLog
 import org.webrtc.audio.JavaAudioDeviceModule
 
 /**
@@ -57,7 +57,7 @@ internal object MusicMicRelease {
     if (!setUseAudioRecord(input, false)) return refuse("useAudioRecord not writable")
     released = true
     releasedAtMs = SystemClock.elapsedRealtime()
-    Log.i(TAG, "recorder released: the record thread delivers silence + music (open=${recorderOpen(input)})")
+    GxLog.i(TAG, "recorder released: the record thread delivers silence + music (open=${recorderOpen(input)})")
     return true
   }
 
@@ -86,25 +86,25 @@ internal object MusicMicRelease {
     released = false
     val heldMs = if (releasedAtMs > 0) t0 - releasedAtMs else -1
     if (!waitOpen) {
-      Log.i(TAG, "recorder flag restored after ${SystemClock.elapsedRealtime() - t0} ms (threadStopped=$stopped, released for $heldMs ms)")
+      GxLog.i(TAG, "recorder flag restored after ${SystemClock.elapsedRealtime() - t0} ms (threadStopped=$stopped, released for $heldMs ms)")
       return stopped
     }
     while (SystemClock.elapsedRealtime() < deadline) {
       if (!threadAlive(input)) {
-        Log.i(TAG, "recorder restored: no record thread (the next start opens the mic)")
+        GxLog.i(TAG, "recorder restored: no record thread (the next start opens the mic)")
         return true
       }
       if (recorderOpen(input)) {
-        Log.i(TAG, "recorder reopened in ${SystemClock.elapsedRealtime() - t0} ms (released for $heldMs ms)")
+        GxLog.i(TAG, "recorder reopened in ${SystemClock.elapsedRealtime() - t0} ms (released for $heldMs ms)")
         return true
       }
       if (!readUseAudioRecord(input)) {
-        Log.e(TAG, "recorder reopen FAILED: the record thread gave up on AudioRecord (no microphone)")
+        GxLog.e(TAG, "recorder reopen FAILED: the record thread gave up on AudioRecord (no microphone)")
         return false
       }
       SystemClock.sleep(5)
     }
-    Log.e(TAG, "recorder reopen timed out after $timeoutMs ms")
+    GxLog.e(TAG, "recorder reopen timed out after $timeoutMs ms")
     return false
   }
 
@@ -124,7 +124,7 @@ internal object MusicMicRelease {
     }
     if (!released && readUseAudioRecord(input)) return
     setUseAudioRecord(input, true)
-    Log.w(TAG, "recorder flag restored by the safety net ($why, wasReleased=$released)")
+    GxLog.w(TAG, "recorder flag restored by the safety net ($why, wasReleased=$released)")
     released = false
   }
 
@@ -141,7 +141,7 @@ internal object MusicMicRelease {
   // ---- reflection (WebRtcAudioRecord is package-private; see MusicMixerPlugin) ----
 
   private fun refuse(why: String): Boolean {
-    Log.w(TAG, "recorder release refused: $why")
+    GxLog.w(TAG, "recorder release refused: $why")
     return false
   }
 
@@ -160,7 +160,7 @@ internal object MusicMicRelease {
     synchronized(lock) { field(input, "useAudioRecord").setBoolean(input, on) }
     true
   } catch (t: Throwable) {
-    Log.e(TAG, "useAudioRecord=$on failed", t)
+    GxLog.e(TAG, "useAudioRecord=$on failed", t)
     false
   }
 
