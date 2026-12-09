@@ -22,10 +22,10 @@ plays (mic volume and ducking are Android-only) and is not yet verified on a dev
 - **Tokens without a secret on the device** — `GravixTokenProvider`: a ready
   token, a callback, or the URL of *your* backend; cached (expiry-aware) and
   timed out. See `doc/MIGRATION_TOKEN_PROVIDER.md`.
-- **Region-aware connect** — `gravixStartRegionMeasurement` measures the regions
-  once at app start (the list is kept across launches in shared preferences) and
-  joins go straight to the fastest one; or `regionProbe: true` races the token's
-  region list at join time, with a fallback ladder and a decision cache.
+- **Automatic region** (0.15.0) — a join needs only the token: the SDK picks the
+  nearest region (its measurement, the server's ranking for this device, else the
+  device time zone) and moves on to another region when one refuses (a draining
+  node, a dead path). No server url in your app. See [Regions](#regions).
 - **Reconnect policy** — `GravixRoomService(reconnectPolicy: …)` /
   `RoomOptions(reconnectPolicy: …)`: your own back-off and give-up rule
   (`DefaultReconnectPolicy` is the SDK table).
@@ -76,9 +76,10 @@ Full guides: [Gravix Cloud docs](https://www.gravixcloud.com/docs) ·
 1. Add the package: `flutter pub add gravix_rtc`.
 2. Your server mints the join token (the API secret stays on your server). The
    SDK POSTs `{room, identity, name, can_publish}` as JSON to your token
-   endpoint, which answers `{token, url}`.
-3. Connect with the returned url: `GravixTokenProvider.endpoint` +
+   endpoint, which answers `{token}`.
+3. Connect with the token: `GravixTokenProvider.endpoint` +
    `GravixRoomService.connectWithTokenProvider` do the request and the connect.
+   The SDK picks the region.
 
 ```dart
 import 'package:gravix_rtc/gravix_rtc.dart';
@@ -121,18 +122,56 @@ signed-in users from your own server, and never commit it to source control.
 final tokens = GravixTokenProvider.local(
   appId: config.appId,
   appCertificate: config.appCertificate, // from your server, after sign-in
-  url: config.url,                       // your region signalling url
 );
 ```
 
 `GravixTokenBuilder.create(appId, appCertificate, GravixTokenOptions(...))` signs one
 token directly.
 
-A token you already hold works too: `room.connect(url: url, token: token)`, with
-the `url` from the same `{token, url}` response.
+A token you already hold works too: `room.connect(token: token)` (on a raw `Room`:
+`room.connectToken(token)`).
 
-Optional, once at app start: `gravixStartRegionMeasurement(regionsUrl: …)`
-measures the regions so joins go straight to the fastest one.
+## Regions
+
+The SDK chooses the region; the app passes no url.
+
+- **Pick.** A fresh measurement of the regions (the SDK starts it by itself and
+  refreshes it in the background), else the warm home region, else the server's
+  `est_rtt_ms`, else the nearest region in the directory our server ranked for this
+  device (kept on the device; reused up to 48 h in the same time zone), else the
+  built-in region list ranked by the device time zone (Dhaka -> dac1, India -> blr1,
+  Gulf -> doh1, Europe / Africa -> fra1, Americas -> nyc1, South-East Asia -> sgp1).
+  A video join never lands on an audio-only region.
+- **Failover.** A join that fails with a draining server's HTTP 500/503, a closed
+  socket, DNS or a timeout tries the next region. A refused token (401/403), a room
+  that does not exist (404) or your own `disconnect()` stops the join; another 4xx
+  (400, 429) allows one more region. At most 3 regions per join; a new one starts only
+  within 15 s. Each dial keeps the slow-network bounds (hedged, up to 30 s / 45 s) until
+  a region timed out; regions after a timeout get 5 s. A draining server's suggested
+  region is tried next. A region whose server answered 5xx is not the first pick for
+  the next 60 s. A reconnect during the call fails over the same way, and a server that
+  drains (`MIGRATION`) moves the call to another region by itself and does not go back to
+  the draining region until a reconnect lands elsewhere. Log lines:
+  `[GravixRegion] failover from=dac1 cause=http-500 -> blr1`, `restartFailover`,
+  `drainMove`, `drainFailover`.
+- **Frozen or black remote video** recovers without a rejoin: a keyframe request, then
+  a resubscribe; at most 3 times per track (now, after 30 s, after 2 more minutes),
+  then it waits until something changes: 30 s of steady video, the server resuming a stream
+  it paused for 5 s or more, a mute, a new track, the app back in the foreground
+  (`[GravixVideo]` log lines). Off: `GravixStuckVideoRefresh.enabled = false`.
+- **Older apps.** A url passed to `connect` still works but is deprecated. A Gravix url
+  (`*.gravixcloud.com`) is only a hint, tried last. Any other url (your own server,
+  a test fleet, localhost) is dialled exactly as given. A token server may still send
+  `url` and `region_urls`; neither is needed.
+- **Rollback.** One call at app start, before the first join:
+  `GravixAutoRegion.rollbackTo0140()`. It turns every 0.15.0 switch off (auto region,
+  failover, time-zone pick, retry hint, drain move, reconnect ladder, video watcher, even
+  H.264 layers on Android), so
+  the SDK behaves as 0.14.0. A join with no url still dials the SDK's start region (0.14.0
+  needed a url).
+
+Optional, once at app start: `gravixEnsureRegionMeasurement()` starts the measurement
+early, so the first join does not wait for it.
 
 Since 0.9.0, a join made while that measurement is still running (or with only a stale or
 failed answer) waits for it, at most 800 ms (`kGravixJoinMeasureWait`; `regionWait:` on

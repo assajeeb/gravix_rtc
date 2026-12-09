@@ -61,6 +61,7 @@ class TURNCheck extends Checker {
     if (connectOptions?.rtcConfiguration.iceServers != null || hasTURN) {
       final baseOptions = connectOptions ?? const ConnectOptions();
       room.gravixUrlChosen = true; // GRAVIX (0.12.5): a check tests the url it is given
+      room.gravixLadderOwnedByCaller = true; // GRAVIX (0.15.0 round 3): and no other region
       await room.connect(
         url,
         token,

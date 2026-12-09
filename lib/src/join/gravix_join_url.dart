@@ -7,6 +7,8 @@
 import 'package:flutter/foundation.dart';
 
 import '../backend/gravix_token_provider.dart';
+import '../connect/gravix_auto_region.dart'
+    show gravixAutoRegionStartUrl, gravixIsAutoRegionHint, gravixTimeZoneJoinRegion;
 import '../connect/gravix_early_signal.dart';
 import '../connect/gravix_init_measure.dart';
 import '../connect/gravix_region_join_wait.dart';
@@ -90,6 +92,23 @@ bool gravixIsRecentUnknownMediaChoice(String url) {
 
 @visibleForTesting
 void gravixClearRecentJoinUrlChoices() => _recentChoices.clear();
+
+// 0.15.0: credentials with no url (a URL-free token server, GravixTokenProvider.local
+// without a url): the auto-region start url stands in for it, a production fleet url that
+// every pick below treats as a mere fallback (gravixAutoRegionStartUrl).
+GravixJoinCredentials _withStartUrl(GravixJoinCredentials c, GravixRoomMedia? media) {
+  if (c.url.trim().isNotEmpty) return c;
+  return GravixJoinCredentials(
+    token: c.token,
+    url: gravixAutoRegionStartUrl(c.regionEntries, media: media),
+    regionEntries: c.regionEntries,
+    homeRegion: c.homeRegion,
+    expiresAt: c.expiresAt,
+    fetchedAt: c.fetchedAt,
+    fromCache: c.fromCache,
+    raw: c.raw,
+  );
+}
 
 /// The url a join dials, and why.
 @immutable
@@ -188,6 +207,7 @@ class GravixJoinUrlChoice {
 ///
 /// A lookup: it never waits for a measurement in flight. A join uses [gravixJoinUrlAsync].
 GravixJoinUrlChoice gravixJoinUrl(GravixJoinCredentials credentials, {DateTime? now, GravixRoomMedia? media}) {
+  credentials = _withStartUrl(credentials, media);
   final choice = _joinUrl(credentials, now: now, media: media).choice;
   _noteChoice(choice, media);
   return choice;
@@ -298,6 +318,7 @@ Future<GravixJoinUrlChoice> gravixJoinUrlAsync(
   bool settleEarlySignal = true,
   Object? earlySignalOwner,
 }) async {
+  credentials = _withStartUrl(credentials, media);
   // (the speculative connection belongs to this lookup unless the caller owns it)
   final owner = earlySignalOwner ?? Object();
   GravixJoinMeasureWait w;
@@ -402,6 +423,20 @@ Future<GravixJoinUrlChoice> gravixJoinUrlAsync(
           media: media,
         );
         est = ' nearest(${n.cause}) token-url=fallback';
+      }
+    }
+    // 0.15.0 (GravixAutoRegion.timeZonePick): still the token url (nothing measured, no
+    // directory: a cold start), a fleet url, no room home: the built-in regions ranked by
+    // the device time zone. Field: a Dhaka app whose token server named blr1 joined blr1
+    // on every cold start.
+    if (!anchored &&
+        choice.source == GravixJoinUrlSource.token &&
+        (credentials.homeRegion == null || credentials.homeRegion!.isEmpty) &&
+        gravixIsAutoRegionHint(credentials.url)) {
+      final t = gravixTimeZoneJoinRegion(credentials.regionEntries, media: media);
+      if (t != null && gravixNormalizeRegionUrl(t.url) != gravixNormalizeRegionUrl(credentials.url)) {
+        choice = GravixJoinUrlChoice(url: t.url, source: GravixJoinUrlSource.est, region: t.region, media: media);
+        est = ' timezone token-url=fallback';
       }
     }
   } catch (_) {

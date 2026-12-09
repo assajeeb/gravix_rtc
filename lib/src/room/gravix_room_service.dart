@@ -17,6 +17,8 @@ import '../beauty/gravix_beauty_filter.dart';
 import '../beauty/gravix_video_effect.dart';
 import '../connect/gravix_viewer_fast_start.dart' show GravixViewerFastStart;
 import '../connect/gravix_analytics.dart';
+import '../connect/gravix_auto_region.dart';
+import '../connect/gravix_region_snapshot.dart' show kGravixRegionSnapshot;
 import '../connect/gravix_connection_report.dart';
 import '../connect/gravix_fast_join.dart';
 import '../connect/gravix_join_phases.dart';
@@ -608,6 +610,9 @@ class GravixRoomService implements GravixAudioHost {
 
   Future<void> _connectRoom(Room room, String url, String token) {
     room.gravixUrlChosen = true; // 0.12.5: [url] is this service's pick (or a ladder rung)
+    // round 3 (REVIEW H2): this service walks the region ladder (gravixConnectWithLadder), so the
+    // Room under each rung must not walk a second one (round 2's nested ladders)
+    room.gravixLadderOwnedByCaller = true;
     return _connectRoomSeam?.call(room, url, token) ??
         room.connect(
           url,
@@ -1015,7 +1020,13 @@ class GravixRoomService implements GravixAudioHost {
   ///   does.
   /// (The experimental fast-connect options are documented at their parameters below.)
   Future<bool> connect({
-    required String url,
+    // 0.15.0: optional. Leave it out: the SDK picks the region (the token's region list,
+    //   the server-ranked directory it keeps, the built-in region list ranked by the
+    //   device time zone) and moves on to another region when one refuses. A Gravix fleet
+    //   url is only a hint (the last rung); any other url (your own server) is dialled as
+    //   given, as before. Round 3 (SPEC section 8 R11): deprecated, still accepted.
+    @Deprecated('Pass only the token: connect(token: ...). The SDK picks the region; a Gravix url is only a hint.')
+    String? url,
     required String token,
     bool publishMic = false,
     bool enableVideo = false,
@@ -1122,7 +1133,7 @@ class GravixRoomService implements GravixAudioHost {
     // bookkeeping, the audio session or any probe. A failed Future rather than
     // `false`: _connectOnce turns every error into `false`, and this one must
     // reach the app typed (RetiredServerException says what to do).
-    final retired = RetiredServerException.retiredHostOf(url);
+    final retired = url == null ? null : RetiredServerException.retiredHostOf(url);
     if (retired != null) return Future<bool>.error(RetiredServerException(retired));
     // GRAVIX(one-session, 2026-10-05): one session per room + identity. Field: a
     // second join for the same identity raced the first one's resume on another
@@ -1165,7 +1176,7 @@ class GravixRoomService implements GravixAudioHost {
       try {
         if (inFlight != null) await inFlight.done.future.then((_) {}, onError: (Object _) {});
         final ok = await _connectOnce(
-          url: url,
+          givenUrl: url,
           token: token,
           publishMic: publishMic,
           enableVideo: enableVideo,
@@ -1245,7 +1256,8 @@ class GravixRoomService implements GravixAudioHost {
   }
 
   Future<bool> _connectOnce({
-    required String url,
+    // null / empty: a URL-free join (0.15.0)
+    String? givenUrl,
     required String token,
     bool publishMic = false,
     bool enableVideo = false,
@@ -1343,6 +1355,27 @@ class GravixRoomService implements GravixAudioHost {
     // latched for this join: flipping the switch mid-join changes nothing
     final fastJoin = GravixFastJoin.enabled;
     final analyticsSink = analyticsUrl != null ? GravixAnalytics(url: analyticsUrl) : analytics;
+    lastConnectError = null;
+    // 0.15.0, URL-free join: no url from the app. The pick chain below works on a pinned
+    // url, so the time-zone pick (or the first built-in region) stands in for it: a
+    // production fleet url, which every pick source already treats as a mere fallback.
+    // It is never added as a separate "app url" rung.
+    final urlFree = givenUrl == null || givenUrl.trim().isEmpty;
+    gravixLoadDeviceTimeZone();
+    final url = urlFree
+        ? gravixAutoRegionStartUrl(
+            regionEntries.isNotEmpty
+                ? regionEntries
+                : [for (final u in regionUrls) GravixRegionUrl(region: kGravixUnknownRegion, url: u)],
+            media: gravixJoinMedia(declared: media, enableVideo: enableVideo, token: token, log: false),
+          )
+        : givenUrl;
+    if (urlFree) {
+      GravixRegionLog.step(
+        'urlFree',
+        'no app url -> start=${gravixRegionOfUrl(url, known: kGravixRegionSnapshot) ?? Uri.tryParse(url)?.host ?? '?'}',
+      );
+    }
     var attemptedUrl = url;
     // a new room: nothing applied to its mic yet, and the join's mic step is ahead
     // (a tap from here on is a wish the initial publication honours)
@@ -1608,6 +1641,25 @@ class GravixRoomService implements GravixAudioHost {
           nearestHit != null && gravixNormalizeRegionUrl(nearestHit.entry.url) != gravixNormalizeRegionUrl(url)
           ? nearestHit
           : null;
+      // 0.15.0 (GravixAutoRegion.timeZonePick): nothing above decided (nothing measured, no
+      // directory held: a cold start) and the url is the app's fleet url or the URL-free
+      // stand-in: the built-in regions ranked by the device time zone (the token's list
+      // ranked the same way when it has one). Field: a Dhaka app passing blr1 joined
+      // blr1 on every cold start. Not for a viewer with a room home region: the home
+      // rule keeps it on the host's region.
+      final tzHit =
+          measuredPick != null ||
+              homeFastHit != null ||
+              remembered != null ||
+              (regionProbe && effectiveRegionUrls.isNotEmpty) ||
+              anchorHit != null ||
+              homeWarmHit != null ||
+              estPick != null ||
+              nearestHit != null ||
+              (homeRegion != null && homeRegion.isNotEmpty) ||
+              !(urlFree || gravixIsAutoRegionHint(url))
+          ? null
+          : gravixTimeZoneJoinRegion(_regionEntries, media: joinMedia);
       var joinSource = 'token';
       if (measuredPick != null) {
         if (_regionEntries.isEmpty) _regionEntries = measuredList;
@@ -1747,6 +1799,43 @@ class GravixRoomService implements GravixAudioHost {
       } else if (homeWarmHit != null) {
         joinSource = 'home-warm'; // the given url IS the warm home
         unprobedReason = GravixRegionChoiceReason.homeWarm;
+      } else if (tzHit != null) {
+        joinSource = 'timezone';
+        unprobedReason = GravixRegionChoiceReason.nearest;
+        if (gravixNormalizeRegionUrl(tzHit.url) != gravixNormalizeRegionUrl(url)) {
+          connectUrl = tzHit.url;
+          if (!urlFree) connectLadder = [url];
+          report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
+          connectionReport.value = report;
+        }
+      }
+      // 0.15.0 (GravixAutoRegion.autoFailover): the ladder. Before, every pick but the
+      // measured one and the race had `[the app's url]` behind it, and nothing at all when
+      // the pick WAS that url or there was no url: a drained node (500 for a new room) then
+      // ended the join. Now the token's regions, the server-ranked directory and the
+      // time-zone ranked built-in list fill it, a region that refused in the last 60 s goes
+      // last (it is not the first pick either), the app's fleet url is the last rung, and
+      // one connect dials at most GravixAutoRegion.maxRungs regions. A url outside the
+      // fleet (the app's own server) keeps its old ladder: it is dialled as given.
+      if (GravixAutoRegion.failoverOn && (urlFree || gravixIsAutoRegionHint(url))) {
+        final planned = gravixAutoRegionLadder(
+          first: connectUrl,
+          sourceLadder: connectLadder,
+          hintUrl: urlFree ? null : url,
+          tokenEntries: _regionEntries,
+          media: joinMedia,
+        );
+        if (gravixNormalizeRegionUrl(planned.first) != gravixNormalizeRegionUrl(connectUrl)) {
+          GravixRegionLog.step(
+            'avoid',
+            'pick=${gravixRegionOfUrl(connectUrl, known: [..._regionEntries, ...kGravixRegionSnapshot]) ?? '?'} refused lately'
+                ' -> ${gravixRegionOfUrl(planned.first, known: [..._regionEntries, ...gravixLastRegionDirectory(), ...kGravixRegionSnapshot]) ?? '?'}',
+          );
+          connectUrl = planned.first;
+          report = report.copyWith(connectedUrl: connectUrl, winningRegionUrl: connectUrl);
+          connectionReport.value = report;
+        }
+        connectLadder = planned.sublist(1);
       }
       GravixRegionLog.step(
         'pick',
@@ -1806,6 +1895,10 @@ class GravixRoomService implements GravixAudioHost {
           homeWarmPick.entry,
         if (anchorHit != null && !_regionEntries.any((e) => e.region == anchorHit.entry.region)) anchorHit.entry,
         if (homeFastHit != null && !_regionEntries.any((e) => e.region == homeFastHit.entry.region)) homeFastHit.entry,
+        // 0.15.0: the built-in regions name Room.connectedRegion for a time-zone pick / rung
+        if (GravixAutoRegion.enabled)
+          for (final e in kGravixRegionSnapshot)
+            if (!_regionEntries.any((x) => x.region == e.region)) e,
       ];
       // GRAVIX (2026-10-21): a failover tries regions taking this join's media first
       room.gravixJoinMedia = joinMedia;
@@ -1862,26 +1955,41 @@ class GravixRoomService implements GravixAudioHost {
       attemptedUrl = connectUrl;
       _ignoreJoinFailureEvents = connectLadder.isNotEmpty;
       final ladderUrls = [connectUrl, ...connectLadder];
-      var rung = 0;
+      var rungIsLast = true;
       try {
+        final base = connectOptions ?? const ConnectOptions();
         connectUrl = await gravixConnectWithLadder(
           urls: ladderUrls,
+          // round 2: the ladder says which rung is the last (a 503 retry hint can reorder it).
+          // Round 3 (R5): the bound is null (the platform's hedged dial) until a rung timed out,
+          // then GravixAutoRegion.afterTimeoutRung
+          onRung: ({required bool last, Duration? bound}) {
+            rungIsLast = last;
+            room.engine.gravixJoinDialTimeout = bound;
+          },
           attempt: (candidate) {
             if (_joinLeaveRequested) throw StateError('left (disconnect) while joining');
             attemptedUrl = candidate;
             timeline?.beginAttempt();
             // 0.4.13: only the last url retries its join (ConnectOptions.joinRetries);
             // a failure on an earlier one moves down the ladder at once
-            final isLast = ++rung >= ladderUrls.length;
-            final base = connectOptions ?? const ConnectOptions();
-            _attemptConnectOptions = isLast ? base : base.copyWith(joinRetries: 0);
+            _attemptConnectOptions = rungIsLast ? base : base.copyWith(joinRetries: 0);
             return _connectRoom(room, candidate, token);
           },
+          dialTimeout: base.timeouts.connection,
+          known: () => [..._regionEntries, ...gravixLastRegionDirectory(), ...kGravixRegionSnapshot],
+          media: joinMedia,
           isRetryable: (e) => !_joinLeaveRequested && gravixIsRegionRetryable(e),
+          // 0.15.0: the log names regions; a failed region is remembered as refused
+          regionOf: (u) => gravixRegionOfUrl(
+            u,
+            known: [..._regionEntries, ...gravixLastRegionDirectory(), ...kGravixRegionSnapshot],
+          ),
+          budget: GravixAutoRegion.connectBudget,
           // 0.12.5: the SDK's pick answered 401: the app's own url once (another fleet's keys)
           // (only where the SDK replaced a fleet url: a pick from the app's own region list
           // that answers 401 is a real refusal)
-          appUrl: GravixRegionHomeGuard.fleetUrlIsFallback && connectUrl != url && gravixIsFleetJoinUrl(url)
+          appUrl: !urlFree && GravixRegionHomeGuard.fleetUrlIsFallback && connectUrl != url && gravixIsFleetJoinUrl(url)
               ? url
               : null,
         );
@@ -2116,6 +2224,7 @@ class GravixRoomService implements GravixAudioHost {
       return true;
     } catch (e) {
       gravixDebugPrint('❌ Gravix connect error: $e');
+      lastConnectError = e;
       _joiningRoom = null;
       _attemptConnectOptions = null;
       // publishMicOnJoin: a capture the room never took (the join failed before
@@ -2501,7 +2610,8 @@ class GravixRoomService implements GravixAudioHost {
       return false;
     }
     return connect(
-      url: credentials.url,
+      // 0.15.0: a token server that sends no url (or an empty one) gets a URL-free join
+      url: credentials.url.isEmpty ? null : credentials.url,
       token: credentials.token,
       publishMic: publishMic,
       enableVideo: enableVideo,
@@ -2537,6 +2647,11 @@ class GravixRoomService implements GravixAudioHost {
   /// Why the last [connectWithTokenProvider] could not get a token; null when
   /// it could (or has not run).
   GravixTokenException? lastTokenError;
+
+  /// 0.15.0: the error that ended the last failed [connect] (after its region ladder: the
+  /// last region's error); null after a connect that joined. [connect] itself returns
+  /// false, as before.
+  Object? lastConnectError;
 
   // ══ TOKEN AND PROBE IN PARALLEL (parallelTokenAndProbe) ════════════════════
   //

@@ -205,9 +205,10 @@ class GravixTokenException implements Exception {
 /// Everything a join needs, as the gateway returned it.
 @immutable
 class GravixJoinCredentials {
+  // 0.15.0 round 3 (SPEC section 8 R11): the url is optional (empty: a URL-free join)
   const GravixJoinCredentials({
     required this.token,
-    required this.url,
+    this.url = '',
     this.regionEntries = const <GravixRegionUrl>[],
     this.homeRegion,
     this.expiresAt,
@@ -219,7 +220,9 @@ class GravixJoinCredentials {
   /// The join JWT.
   final String token;
 
-  /// The pinned signalling url (`url` in the gateway response).
+  /// The pinned signalling url (`url` in the gateway response). 0.15.0: may be empty (a
+  /// token server that sends only the token): the join is then URL-free and the SDK picks
+  /// the region. A Gravix fleet url here is only a hint.
   final String url;
 
   /// `region_urls` from the response — region slug, signalling url and the
@@ -291,9 +294,10 @@ class GravixJoinCredentials {
   ///     unwrap it by hand is how the region list gets dropped;
   ///  3. the upstream token-source shape `{participant_token, server_url}`.
   ///
-  /// Throws [GravixTokenException] (`malformed`) when there is no token or url,
-  /// or the url is on a retired Gravix server (its `cause` is then a
-  /// [RetiredServerException]). Region entries on a retired host are dropped.
+  /// Throws [GravixTokenException] (`malformed`) when there is no token, or the url is
+  /// on a retired Gravix server (its `cause` is then a [RetiredServerException]).
+  /// Region entries on a retired host are dropped. 0.15.0: no url is fine (`url` is
+  /// empty, a URL-free join: the SDK picks the region); up to 0.14.0 it was malformed.
   factory GravixJoinCredentials.fromResponse(
     Map<String, dynamic> response, {
     DateTime? now,
@@ -305,13 +309,13 @@ class GravixJoinCredentials {
       body = Map<String, dynamic>.from(result);
     }
     final token = _stringAt(body, const ['token', 'jwt', 'participant_token', 'participantToken']);
-    final url = _stringAt(body, const ['url', 'server_url', 'serverUrl']);
-    if (token == null || url == null) {
+    final url = _stringAt(body, const ['url', 'server_url', 'serverUrl']) ?? '';
+    if (token == null) {
       // Key NAMES only. The body may carry a token under a spelling this parser
       // does not know, and an error message ends up in logs.
       throw GravixTokenException(
         GravixTokenErrorReason.malformed,
-        'token response has no ${token == null ? '"token"' : '"url"'} (keys: ${body.keys.join(', ')})',
+        'token response has no "token" (keys: ${body.keys.join(', ')})',
       );
     }
     // 2026-10-12: a url on a retired Gravix host is as unusable as no url: the
@@ -400,7 +404,8 @@ class GravixTokenProvider implements TokenSourceConfigurable {
   /// [minRemainingValidity].
   factory GravixTokenProvider.literal({
     required String token,
-    required String url,
+    // 0.15.0: optional; empty = a URL-free join (the SDK picks the region)
+    String url = '',
     List<GravixRegionUrl> regionEntries = const <GravixRegionUrl>[],
     Duration minRemainingValidity = Duration.zero,
     @visibleForTesting DateTime Function()? now,
@@ -578,7 +583,8 @@ class GravixTokenProvider implements TokenSourceConfigurable {
   factory GravixTokenProvider.local({
     required String appId,
     required String appCertificate,
-    required String url,
+    // 0.15.0: optional; empty = a URL-free join (the SDK picks the region)
+    String url = '',
     List<GravixRegionUrl> regionEntries = const <GravixRegionUrl>[],
     Duration ttl = kGravixTokenDefaultTtl,
     GravixTokenOptions Function(GravixTokenRequest request)? options,

@@ -35,6 +35,15 @@ export 'src/audio/audio.dart';
 export 'src/backend/gravix_token_builder.dart';
 export 'src/backend/gravix_token_provider.dart';
 export 'src/connect/gravix_analytics.dart';
+// 0.15.0: the URL-free join's switches (GravixAutoRegion) and the shared time-zone table
+export 'src/connect/gravix_auto_region.dart'
+    show
+        GravixAutoRegion,
+        GravixDeviceTimeZone,
+        gravixDeviceTimeZoneName,
+        gravixIsAutoRegionHint,
+        gravixTimeZoneRegionOrder,
+        kGravixTimeZoneRegionOrder;
 export 'src/connect/gravix_connection_report.dart';
 export 'src/connect/gravix_init_measure.dart' hide gravixClearRegionMeasurement, gravixResetDefaultRegionListStore;
 export 'src/connect/gravix_fast_join.dart';
@@ -95,5 +104,8 @@ export 'src/room/gravix_red_mode.dart';
 export 'src/room/gravix_singer_mode.dart' show GravixSingerCaptureSource, GravixSingerOptions, GravixSingerModeState;
 export 'src/room/gravix_room_service.dart';
 export 'src/rtc_core/gravix_client.dart';
+// 0.15.0: the stuck remote video refresh's switches
+export 'src/rtc_core/src/core/gravix_receive_watch.dart' show GravixStuckVideoRefresh;
+export 'src/rtc_core/src/core/gravix_video_encoding.dart' show GravixVideoEncoding;
 export 'src/rtc_core/src/support/websocket/standby_types.dart'
     show GravixStandbyState, kGravixStandbyJoinWait, kGravixStandbyLowRttUpgradeFloorDefault;

@@ -75,12 +75,19 @@ abstract class Track extends DisposableChangeNotifier with EventsEmittable<Track
 
   bool _gravixStatsLogged = false;
 
+  /// GRAVIX (0.15.0 round 6, R13): how many reports the connection's getStats() answered in the
+  /// last [gravixTrackStats] (null: no connection, or the read failed), so "this track has no
+  /// RTP stream" can be told from "nothing could be read".
+  @internal
+  int? gravixLastStatsTotal;
+
   /// GRAVIX (0.7.1): this track's stats from the connection-wide getStats(),
   /// never from `sender/receiver.getStats()`: on Android those race the plugin's
   /// onAddTrack and abort the app (see gravix_track_stats.dart). Empty when the
   /// connection is unknown or the track has no RTP stream yet.
   @internal
   Future<List<rtc.StatsReport>> gravixTrackStats() async {
+    gravixLastStatsTotal = null;
     final pc = gravixStatsPeerConnection?.call();
     final id = mediaStreamTrack.id ?? '';
     if (pc == null) {
@@ -88,6 +95,7 @@ abstract class Track extends DisposableChangeNotifier with EventsEmittable<Track
       return const [];
     }
     final all = await pc.getStats();
+    gravixLastStatsTotal = all.length;
     final scoped = gravixScopeStatsToTrack(all, id);
     _logStatsOnce('reports=${scoped.length}/${all.length}');
     return scoped;

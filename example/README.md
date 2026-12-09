@@ -22,7 +22,8 @@ Each join writes **one line of JSON** to logcat under the fixed tag
 | Key | Meaning |
 |---|---|
 | `harness` | `true` = start in the harness (required) |
-| `wsUrl` + `token` | **paste-token mode**: signalling url + a pre-minted join token |
+| `token` | **paste-token mode**: a pre-minted join token; the SDK picks the region |
+| `wsUrl` | test fleet only (optional): a signalling url dialled as given. Leave it out for the production fleet |
 | `tokenUrl` (+ `tokenHeader` `"Name: value"`) | **token-provider mode**: your backend's url returning the gateway `/v1/token` response |
 | `room`, `identity`, `name` | what to ask a token for (token-provider mode) |
 | `joins` | N joins in this session (default 1) |
@@ -63,7 +64,7 @@ adb shell pm grant $PKG android.permission.RECORD_AUDIO      # only for publishM
 adb logcat -c
 adb shell am force-stop $PKG
 adb shell am start -n $PKG/.MainActivity --ez harness true \
-    -e wsUrl "$WS_URL" -e token "$TOKEN" --ei joins 20 -e label warm-paste -e network wifi
+    -e token "$TOKEN" --ei joins 20 -e label warm-paste -e network wifi
 
 # wait for:  GRAVIX_HARNESS {"event":"ready",...,"tap":{"x":540,"y":2040},...}
 adb logcat -d -s GRAVIX_HARNESS:I | tail -1

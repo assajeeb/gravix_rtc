@@ -231,7 +231,9 @@ void main() {
     );
     expect(await refusing.warm(req('old')), isNull);
     final malformed = GravixJoin(
-      tokenProvider: GravixTokenProvider.callback((r) => {'token': 'eyJsecret'}),
+      // (0.15.0: a response with no url is a URL-free join, not malformed; one with the
+      // token under a key the parser does not know still is)
+      tokenProvider: GravixTokenProvider.callback((r) => {'access': 'eyJsecret', 'url': 'wss://x.example'}),
       standbyPool: rig.pool,
       bindStandbyLifecycle: false,
     );

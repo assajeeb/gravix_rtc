@@ -289,6 +289,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     // has already been applied, clobbering it.
     final settings = _buildTrackSettings();
     _lastSentTrackSettings = settings;
+    if (_gravixHoldForKeyframe()) return; // GRAVIX (0.15.0 round 4): the re-enable sends it
     logger.fine('[Visibility] Sending... ${settings.toProto3Json()}');
     participant.room.engine.signalClient.sendUpdateTrackSettings(settings);
   }
@@ -435,6 +436,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
 
   Future<void> subscribe() async {
     _gravixSubscribeAsked = true;
+    _gravixResubscribing = null; // GRAVIX (0.15.0): the app's own wins over the receive watcher's
     if (super.subscribed || !_subscriptionAllowed) {
       logger.fine('ignoring subscribe() request...');
       return;
@@ -444,6 +446,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
 
   Future<void> unsubscribe() async {
     _gravixSubscribeAsked = false;
+    _gravixResubscribing = null; // GRAVIX (0.15.0): the app's own wins over the receive watcher's
     if (!super.subscribed || !_subscriptionAllowed) {
       logger.fine('ignoring unsubscribe() request...');
       return;
@@ -485,6 +488,113 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     participant.room.engine.signalClient.sendUpdateSubscription(subscription);
   }
 
+  /// GRAVIX (0.15.0, the receive watcher's step 1; core `gravixRequestKeyframe`): asks the SFU
+  /// for a keyframe. The client has no PLI API for a receiver; the SFU sends one when a
+  /// disabled downtrack is enabled again, and a relay forwards it to the origin (field
+  /// 2026-12-09: a dead fra1 -> dac1 relay leg healed only on a keyframe request). So this
+  /// track's settings go out disabled, then as they are. Nothing for a track that is not wanted
+  /// now (hidden, disabled, unsubscribed).
+  ///
+  /// Round 3 (SPEC section 8 R6, REVIEW H1): the re-enable goes out [gap] (>= 300 ms) after the
+  /// disable. Round 2 sent both back to back; the SFU debounces a disable for 100 ms
+  /// (pkg/rtc/subscribedtrack.go:317-335) and applies an enable at once, so the enable replaced
+  /// the never-applied disable, Forwarder.Mute(false) changed nothing and no PLI was sent. While
+  /// the gap runs the dedupe keeps the app's (enabled) settings, so the 300 ms visibility poll and
+  /// a VideoView rebuild do not send an early enable that would cancel the disable again. The
+  /// re-enable is built when it fires (the app's settings then: a disable the app made in the gap
+  /// stays) and always sent: the server holds the disable. Returns the cancel of the pending
+  /// re-enable (the receive watcher's stop: the session ended); null when nothing was sent.
+  @internal
+  void Function()? gravixRequestKeyframe(Duration gap) {
+    if (kind != TrackType.VIDEO || !subscribed) return null;
+    final settings = _buildTrackSettings();
+    if (settings.disabled) return null;
+    _cancelPendingTrackSettingsUpdateRequest?.call();
+    final signal = participant.room.engine.signalClient;
+    signal.sendUpdateTrackSettings(settings.deepCopy()..disabled = true);
+    _lastSentTrackSettings = settings;
+    final pending = Object();
+    _gravixKeyframePending = pending;
+    _gravixKeyframeHeld = false;
+    final timer = Timer(gap, () {
+      if (!identical(_gravixKeyframePending, pending)) return;
+      _gravixKeyframePending = null;
+      // (round 4: a send held in the gap goes out as this re-enable, built from the settings now)
+      _gravixKeyframeHeld = false;
+      if (participant.room.isDisposed || !identical(participant.trackPublications[sid], this)) return;
+      final now = _buildTrackSettings();
+      participant.room.engine.signalClient.sendUpdateTrackSettings(now);
+      _lastSentTrackSettings = now;
+    });
+    return () {
+      timer.cancel();
+      if (!identical(_gravixKeyframePending, pending)) return;
+      _gravixKeyframePending = null;
+      // round 4: the step ended before its re-enable; an app change held in the gap still goes out
+      if (!_gravixKeyframeHeld) return;
+      _gravixKeyframeHeld = false;
+      if (participant.room.isDisposed || !identical(participant.trackPublications[sid], this)) return;
+      final now = _buildTrackSettings();
+      participant.room.engine.signalClient.sendUpdateTrackSettings(now);
+      _lastSentTrackSettings = now;
+    };
+  }
+
+  /// GRAVIX (0.15.0 round 3): the pending re-enable of [gravixRequestKeyframe].
+  Object? _gravixKeyframePending;
+
+  /// GRAVIX (0.15.0 round 4, REVIEW2 item 5): a settings send (the app's setVideoQuality /
+  /// setVideoDimensions / setVideoFPS / enable / disable, an adaptive-stream size change) came
+  /// inside the keyframe gap and was held.
+  bool _gravixKeyframeHeld = false;
+
+  /// GRAVIX (0.15.0 round 4, REVIEW2 item 5): whether a settings send must wait for the pending
+  /// keyframe re-enable. Sent inside the gap, an enabled settings message reaches the SFU within
+  /// its 100 ms subscription debounce of our disable and cancels it (pkg/rtc/subscribedtrack.go
+  /// :317-335, read, not run): no PLI, the keyframe step is lost. Held instead: the re-enable
+  /// (built from the settings when it fires) carries the app's change, an app disable included.
+  bool _gravixHoldForKeyframe() {
+    if (_gravixKeyframePending == null) return false;
+    _gravixKeyframeHeld = true;
+    return true;
+  }
+
+  /// GRAVIX (0.15.0): the app wants this track now (its subscribe() / unsubscribe(), else the
+  /// session's autoSubscribe) and the publisher allows it. The receive watcher acts only then.
+  @internal
+  bool get gravixDesired =>
+      _subscriptionAllowed && (_gravixSubscribeAsked ?? participant.room.connectOptions.autoSubscribe);
+
+  /// GRAVIX (0.15.0): the pending re-subscribe of [gravixResubscribe]; an app's own
+  /// subscribe() / unsubscribe() in the gap clears it (the app's wins).
+  Object? _gravixResubscribing;
+
+  /// GRAVIX (0.15.0, the receive watcher's step 2; core `gravixResubscribe`): unsubscribe, then
+  /// subscribe again after [gap], for a NEW receive stream (a decoder that rejected a keyframe
+  /// never decodes again until it is rebuilt; a track the server holds that never bound comes
+  /// anew). Unlike [gravixPullAgain] the subscribe goes out whether or not the old track is
+  /// still attached here (the server dropped it at the unsubscribe: a still-attached track
+  /// must not leave the video unsubscribed for good).
+  @internal
+  void Function()? gravixResubscribe(Duration gap) {
+    if (!gravixDesired) return null;
+    _sendUpdateSubscription(subscribed: false);
+    final pull = Object();
+    _gravixResubscribing = pull;
+    // round 3 (R9): the watcher's stop (the session ended) cancels the subscribe
+    final timer = Timer(gap, () {
+      if (!identical(_gravixResubscribing, pull)) return;
+      _gravixResubscribing = null;
+      if (participant.room.isDisposed || !identical(participant.trackPublications[sid], this)) return;
+      if (!gravixDesired) return;
+      _sendUpdateSubscription(subscribed: true);
+    });
+    return () {
+      timer.cancel();
+      if (identical(_gravixResubscribing, pull)) _gravixResubscribing = null;
+    };
+  }
+
   lk_rtc.UpdateTrackSettings _buildTrackSettings() {
     final isDisabled = resolveDisabled(
       enabledPreference: _enabledPreference,
@@ -522,6 +632,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     _cancelPendingTrackSettingsUpdateRequest?.call();
     final settings = _buildTrackSettings();
     _lastSentTrackSettings = settings;
+    if (_gravixHoldForKeyframe()) return; // GRAVIX (0.15.0 round 4): the re-enable sends it
     participant.room.engine.signalClient.sendUpdateTrackSettings(settings);
   }
 

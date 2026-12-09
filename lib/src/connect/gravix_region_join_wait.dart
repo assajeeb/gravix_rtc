@@ -17,6 +17,7 @@
 // RoomOptions.recovery.latencyRegionMove) can correct it within seconds.
 import 'dart:async';
 
+import 'gravix_auto_region.dart' show GravixAutoRegion, gravixTimeZoneKey;
 import 'gravix_early_signal.dart';
 import 'gravix_init_measure.dart';
 import 'gravix_region_failover.dart' show gravixNormalizeRegionUrl;
@@ -401,7 +402,19 @@ String? gravixRacePinnedUrl(String pinnedUrl) =>
     // away-anchor life its shortlist does not beat the url the token server just gave.
     final at = gravixLastRegionDirectoryAt();
     final age = at == null ? null : (now ?? DateTime.now()).difference(at);
-    if (age == null || age > GravixRegionHomeGuard.awayAnchorLife) {
+    // 0.15.0 (the same-place rule, SPEC 2026-12-09): a saved copy up to 48 h old still
+    // names the nearest region when the device is in the time zone it was saved in -- the
+    // server ranked it for this caller, which beats the time-zone table below it.
+    final samePlace =
+        GravixAutoRegion.enabled &&
+        age != null &&
+        age <= GravixAutoRegion.sameZoneDirectoryLife &&
+        gravixLastRegionDirectoryTimeZone() != null &&
+        gravixLastRegionDirectoryTimeZone() == gravixTimeZoneKey();
+    if (samePlace && age > GravixRegionHomeGuard.awayAnchorLife) {
+      GravixRegionLog.step('nearest', 'saved directory age=${age.inMinutes}m same-zone=${gravixTimeZoneKey()} kept');
+    }
+    if (!samePlace && (age == null || age > GravixRegionHomeGuard.awayAnchorLife)) {
       GravixRegionLog.step(
         'nearest',
         'skipped cause=stale-directory age=${age == null ? '?' : '${age.inMinutes}m'} max=${GravixRegionHomeGuard.awayAnchorLife.inMinutes}m -> the token url',

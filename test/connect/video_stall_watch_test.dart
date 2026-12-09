@@ -95,7 +95,8 @@ void main() {
       tick();
       expect(v(i * 10, frames: i), GravixStallAction.none);
     }
-    // 16 s after the resume the video stops decoding: not S4's case any more
+    // 16 s after the resume the video stops decoding: not S4's case any more (no rejoin;
+    // 0.15.0: with another track flowing it would be a refresh, see the group below)
     tick(4000);
     expect(v(500, frames: 7), GravixStallAction.none);
     tick(4000);
@@ -180,6 +181,20 @@ void main() {
     for (var i = 0; i < 10; i++) {
       tick();
       expect(v(1, frames: 1), GravixStallAction.none);
+    }
+  });
+
+  // 0.15.0 round 2: the stuck video beside flowing audio (round 1 answered it here with a
+  // "refresh") is the receive watcher's now (gravix_receive_watch.dart, the JS core's
+  // receiveWatch.ts triggers and ladder; test/track/receive_watch_test.dart). This watch stays
+  // R1 / S4 only: no second recovery acting on the same track.
+  test('a lone stuck video beside flowing audio: no action from R1 / S4 (the receive watcher acts)', () {
+    v(100, frames: 10);
+    a(10);
+    for (var i = 0; i < 10; i++) {
+      tick();
+      a(20 + i);
+      expect(v(100, frames: 10), GravixStallAction.none, reason: 'tick $i');
     }
   });
 }

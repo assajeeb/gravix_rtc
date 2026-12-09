@@ -76,6 +76,11 @@ import '../../../connect/gravix_init_measure.dart'
         gravixMediaMoveWhy,
         gravixRegionMeasurementRuns;
 import '../../../connect/gravix_early_signal.dart'; // GRAVIX (0.13.0)
+import '../../../connect/gravix_auto_region.dart'; // GRAVIX (0.15.0)
+import 'gravix_video_encoding.dart' show gravixApplyH264EvenLayers; // GRAVIX (0.15.0 round 4)
+import '../../../connect/gravix_fleet_restart.dart' show GravixFleetRestartLadder; // GRAVIX (0.15.0 round 2)
+import 'gravix_receive_watch.dart'; // GRAVIX (0.15.0): remote video receive watcher
+import '../../../connect/gravix_region_snapshot.dart' show kGravixRegionSnapshot; // GRAVIX (0.15.0)
 import '../../../connect/gravix_init_measure.dart' show gravixIsFleetJoinUrl; // GRAVIX (0.12.5)
 import '../../../connect/gravix_region_join_wait.dart' show gravixRefreshAfter; // GRAVIX (0.9.0)
 import '../../../connect/gravix_region_selection.dart'
@@ -260,6 +265,14 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   /// a url gravixJoinUrl / gravixJoinUrlAsync returned in the last 2 minutes. Rollback:
   /// `GravixRegionHomeGuard.fleetUrlIsFallback = false`, or set this to true.
   bool gravixUrlChosen = false;
+
+  /// GRAVIX (0.15.0 round 3, REVIEW H2): the caller walks the region ladder itself, so this Room
+  /// dials the url it is given once and rethrows a failure (GravixRoomService: each of its rungs
+  /// is a Room.connect; the connection checks: a check tests exactly its url). Round 2 keyed this
+  /// on [gravixUrlChosen], which GravixPrejoin sets too (its target's url IS the pick) although it
+  /// has no ladder: a fast join whose fleet node drained (500 / 503) ended with no second region.
+  /// [gravixUrlChosen] stays what it was: "no region lookup for this url".
+  bool gravixLadderOwnedByCaller = false;
 
   // GRAVIX (0.12.5): the url a raw connect was given, when the lookup dials another one
   // first (the last fallback of that connect's dial).
@@ -631,6 +644,9 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   /// Outside the publish queue: the reconnect's republish needs that.
   @internal
   Future<bool> gravixBeforeVideoPublish(TrackSource source) async {
+    // GRAVIX (0.15.0 round 4, phones1 B2): even H.264 simulcast layers (Android, before the
+    // encoders of this publish exist; idempotent, ~1 ms)
+    await gravixApplyH264EvenLayers();
     final waited = await gravixAfterMediaMove();
     if (!gravixMediaAutoDetect) return waited;
     final url = connectedUrl ?? _connectedUrl;
@@ -1141,7 +1157,71 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       !pub.gravixServerPaused &&
       (pub.kind == TrackType.AUDIO || pub.source == TrackSource.camera);
 
+  /// GRAVIX (0.15.0): the latest receiver stats of each remote video (publication sid ->
+  /// the track they were read from, the reading), from the track monitor's 2 s events: the
+  /// receive watcher reads them instead of polling getStats again.
+  final _gravixVideoStats = <String, (Object, GravixVideoSample)>{};
+
+  /// GRAVIX (0.15.0): the remote video receive watcher (gravix_receive_watch.dart, the JS
+  /// core's receiveWatch.ts): a stuck remote video recovers without a rejoin.
+  late final GravixReceiveWatcher _gravixReceiveWatcher = GravixReceiveWatcher(
+    () => [
+      for (final p in _remoteParticipants.byIdentity.values)
+        for (final pub in p.trackPublications.values)
+          if (pub.kind == TrackType.VIDEO) _GravixWatchedPub(pub, _gravixVideoStats),
+    ],
+    ready: () =>
+        connectionState == ConnectionState.connected &&
+        !engine.gravixReconnectInProgress &&
+        !engine.gravixFullReconnectInProgress &&
+        !_gravixLeaving,
+    foreground: () => !Engine.gravixAppInBackground(),
+  );
+  Timer? _gravixReceiveTimer;
+
+  void _gravixStartReceiveWatch() {
+    _gravixStopReceiveWatch();
+    if (!GravixStuckVideoRefresh.enabled) return;
+    _gravixReceiveWatcher.start();
+    _gravixReceiveTimer = Timer.periodic(GravixStuckVideoRefresh.interval, (_) {
+      if (isDisposed) return _gravixStopReceiveWatch();
+      _gravixReceiveWatcher.tick(DateTime.now());
+    });
+  }
+
+  /// GRAVIX (0.15.0 round 3, R9): the receive watcher's tick timer runs (started on connect).
+  @visibleForTesting
+  bool get gravixReceiveWatchRunning => _gravixReceiveTimer != null;
+
+  /// GRAVIX (0.15.0 round 3, R9): the watcher's steps whose re-enable / re-subscribe is pending.
+  @visibleForTesting
+  int get gravixReceiveWatchPending => _gravixReceiveWatcher.pending;
+
+  /// GRAVIX (0.15.0 round 3, R9 / REVIEW L1-L2): a new connect, a disconnect, a dispose: the tick
+  /// timer AND every pending re-enable / re-subscribe of the watcher end here, so nothing of a
+  /// past session is sent on a later one.
+  void _gravixStopReceiveWatch() {
+    _gravixReceiveTimer?.cancel();
+    _gravixReceiveTimer = null;
+    _gravixReceiveWatcher.stop();
+  }
+
   void _gravixWatchTrack(RemoteParticipant participant, RemoteTrackPublication pub, Track track) {
+    if (track is RemoteVideoTrack) {
+      // GRAVIX (0.15.0): the receive watcher's readings (whatever the stall watch's switch)
+      final statsListener = track.createListener();
+      statsListener.on<VideoReceiverStatsEvent>((e) {
+        _gravixVideoStats[pub.sid] = (
+          track,
+          GravixVideoSample(bytes: e.stats.bytesReceived, frames: e.stats.framesDecoded, at: DateTime.now()),
+        );
+      });
+      track.onDispose(() async {
+        final kept = _gravixVideoStats[pub.sid];
+        if (kept != null && identical(kept.$1, track)) _gravixVideoStats.remove(pub.sid);
+        await statsListener.dispose();
+      });
+    }
     if (!_gravixStallWatch.enabled) return;
     final sid = pub.sid;
     void act(GravixStallAction action) {
@@ -1241,6 +1321,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     // music is live, so wireMuted, not the publication's mute)
     this.engine.gravixHasUnmutedLocalMedia = () =>
         _localParticipant?.trackPublications.values.any((p) => !(p.track?.wireMuted ?? p.muted)) ?? false;
+    // GRAVIX (0.15.0): the regions this session knows (drain move, restart ladder) and the
+    // fleet restart ladder (round 2; it acts only for a fleet url, see Engine.restartConnection)
+    this.engine.gravixRegionNames = () => gravixRegionHints;
+    this.engine.gravixFleetRestart = GravixFleetRestartLadder(
+      names: () => [...gravixRegionHints, ...gravixLastRegionDirectory(), ...kGravixRegionSnapshot],
+      media: () => gravixJoinMedia,
+    );
 
     _rpcClientManager = RpcClientManager(this);
     _rpcServerManager = RpcServerManager(this);
@@ -1348,6 +1435,31 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     }
   }
 
+  /// GRAVIX (0.15.0 round 4, SPEC section 8 R11): the token-only join. The SDK picks the region
+  /// (measurement, directory, device time zone) and fails over by itself; nothing else is
+  /// needed. Same as `connect('', token, ...)`; prefer this form.
+  Future<void> connectToken(
+    String token, {
+    ConnectOptions? connectOptions,
+    FastConnectOptions? fastConnectOptions,
+    GravixJoinMicrophone? joinMicrophone,
+    GravixJoinCamera? joinCamera,
+  }) => connect(
+    '',
+    token,
+    connectOptions: connectOptions,
+    fastConnectOptions: fastConnectOptions,
+    joinMicrophone: joinMicrophone,
+    joinCamera: joinCamera,
+  );
+
+  /// Joins with [token] at [url].
+  ///
+  /// GRAVIX (0.15.0): **[url] is deprecated; use [connectToken]** (or pass `''`). A non-empty
+  /// [url] is only a hint: a Gravix fleet url (`*.gravixcloud.com`) is the last rung after the
+  /// SDK's own pick; any other url (your own server, a test fleet, localhost) is dialled exactly
+  /// as given. (SPEC section 8 R11: a positional parameter cannot carry `@Deprecated`, so this
+  /// note is the marker.)
   Future<void> connect(
     String url,
     String token, {
@@ -1379,7 +1491,16 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     // GRAVIX (2026-10-12): first, before any state changes or I/O - in
     // particular before isCloudUrl below, which would fetch the retired
     // server's (missing) region list. See RetiredServerException.
+    engine.gravixSessionMedia = gravixJoinMedia; // GRAVIX (0.15.0): the drain move's media
     RetiredServerException.check(url);
+    // GRAVIX (0.15.0): an empty url is a URL-free join: the auto-region start url (the
+    // token's / directory's / time zone's nearest region) stands in, and the lookup below
+    // treats it as any fleet url (a fallback the SDK's own pick replaces)
+    final urlFree = url.trim().isEmpty;
+    if (urlFree) {
+      url = gravixAutoRegionStartUrl(const [], media: gravixJoinMedia);
+      GravixRegionLog.step('urlFree', 'raw connect, no url -> start=${Uri.tryParse(url)?.host ?? '?'}');
+    }
     // GRAVIX (0.12.5): a raw connect with a fleet url: the SDK's pick first, the url last
     _gravixGivenUrl = null;
     if (!gravixUrlChosen &&
@@ -1396,7 +1517,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         return;
       }
       if (picked != null) {
-        _gravixGivenUrl = url;
+        // (a URL-free join has no app url to fall back on: its stand-in is no hint)
+        if (!urlFree) _gravixGivenUrl = url;
         url = picked;
       }
     }
@@ -1414,6 +1536,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     _gravixLatencyMoveDone = false; // GRAVIX (0.9.0): one latency move per session
     _gravixLatencyMoving = null;
     _gravixStopLatencyWatch();
+    _gravixStopReceiveWatch(); // GRAVIX (0.15.0): a new call
     _gravixSessionGen++;
     _gravixPubStallWatch?.stop(); // GRAVIX (2026-12-05): a new call, a new budget
     _gravixPubStallWatch = null;
@@ -1579,6 +1702,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
           _connectedUrl = null; // a new connect: its first url is a change
           _gravixNoteConnectedUrl(RoomConnectedUrlChangeReason.connect);
           _gravixWatchLatency(); // GRAVIX (0.9.0)
+          _gravixStartReceiveWatch(); // GRAVIX (0.15.0)
           return;
         } catch (e) {
           // the attempt is over: the join microphone's waits end now
@@ -1935,6 +2059,21 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     // GRAVIX (0.13.0): a leave or dispose since this attempt began: no further dial
     // (not engine.isClosed: a failed dial's own clean-up must not stop the fallback)
     bool left() => _gravixLeaves != leaves || _gravixLeaving || isDisposed;
+    // GRAVIX (0.15.0 round 2): this Room walks the auto-region ladder only when no caller walks
+    // one above it: round 1 walked a second ladder underneath each GravixRoomService rung (up to
+    // 9 dials, two budgets, the service reporting the wrong landed region). Round 3 (REVIEW H2):
+    // keyed on [gravixLadderOwnedByCaller], not [gravixUrlChosen] (a prejoin sets that one too
+    // and has no ladder of its own).
+    final hintUrl = _gravixGivenUrl ?? url;
+    final ownLadder = GravixAutoRegion.failoverOn && gravixIsAutoRegionHint(hintUrl);
+    final autoLadder = ownLadder && !gravixLadderOwnedByCaller;
+    // round 3 (SPEC section 8 R5): rung 1 keeps the platform's slow-network bounds (no
+    // gravixJoinDialTimeout: the hedged dial, signalDialCap 30 s, signalDialCeiling 45 s, as
+    // v0.14.0). Round 2 cut it to 7.5 s with the hedge off whenever more rungs followed.
+    final policy = GravixRungPolicy()..started();
+    final planned = autoLadder
+        ? gravixAutoRegionLadder(first: _regionUrl ?? url, hintUrl: _gravixGivenUrl, media: gravixJoinMedia)
+        : const <String>[];
     try {
       try {
         await engine.connect(
@@ -1952,11 +2091,45 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     } catch (e) {
       logger.warning('could not connect to $url $e');
       final dialFailed =
-          e is WebSocketException || (e is ConnectException && e.reason != ConnectionErrorReason.NotAllowed);
-      // GRAVIX (0.12.5): the SDK's pick failed to connect, or answered 401 (the token is for
-      // another fleet's keys): the url the raw connect was given, once
+          e is WebSocketException ||
+          (e is ConnectException && e.reason != ConnectionErrorReason.NotAllowed) ||
+          // round 3 (R5): a bounded dial that ran its bound (GravixDialTimeoutException) is a
+          // ladder failure too; up to round 2 it ended the join with no second region
+          (autoLadder && gravixFailClass(e) == GravixFailClass.timeout);
+      // GRAVIX (0.15.0, GravixAutoRegion.autoFailover): a fleet join whose dial failed for a
+      // reason another region may not share (a drained node's 500 / 503, the socket closed,
+      // DNS, a timeout) walks the auto-region ladder: the directory's / the time-zone
+      // ranked built-in regions, the given url last, at most GravixAutoRegion.maxRungs
+      // dials in all. Up to 0.14.0 it dialled the given url once, or asked the region that
+      // just failed for its `/settings/regions` -- a drained node's list, or nothing.
+      if (dialFailed && autoLadder) {
+        if (left()) {
+          GravixRegionLog.step('rawConnect', 'no fallback dial cause=left-during-the-pick-dial');
+          rethrow;
+        }
+        await _gravixAutoFailover(
+          _regionUrl ?? url,
+          e,
+          token,
+          connectOptions,
+          roomOptions,
+          fastConnectOptions,
+          planned: planned,
+          policy: policy,
+          hintUrl: _gravixGivenUrl,
+          left: left,
+        );
+        return;
+      }
+      // GRAVIX (0.15.0 round 2): a rung of the caller's ladder: the caller goes on (no
+      // region-list fetch from the node that just failed, no second ladder)
+      if (dialFailed && ownLadder && gravixLadderOwnedByCaller) rethrow;
+      // GRAVIX (0.12.5): the SDK's pick failed to connect, or the server refused it (the
+      // token is for another fleet's keys): the url the raw connect was given, once.
+      // Round 2: any NotAllowed (401 / 403 / room-not-found), as the JS core; round 1: 401.
       final given = _gravixGivenUrl;
-      final unauthorized = e is ConnectException && e.statusCode == 401;
+      final unauthorized =
+          e is ConnectException && (GravixAutoRegion.failoverOn ? gravixIsAuthRefusal(e) : e.statusCode == 401);
       if (given != null && (dialFailed || unauthorized)) {
         // (the given url stays armed for the join's next attempt: each attempt dials the
         // pick, then the given url once)
@@ -2023,6 +2196,102 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         }
       } else {
         rethrow;
+      }
+    }
+  }
+
+  /// GRAVIX (0.15.0): the rest of the auto-region ladder [planned] after [failedUrl] failed
+  /// with [error] (see [gravixAutoRegionLadder]). Returns when a rung joined; throws the last
+  /// error when none did, at once for a refusal of the token or a leave.
+  ///
+  /// The rules are [policy]'s (GravixRungPolicy, shared with the service's and the restart
+  /// ladders; SPEC section 8): at most [GravixAutoRegion.maxRungs] dials with the first, a new
+  /// one only inside the budget except one right after a timeout (R5), each with the platform's
+  /// own dial bounds until a rung timed out and 5 s after (R5), one more rung only after a 4xx
+  /// that is not a refusal (R4); a draining node's 503 retry hint first
+  /// ([gravixApplyRetryHint]); the 60 s memory at once on a 5xx, for no answer only once a later
+  /// rung joined (R3).
+  Future<void> _gravixAutoFailover(
+    String failedUrl,
+    Object error,
+    String token,
+    ConnectOptions connectOptions,
+    RoomOptions roomOptions,
+    FastConnectOptions? fastConnectOptions, {
+    required List<String> planned,
+    required GravixRungPolicy policy,
+    required String? hintUrl,
+    required bool Function() left,
+  }) async {
+    final known = [...gravixRegionHints, ...gravixLastRegionDirectory(), ...kGravixRegionSnapshot];
+    String? regionOf(String u) => gravixRegionOfUrl(u, known: known);
+    String name(String u) => regionOf(u) ?? Uri.tryParse(u)?.host ?? '?';
+    final tried = <String>[failedUrl];
+    final failedN = gravixNormalizeRegionUrl(failedUrl);
+    final failedRegion = regionOf(failedUrl);
+    // (not skip(1): the pick may have been reordered by the memory; the failed url is out)
+    final queue = [
+      for (final u in planned)
+        if (gravixNormalizeRegionUrl(u) != failedN && (failedRegion == null || regionOf(u) != failedRegion)) u,
+    ];
+    var current = failedUrl;
+    var last = error;
+    void note(String u, Object e) {
+      if (policy.failed(u, e) == GravixFailClass.server) {
+        gravixNoteRegionRefused(u, region: regionOf(u), cause: gravixFailoverCause(e));
+      }
+    }
+
+    note(current, last);
+    while (true) {
+      if (left()) throw last;
+      final hint = last is ConnectException ? last.gravixRetryHint : null;
+      if (hint != null) {
+        final hinted = gravixApplyRetryHint(queue, hint, known: known, tried: tried, media: gravixJoinMedia);
+        GravixRegionLog.step(
+          'retryHint',
+          'from=${name(current)} -> ${hinted.used ?? 'ignored(${hint.region ?? Uri.tryParse(hint.url ?? '')?.host ?? '?'})'}',
+        );
+        queue
+          ..clear()
+          ..addAll(hinted.queue);
+      }
+      final stop = policy.mayStart() ?? (queue.isEmpty ? 'ladder-empty' : null);
+      final next = stop == null ? queue.removeAt(0) : null;
+      GravixRegionLog.step(
+        'failover',
+        'from=${name(current)} cause=${gravixFailoverCause(last)} -> ${next != null ? name(next) : 'none($stop)'}',
+      );
+      if (next == null) throw last;
+      if (engine.gravixDeferJoinFailure) await _gravixCleanUpFailedJoinAttempt();
+      if (left()) throw last;
+      await _gravixRenewJoinMicForFallback();
+      if (left()) throw last;
+      tried.add(next);
+      policy.started();
+      engine.gravixJoinDialTimeout = policy.nextBound;
+      try {
+        await engine.connect(
+          next,
+          token,
+          connectOptions: connectOptions,
+          roomOptions: roomOptions,
+          fastConnectOptions: fastConnectOptions,
+          regionUrlProvider: _regionUrlProvider,
+        );
+        // a later rung joined: the regions that failed with no answer were the regions'
+        policy.joined(next, regionOf);
+        return;
+      } catch (e) {
+        logger.warning('could not connect to $next $e');
+        last = e;
+        current = next;
+        final dialFailed =
+            e is WebSocketException ||
+            gravixFailClass(e) == GravixFailClass.timeout ||
+            (e is ConnectException && !gravixIsAuthRefusal(e));
+        if (!dialFailed) rethrow;
+        note(next, e);
       }
     }
   }
@@ -3207,6 +3476,7 @@ extension RoomPrivateMethods on Room {
     if (mediaMove != null) _gravixEndMediaMove(mediaMove);
     _gravixMediaMove = null;
     _gravixStopLatencyWatch(); // GRAVIX (0.9.0)
+    _gravixStopReceiveWatch(); // GRAVIX (0.15.0)
     _gravixEndLatencyMove(landed: false);
     _gravixRestartEnded(false);
 
@@ -3864,4 +4134,48 @@ class _GravixMediaMove {
 
   /// The republish after it ended too. The call the refusal took a publish from waits on this.
   final finished = Completer<bool>();
+}
+
+/// GRAVIX (0.15.0): a remote video publication as the receive watcher reads it.
+class _GravixWatchedPub implements GravixWatchedVideo {
+  _GravixWatchedPub(this.pub, this._stats);
+  final RemoteTrackPublication pub;
+  final Map<String, (Object, GravixVideoSample)> _stats;
+
+  @override
+  String get trackSid => pub.sid;
+  @override
+  bool get screenShare => pub.source == TrackSource.screenShareVideo;
+  @override
+  bool get desired => pub.gravixDesired;
+  @override
+  bool get muted => pub.muted;
+  @override
+  bool get enabled => pub.enabled;
+  @override
+  bool get notAllowed => !pub.subscriptionAllowed;
+  @override
+  Object? get track => pub.track;
+  @override
+  bool get serverPaused => pub.gravixServerPaused;
+  // GRAVIX (0.15.0 round 6, R13): a VideoTrackRenderer registered on the track
+  @override
+  bool get rendered {
+    final t = pub.track;
+    return t is RemoteVideoTrack && t.viewRegistrations.isNotEmpty;
+  }
+
+  @override
+  GravixVideoSample? get stats {
+    final t = pub.track;
+    final kept = _stats[pub.sid];
+    final reading = kept != null && identical(kept.$1, t) ? kept.$2 : null;
+    // round 6 (R13): a poll that found no inbound-rtp entry, newer than the last reading
+    return gravixWatchSample(kept: reading, poll: t is RemoteVideoTrack ? t.gravixInboundPoll : null);
+  }
+
+  @override
+  void Function()? requestKeyframe(Duration gap) => pub.gravixRequestKeyframe(gap);
+  @override
+  void Function()? resubscribe(Duration gap) => pub.gravixResubscribe(gap);
 }

@@ -827,6 +827,10 @@ public class GravixClientPlugin: NSObject, FlutterPlugin {
         let args = (call.arguments as? [String: Any?]) ?? [:]
 
         switch call.method {
+        case "timeZoneId":
+            // 0.15.0: the IANA time-zone name for the SDK's region pick on a cold start
+            // (Dart's DateTime only gives an offset and an abbreviation such as "+06").
+            result(TimeZone.current.identifier)
         case "configureNativeAudio":
             handleConfigureNativeAudio(args: args, result: result)
         case "setAppleAudioSessionAutomaticManagementEnabled":

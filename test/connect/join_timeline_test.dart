@@ -410,6 +410,14 @@ void main() {
       final pubspec = File('pubspec.yaml').readAsStringSync();
       expect(pubspec, contains('\nversion: $kGravixSdkVersion\n'));
     });
+
+    // phones2 (2026-12-09): the 0.15.0 build's join timeline said "sdkVersion":"0.14.0", because
+    // the CHANGELOG had moved on to 0.15.0 while pubspec and the constant had not.
+    test('kGravixSdkVersion is the newest CHANGELOG release (released or not)', () {
+      final changelog = File('CHANGELOG.md').readAsLinesSync();
+      final top = changelog.firstWhere((l) => l.startsWith('## '));
+      expect(top, startsWith('## $kGravixSdkVersion '));
+    });
   });
 
   group('GravixRoomService wiring', () {

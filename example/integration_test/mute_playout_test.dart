@@ -49,6 +49,7 @@ void main() {
     // the run script grants RECORD_AUDIO right after install; give it a moment
     await Future<void>.delayed(const Duration(seconds: 4));
     final svc = GravixRoomService();
+    // ignore: deprecated_member_use (test-fleet tooling: a test fleet url is dialled as given)
     final ok = await svc.connect(url: _url, token: _token, publishMic: true, publishInBackground: true);
     expect(ok, isTrue, reason: 'join failed');
     final room = svc.room!;

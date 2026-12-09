@@ -19,6 +19,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gravix_rtc/src/backend/gravix_token_provider.dart';
+import 'package:gravix_rtc/src/connect/gravix_auto_region.dart';
 import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_cache.dart';
 import 'package:gravix_rtc/src/connect/gravix_early_signal.dart';
@@ -229,7 +230,14 @@ void main() {
     });
 
     test('no leave: the same failure still falls back (the check is the leave, not the error)', () async {
-      expect(await raw(fleetUrl, script: [WebSocketException('refused')]), [dac.url, fleetUrl], reason: log());
+      // 0.15.0: the directory's next region (the app's fleet url is the last rung)
+      expect(await raw(fleetUrl, script: [WebSocketException('refused')]), [dac.url, sgp.url], reason: log());
+      // rollback: the given url, as 0.14.0
+      gravixForgetRefusedRegions();
+      GravixAutoRegion.enabled = false;
+      final before = await raw(fleetUrl, script: [WebSocketException('refused')]);
+      GravixAutoRegion.restoreDefaults();
+      expect(before, [dac.url, fleetUrl], reason: log());
     });
   });
 
@@ -242,7 +250,8 @@ void main() {
       ]);
       final room = Room(engine: engine);
       await room.connect(fleetUrl, 'opaque', connectOptions: const ConnectOptions(joinRetries: 2));
-      expect(engine.dialled, [dac.url, fleetUrl, dac.url, fleetUrl], reason: log());
+      // 0.15.0: the fallback is the auto-region ladder's next region (sgp1), armed again too
+      expect(engine.dialled, [dac.url, sgp.url, dac.url, sgp.url], reason: log());
       await room.dispose();
     });
   });
@@ -898,7 +907,11 @@ void main() {
         final connected = <String>[];
         final svc = service(connected, fail: {sgp.url: StateError('refused')});
         expect(await svc.connect(url: fleetUrl, token: 'opaque', media: GravixRoomMedia.video), isTrue);
-        expect(connected, [sgp.url, fleetUrl], reason: log());
+        // 0.15.0: the next region of the directory, not the app's fleet url (the hint is
+        // the last rung; GravixAutoRegion.enabled = false: the url, as below)
+        expect(connected, [sgp.url, dac.url], reason: log());
+        // (sgp1 just refused: the refused-region memory would start the next connect past it)
+        gravixForgetRefusedRegions();
         expect(log(), contains('join -> sgp1 source=anchor'));
         expect(svc.regionReport.value?.reason, GravixRegionChoiceReason.connectLadder);
         final ok = <String>[];
@@ -1218,9 +1231,18 @@ void main() {
       expect(r.chosenRegion, 'dac1');
       final connected = <String>[];
       final l = await reportOf(fleetUrl, fail: {dac.url: StateError('refused')}, connected: connected);
-      expect(connected, [dac.url, fleetUrl]);
+      // 0.15.0: the directory's next region, not the app's fleet url (the last rung)
+      expect(connected, [dac.url, sgp.url]);
       expect(l!.reason.wireName, 'connect-ladder');
-      expect(l.chosenUrl, fleetUrl);
+      expect(l.chosenUrl, sgp.url);
+      // rollback (GravixAutoRegion.enabled = false): the app's url, as 0.14.0
+      gravixForgetRefusedRegions();
+      GravixAutoRegion.enabled = false;
+      final before = <String>[];
+      final o = await reportOf(fleetUrl, fail: {dac.url: StateError('refused')}, connected: before);
+      GravixAutoRegion.restoreDefaults();
+      expect(before, [dac.url, fleetUrl]);
+      expect(o!.chosenUrl, fleetUrl);
       gate.complete();
     });
 

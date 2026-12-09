@@ -70,7 +70,14 @@ import 'gravix_room_refused.dart';
 /// What a join dials.
 @immutable
 class GravixJoinTarget {
-  const GravixJoinTarget({required this.url, required this.token, this.homeRegion});
+  /// 0.15.0 round 3 (SPEC section 8 R11): [url] is optional. Leave it out (empty): the join is
+  /// URL-free and the SDK picks the region (`Room.connect('', token)`). A Gravix fleet url is
+  /// only a hint; any other url is dialled as given.
+  const GravixJoinTarget({
+    @Deprecated('Leave the url out: GravixJoinTarget(token: ...). The SDK picks the region.') this.url = '',
+    required this.token,
+    this.homeRegion,
+  });
   final String url;
   final String token;
 
@@ -715,6 +722,9 @@ class GravixPrejoin {
       room = _room = _createRoom();
       room.gravixHomeRegion = t.homeRegion;
       room.gravixUrlChosen = true; // 0.12.5: the target's url is the join's pick
+      // (0.15.0 round 3, REVIEW H2: NOT gravixLadderOwnedByCaller. A prejoin has no region ladder
+      // of its own, so the Room's failover ladder stays on for a fleet target: round 2 turned it
+      // off with gravixUrlChosen, and a drained node's 500 / 503 ended the fast join)
     } catch (e) {
       _error = e;
       mark(GravixJoinEventKind.connectFailed, e.runtimeType.toString(), 'createRoom threw ${e.runtimeType}');

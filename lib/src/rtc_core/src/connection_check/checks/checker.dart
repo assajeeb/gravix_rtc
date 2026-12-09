@@ -217,6 +217,7 @@ abstract class Checker extends Disposable with EventsEmittable<CheckerEvent> {
       return room;
     }
     room.gravixUrlChosen = true; // GRAVIX (0.12.5): a check tests the url it is given
+    room.gravixLadderOwnedByCaller = true; // GRAVIX (0.15.0 round 3): and no other region
     await room.connect(url ?? this.url, token, connectOptions: connectOptions);
     return room;
   }

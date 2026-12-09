@@ -85,6 +85,7 @@ void main() {
         options: const GravixMusicOptions(monitor: false, continueWhileMicReleased: _musicReleased),
       ),
     );
+    // ignore: deprecated_member_use (test-fleet tooling: a test fleet url is dialled as given)
     final ok = await svc.connect(url: _url, token: _token, publishMic: true, media: GravixRoomMedia.audio);
     expect(ok, isTrue, reason: 'join failed');
     final room = svc.room!;

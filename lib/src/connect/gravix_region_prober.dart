@@ -12,10 +12,12 @@ import '../rtc_core/src/support/region_url_provider.dart' show toHttpUrl;
 // package declaration silently shadows dart:async's. Importing it whole made
 // `on TimeoutException` in _race stop matching, with no analyzer warning.
 import '../rtc_core/src/exceptions.dart' show ConnectException, ConnectionErrorReason, RetiredServerException;
+import 'gravix_auto_region.dart';
 import 'gravix_connection_report.dart';
 import 'gravix_region_probe_client.dart' show GravixRegionProbeClient;
 import 'gravix_init_measure.dart' show gravixRegionMeasurement;
-import 'gravix_region_media.dart' show GravixRegionLog, gravixLastRegionDirectory, gravixLastRegionShortlist;
+import 'gravix_region_media.dart'
+    show GravixRegionLog, GravixRoomMedia, gravixLastRegionDirectory, gravixLastRegionShortlist;
 import 'gravix_region_report.dart';
 import 'gravix_region_selection.dart' show GravixRegionHomeGuard;
 import '../gravix_log.dart';
@@ -461,39 +463,113 @@ List<String> gravixRegionFallbackLadder({
 bool gravixIsUnauthorized(Object error) =>
     error is ConnectException && error.reason == ConnectionErrorReason.NotAllowed && error.statusCode == 401;
 
-bool gravixIsRegionRetryable(Object error) =>
-    !(error is ConnectException && error.reason == ConnectionErrorReason.NotAllowed);
+///
+/// 0.15.0: a refusal is a 4xx only ([gravixIsAuthRefusal]); a 5xx (a drained node answers
+/// a new room with 500) moves on to the next region.
+bool gravixIsRegionRetryable(Object error) => !gravixIsAuthRefusal(error);
 
 /// Calls [attempt] with each of [urls] in turn and returns the url that
 /// succeeded. Rethrows the LAST error once every url has been tried, and
 /// rethrows immediately an error for which [isRetryable] is false.
 ///
 /// [appUrl] (0.12.5): the url the app / its token server gave, when the SDK dials its own
-/// pick first. A rung other than it answering 401 (the token is not for that server: the
-/// app's url may be another fleet with its own keys) is followed ONCE by [appUrl], whose
-/// result stands. Any other refusal still ends the ladder at once.
+/// pick first. A rung other than it refused by the server (NotAllowed: the token is not for
+/// that server; the app's url may be another fleet with its own keys) is followed ONCE by
+/// [appUrl], whose result stands. Any other refusal still ends the ladder at once. Round 2:
+/// any NotAllowed (401 / 403 / room-not-found), as the JS core (Room.ts given-url retry);
+/// round 1 took a 401 only.
+///
+/// 0.15.0 ([GravixAutoRegion.failoverOn]): logged `failover from=<r> cause=<c> -> <r2>`.
+/// Round 3 (SPEC section 8; the rules are [GravixRungPolicy]'s, shared with the raw Room's and
+/// the restart ladders):
+///  - at most [GravixAutoRegion.maxRungs] dials; a new rung starts only inside [budget], except
+///    exactly one rung right after a rung that timed out (R5);
+///  - each rung's dial keeps the platform's slow-network bounds (told to [onRung] as `bound:
+///    null`) until a rung timed out; later rungs get [GravixAutoRegion.afterTimeoutRung] (R5).
+///    Round 2 gave rung 1 7.5 s with the hedge off and undid the 2026-10-11 slow-network fix;
+///  - a 4xx other than a refusal allows one more rung only, and is never remembered (R4);
+///  - a draining node's retry hint ([ConnectException.gravixRetryHint]) goes first in the
+///    rest of the ladder ([gravixApplyRetryHint]; [known] names regions, [media] is the
+///    join's);
+///  - the 60 s memory: a rung that failed with a 5xx is noted at once; one with no answer or a
+///    timeout only when a later rung joins (R3).
+/// [onRung] also says whether this is the last rung ([last]: the service lets only the last
+/// one retry its join). [dialTimeout] is kept for the call sites (unused since round 3).
 Future<String> gravixConnectWithLadder({
   required List<String> urls,
   required Future<void> Function(String url) attempt,
   bool Function(Object error) isRetryable = gravixIsRegionRetryable,
   String? appUrl,
+  String? Function(String url)? regionOf,
+  Duration? budget,
+  Duration? dialTimeout,
+  List<GravixRegionUrl> Function()? known,
+  GravixRoomMedia? media,
+  void Function({required bool last, Duration? bound})? onRung,
 }) async {
   assert(urls.isNotEmpty, 'there is always at least the pinned url');
-  for (var i = 0; i < urls.length; i++) {
+  final auto = GravixAutoRegion.failoverOn;
+  final policy = GravixRungPolicy(budget: budget, timed: budget != null);
+  String name(String u) => regionOf?.call(u) ?? Uri.tryParse(u)?.host ?? '?';
+  final queue = [...urls];
+  final tried = <String>[];
+  final max = GravixAutoRegion.maxRungs < 1 ? 1 : GravixAutoRegion.maxRungs;
+  while (queue.isNotEmpty) {
+    final url = queue.removeAt(0);
+    tried.add(url);
+    policy.started();
+    // the rungs this one shares the connect with (itself included): the last one may retry
+    final rungsLeft = auto
+        ? 1 + (queue.length < max - tried.length ? queue.length : max - tried.length)
+        : 1 + queue.length;
+    onRung?.call(last: rungsLeft <= 1, bound: auto ? policy.nextBound : null);
     try {
-      await attempt(urls[i]);
-      return urls[i];
+      await attempt(url);
+      if (auto) policy.joined(url, (u) => regionOf?.call(u));
+      return url;
     } catch (e) {
-      if (appUrl != null && urls[i] != appUrl && gravixIsUnauthorized(e)) {
+      final retryable = isRetryable(e);
+      if (retryable && auto) {
+        if (policy.failed(url, e) == GravixFailClass.server) {
+          gravixNoteRegionRefused(url, region: regionOf?.call(url), cause: gravixFailoverCause(e));
+        }
+      }
+      if (appUrl != null && url != appUrl && (auto ? gravixIsAuthRefusal(e) : gravixIsUnauthorized(e))) {
         GravixRegionLog.step(
           'ladder',
-          'pick=${Uri.tryParse(urls[i])?.host ?? '?'} refused cause=unauthorized(401) -> the app url ${Uri.tryParse(appUrl)?.host ?? '?'} once',
+          'pick=${Uri.tryParse(url)?.host ?? '?'} refused cause=not-allowed(${e is ConnectException ? e.statusCode : '-'})'
+              ' -> the app url ${Uri.tryParse(appUrl)?.host ?? '?'} once',
         );
+        onRung?.call(last: true, bound: null);
         await attempt(appUrl);
         return appUrl;
       }
-      if (i == urls.length - 1 || !isRetryable(e)) rethrow;
-      gravixDebugPrint('🌍 region ${urls[i]} refused the connection ($e); trying ${urls[i + 1]}');
+      if (!retryable) rethrow;
+      if (!auto) {
+        if (queue.isEmpty) rethrow;
+        gravixDebugPrint('🌍 region $url refused the connection ($e); trying ${queue.first}');
+        continue;
+      }
+      final hint = e is ConnectException ? e.gravixRetryHint : null;
+      if (hint != null) {
+        final names = known?.call() ?? const <GravixRegionUrl>[];
+        final hinted = gravixApplyRetryHint(queue, hint, known: names, tried: tried, media: media);
+        GravixRegionLog.step(
+          'retryHint',
+          'from=${name(url)} -> ${hinted.used ?? 'ignored(${hint.region ?? Uri.tryParse(hint.url ?? '')?.host ?? '?'})'}',
+        );
+        queue
+          ..clear()
+          ..addAll(hinted.queue);
+      }
+      final stop = policy.mayStart() ?? (queue.isEmpty ? 'ladder-empty' : null);
+      final next = stop == null ? queue.first : null;
+      GravixRegionLog.step(
+        'failover',
+        'from=${name(url)} cause=${gravixFailoverCause(e)} -> ${next != null ? name(next) : 'none($stop)'}',
+      );
+      if (next == null) rethrow;
+      gravixDebugPrint('🌍 region $url refused the connection ($e); trying $next');
     }
   }
   throw StateError('unreachable: the loop returns or rethrows');

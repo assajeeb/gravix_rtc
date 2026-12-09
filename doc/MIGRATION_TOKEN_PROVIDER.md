@@ -24,14 +24,14 @@ after:   app ──(your session, room)──▶ YOUR backend ──(api_key, ap
 
 ## The three ways to give the SDK a token
 
-All three produce the same `GravixJoinCredentials` (token, url, `regionEntries`)
-and are used the same way.
+All three produce the same `GravixJoinCredentials` (token, and optionally url and
+`regionEntries`) and are used the same way. Since 0.15.0 no url is needed: the SDK
+picks the region (README, Regions).
 
 ```dart
 // (a) You already have a token.
 final provider = GravixTokenProvider.literal(
   token: token,
-  url: url,
   regionEntries: gravixRegionEntriesFrom(response), // optional
 );
 
@@ -125,7 +125,9 @@ Response — the gateway's `/v1/token` response, **returned unchanged**:
 
 Do not rebuild this object field by field on your server. `region_urls` and each
 entry's `probe_url` are what let the client join the nearest region; a backend
-that returns only `{token, url}` silently pins every user to one region.
+that returns only `{token, url}` pinned every user to one region up to 0.14.0. Since
+0.15.0 `{token}` alone is enough: the SDK picks and fails over by itself, and a
+Gravix `url` is only a hint.
 
 Also accepted: a Parse Cloud Function envelope `{"result": { …the above… }}`
 (unwrapped for you), and the upstream token-source shape
@@ -237,7 +239,8 @@ rotating changes nothing for an attacker who already has it.
 
 ## What else to know
 
-- `GravixRoomService.connect(url:, token:, …)` — the raw path is untouched.
+- `GravixRoomService.connect(url:, token:, …)` — still works; since 0.15.0 the
+  `url` is optional (`connect(token: …)`), and a Gravix url is only a hint.
 - Promoting a listener to publisher has no provider equivalent on purpose: promoting a participant
   is a server-side decision and should be a call to **your** backend, which
   then calls the gateway's upgrade endpoint.

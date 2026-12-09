@@ -32,6 +32,10 @@
 // "Should be flowing" (eligible) is decided by the caller: subscribed, enabled,
 // unmuted, not paused by the server (an unreported state counts as flowing), the
 // publisher still publishing it.
+//
+// 0.15.0: a lone stuck video beside flowing audio (neither R1 nor S4) is the remote video
+// receive watcher's (gravix_receive_watch.dart, aligned with the JS core): this watch keeps
+// R1 / S4 only, so no two recoveries act on one track.
 import '../gravix_recovery_options.dart';
 
 enum GravixStallAction { none, resume, rejoin }

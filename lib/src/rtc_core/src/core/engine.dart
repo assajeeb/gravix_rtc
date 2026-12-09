@@ -51,6 +51,13 @@ import '../types/other.dart';
 import '../utils/data_packet_buffer.dart';
 import '../utils/ttl_map.dart';
 import '../../../connect/gravix_answer_order.dart'; // GRAVIX: subscriber answer ordering (fastAnswer)
+import '../../../connect/gravix_auto_region.dart'; // GRAVIX (0.15.0): drain move, restart ladder
+import '../../../connect/gravix_fleet_restart.dart'; // GRAVIX (0.15.0 round 2): restart ladder
+import '../../../connect/gravix_region_failover.dart' show gravixNormalizeRegionUrl, gravixRegionOfUrl;
+import '../../../connect/gravix_region_media.dart'
+    show GravixRegionLog, GravixRoomMedia, gravixLastRegionDirectory, gravixRegionAllowsMedia, gravixUrlAllowsMedia;
+import '../../../connect/gravix_region_report.dart' show GravixRegionUrl;
+import '../../../connect/gravix_region_snapshot.dart' show kGravixRegionSnapshot;
 import '../../../connect/gravix_viewer_fast_start.dart'; // GRAVIX: viewer fast start (passive subscriber DTLS)
 import 'add_track_rejection.dart';
 import 'reconnect_policy.dart';
@@ -226,7 +233,90 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   /// GRAVIX (2026-10-21): the url the next full restart dials, once ([gravixRestartTo]).
   String? _gravixRestartUrl;
 
+  /// GRAVIX (0.15.0 round 3, R2): [_gravixRestartUrl] is the first rung of a drain move's walk
+  /// (GravixFleetRestartLadder.startDrain): a failure there walks on, it is not retried.
+  bool _gravixDrainRestart = false;
+
+  /// GRAVIX (0.15.0): the session's media, for the drain move's region choice (an
+  /// audio-only region is no target for a video session). Set by Room.connect; null = video.
+  @internal
+  GravixRoomMedia? gravixSessionMedia;
+
+  /// GRAVIX (0.15.0): the region entries the session knows (the token's / the measurement's,
+  /// set by Room): they name regions and carry their media rules for the drain move and the
+  /// restart ladder (with the last directory and the built-in list).
+  @internal
+  List<GravixRegionUrl> Function()? gravixRegionNames;
+
+  List<GravixRegionUrl> _gravixKnownRegions() => [
+    ...?gravixRegionNames?.call(),
+    ...gravixLastRegionDirectory(),
+    ...kGravixRegionSnapshot,
+  ];
+
+  /// GRAVIX (0.15.0, drain move; core Room.gravixPickLeaveRegion): the region a
+  /// `LeaveRequest{RECONNECT, regions}` names to go to: the first fleet url that is not this
+  /// session's region, not refused in the last 60 s and takes the session's media. Null: the
+  /// reconnect dials as before. Only a fleet session moves (an app's own server never names a
+  /// Gravix region it should go to), and only while [GravixAutoRegion.drainMove] is on. Why:
+  /// the server's drain sends RECONNECT (reason MIGRATION) with the regions; without this the
+  /// full reconnect dialled [url] again, the draining node itself (server-RESULTS.md
+  /// 2026-12-09, task 2). Round 2: the media rule is the SDK's OWN entry for that region (a
+  /// leave names region + url only, and may spell the url otherwise: round 1 sent a video
+  /// session to audio-only doh1 named by its public host, the core's bug too).
+  @visibleForTesting
+  String? gravixDrainMoveTarget(lk_rtc.RegionSettings regions) {
+    final current = url;
+    if (!GravixAutoRegion.failoverOn || !GravixAutoRegion.drainMove) return null;
+    if (current == null || !gravixIsAutoRegionHint(current)) return null;
+    final known = _gravixKnownRegions();
+    final here = gravixRegionOfUrl(current, known: known);
+    final media = gravixSessionMedia ?? GravixRoomMedia.video;
+    for (final r in regions.regions) {
+      final u = r.url.trim();
+      if (u.isEmpty || !gravixIsAutoRegionHint(u)) continue;
+      if (gravixNormalizeRegionUrl(u) == gravixNormalizeRegionUrl(current)) continue;
+      final region = r.region.isNotEmpty ? r.region : gravixRegionOfUrl(u, known: known);
+      if (here != null && region == here) continue;
+      if (gravixRegionRecentlyRefused(u, region: region)) continue;
+      if (region != null) {
+        final entry = known.where((e) => e.region == region).firstOrNull ?? GravixRegionUrl(region: region, url: u);
+        if (!gravixRegionAllowsMedia(entry, media)) continue;
+      } else if (!gravixUrlAllowsMedia(u, media, known: known)) {
+        continue;
+      }
+      return u;
+    }
+    return null;
+  }
+
   RegionUrlProvider? _regionUrlProvider;
+
+  /// GRAVIX (0.15.0 round 2): the dial bound the region ladder gives the next fresh join's dial,
+  /// once. Round 3 (R5): set only after a rung of the connect timed out
+  /// (GravixAutoRegion.afterTimeoutRung, GravixRungPolicy.nextBound). Null: the app's own bounds
+  /// (the hedged dial up to signalDialCap included). The dial and the /rtc/validate request
+  /// after a refused socket share it (SignalClient.gravixNextDialIsRung).
+  @internal
+  Duration? gravixJoinDialTimeout;
+
+  /// Takes [gravixJoinDialTimeout] (tests read what a dial was given).
+  @internal
+  Duration? gravixTakeJoinDialTimeout() {
+    final d = gravixJoinDialTimeout;
+    gravixJoinDialTimeout = null;
+    return d;
+  }
+
+  /// GRAVIX (0.15.0 round 2): the region ladder of a failed full reconnect of a fleet session
+  /// (gravix_fleet_restart.dart; set by Room). Consulted instead of the upstream
+  /// [RegionUrlProvider] (which asks the node that just failed for its region list) when the
+  /// session is on the Gravix fleet and no [restartRegionStrategy] is installed.
+  @internal
+  GravixFleetRestartLadder? gravixFleetRestart;
+
+  /// GRAVIX (0.15.0 round 2): the next [restartConnection] is a rung the ladder handed out.
+  bool _gravixLadderRung = false;
 
   /// GRAVIX: where a FULL reconnect goes (`regionReprobeOnRestart`). Consulted
   /// before the upstream [RegionUrlProvider], which the Gravix server cannot
@@ -483,13 +573,20 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     //reset state
     _isClosed = false;
-    if (!_inRestart) _gravixRestartUrl = null; // a fresh connect: no move pending
+    if (!_inRestart) {
+      _gravixRestartUrl = null; // a fresh connect: no move pending
+      _gravixDrainRestart = false;
+      gravixFleetRestart?.reset(); // GRAVIX (0.15.0 round 2): nor a restart ladder walk
+    }
 
     // GRAVIX(0.4.13): a fresh join waits longer for its peer connection than a
     // resume or a full reconnect does (Timeouts.mediaConnect; see there).
     final freshJoin = !_inRestart && !_isReconnecting && !_attemptingReconnect;
 
-    signalClient.gravixNextDialTimeout = _gravixNextDialTimeout;
+    // GRAVIX (0.15.0 round 2): a ladder rung's bound (a fresh join only; a restart sets its own)
+    final rung = _inRestart ? null : gravixTakeJoinDialTimeout();
+    signalClient.gravixNextDialTimeout = _gravixNextDialTimeout ?? rung;
+    signalClient.gravixNextDialIsRung = _gravixNextDialTimeout == null && rung != null;
     _gravixNextDialTimeout = null;
     signalClient.gravixNextConnectWithin = _gravixNextConnectWithin;
     _gravixNextConnectWithin = null;
@@ -507,10 +604,17 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       Future<T> unlessSignalLost<T>(Future<T> wait, String what) =>
           _inRestart ? _gravixUnlessSignalLost(wait, what) : wait;
 
+      // GRAVIX (0.15.0 round 3, R5): a ladder rung bounded to 5 s (after a rung timed out) waits
+      // for its join response only for what is left of those 5 s (at least 1 s), so the whole
+      // rung -- not only its dial -- is bounded; otherwise the 10 s join response wait came on top
+      final rungLeft = rung == null ? null : rung - connectStopwatch.elapsed;
+      final joinWait = rungLeft == null
+          ? this.connectOptions.timeouts.connection
+          : (rungLeft < const Duration(seconds: 1) ? const Duration(seconds: 1) : rungLeft);
       // wait for join response
       await unlessSignalLost(
         events.waitFor<EngineJoinResponseEvent>(
-          duration: this.connectOptions.timeouts.connection,
+          duration: joinWait,
           onTimeout: () => throw ConnectException(
             'Timed out waiting for SignalJoinResponseEvent',
             reason: ConnectionErrorReason.Timeout,
@@ -904,6 +1008,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   /// GRAVIX (2026-10-14, review F10): no stats reading while the app is in the
   /// background (no observer of our own: the binding's current state).
+  /// GRAVIX (0.15.0): the same reading for the Room's remote video receive watcher.
+  @internal
+  static bool gravixAppInBackground() => _gravixAppInBackground();
+
   static bool _gravixAppInBackground() {
     try {
       final s = WidgetsBinding.instance.lifecycleState;
@@ -974,6 +1082,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   Future<void> cleanUp() async {
     logger.fine('[$objectId] cleanUp()');
     _gravixRestartUrl = null;
+    _gravixDrainRestart = false;
     _gravixIceWatchOff = true;
     _gravixIceWatch.stop();
     _gravixStopPublisherWatch();
@@ -2718,6 +2827,11 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     // step (a url handed in) drops it
     final gravixMoveTo = _gravixRestartUrl;
     _gravixRestartUrl = null;
+    // GRAVIX (0.15.0 round 2): handed out by the restart ladder (not a move, not a retry)
+    final gravixLadderRung = _gravixLadderRung || (_gravixDrainRestart && gravixMoveTo != null);
+    _gravixLadderRung = false;
+    _gravixDrainRestart = false;
+    final gravixIsMove = gravixMoveTo != null && !gravixLadderRung;
     if (regionUrl == null && gravixMoveTo != null) {
       logger.info('full reconnect: move to $gravixMoveTo (media or latency move)');
       regionUrl = gravixMoveTo;
@@ -2733,6 +2847,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       _gravixAttemptStartedAt = DateTime.timestamp(); // a restart outside an attempt
     }
 
+    var gravixRestartJoinFailed = false;
     try {
       _gravixSessionReplaced(); // GRAVIX (0.4.15, F4)
       // GRAVIX (2026-10-14, review F1/F7): the replaced session's watch ends here;
@@ -2805,6 +2920,11 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
             connectOptions: connectOptions,
             fastConnectOptions: fastConnectOptions,
           );
+        } catch (e) {
+          // GRAVIX (0.15.0 round 2): the restart's own join failed (not its peer connection
+          // after the join: that is the network's, not the region's)
+          if (e is! MediaConnectException) gravixRestartJoinFailed = true;
+          rethrow;
         } finally {
           _inRestart = false;
         }
@@ -2822,6 +2942,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       // dispatches, so it is not cleared here.
       if (!_upstreamReconnectFixes) fullReconnectOnNext = false;
       _regionUrlProvider?.resetAttempts();
+      gravixFleetRestart?.joined(url); // GRAVIX (0.15.0 round 2): the walk (if any) landed
       events.emit(const EngineRestartedEvent());
     } catch (error) {
       // Certificate pinning failures skip region failover. The pin set is
@@ -2839,11 +2960,84 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       // for the rest of its life. Not after a refusal (401/403: the token).
       final atSessionUrl = !enteredWithRegion && (regionUrl ?? sessionUrl) == sessionUrl;
       final refused = error is ConnectException && error.reason == ConnectionErrorReason.NotAllowed;
-      if (recovery.retrySameUrlFirst && atSessionUrl && !gravixSameUrlRetry && !refused && sessionUrl != null) {
+      // GRAVIX (0.15.0 round 2, core fleetRestart.ts): a fleet session's failed restart JOIN
+      // walks the region ladder (gravix_fleet_restart.dart): same cap, budget and 60 s memory
+      // as the join, the 503 retry hint first. Not a move (gravixRestartTo / a drain move: it
+      // is retried at its target, as before), not a failure after the join.
+      final failedAt = regionUrl ?? sessionUrl;
+      final fleetLadder = gravixFleetRestart;
+      // GRAVIX (0.15.0 round 3, R2): a drain move's target failed to join: the leave's next
+      // region in server order, then the SDK ladder; never the draining node, at most 3 rungs.
+      // Round 2 retried the failed target (gravixIsMove), so a dead first target held the call.
+      if (fleetLadder != null &&
+          fleetLadder.draining &&
+          gravixRestartJoinFailed &&
+          failedAt != null &&
+          GravixAutoRegion.failoverOn &&
+          GravixAutoRegion.drainMove) {
+        switch (fleetLadder.next(failedAt, error)) {
+          case GravixRestartNext(url: final next):
+            _gravixLadderRung = true;
+            await restartConnection(regionUrl: next);
+            return;
+          case GravixRestartStop(:final home):
+            // walked out: the policy's next attempt starts at the first target, not the drain
+            if (home != null) url = home;
+            signalClient.gravixForgetSilentHost();
+            rethrow;
+        }
+      }
+      final walk =
+          fleetLadder != null &&
+          GravixAutoRegion.failoverOn &&
+          GravixAutoRegion.restartLadder &&
+          restartRegionStrategy == null &&
+          !gravixIsMove &&
+          gravixRestartJoinFailed &&
+          failedAt != null &&
+          gravixIsAutoRegionHint(failedAt);
+      // the server answered (a drained node's 503): the region refused, not the path. No
+      // same-url retry and no reachability probe (a draining node IS reachable: round 1 and
+      // 0.14.0 stayed on it). A failure with no answer keeps the field rules below (F6).
+      final serverAnswered = walk && gravixIsRegionEvidence(error);
+      if (recovery.retrySameUrlFirst &&
+          atSessionUrl &&
+          !gravixSameUrlRetry &&
+          !refused &&
+          !serverAnswered &&
+          sessionUrl != null) {
         logger.info('full reconnect at $sessionUrl failed ($error); retrying it once before another region');
         _gravixSameUrlRetryNext = true;
         await restartConnection(regionUrl: sessionUrl);
         return;
+      }
+      if (walk) {
+        switch (fleetLadder.next(failedAt, error)) {
+          case GravixRestartNext(url: final next):
+            final leavingSessionUrl = atSessionUrl || gravixSameUrlRetry;
+            if (leavingSessionUrl &&
+                recovery.failoverNeedsEvidence &&
+                !serverAnswered &&
+                sessionUrl != null &&
+                !await _gravixRegionFailed(sessionUrl, next)) {
+              logger.info(
+                'full reconnect at $sessionUrl failed ($error), but nothing shows the region failed '
+                '(the device network changed, or the server answers): staying on it',
+              );
+              // (round 4: the walk ends; a drain move's region stays excluded until a restart lands)
+              fleetLadder.endWalk();
+              signalClient.gravixForgetSilentHost();
+              rethrow;
+            }
+            _gravixLadderRung = true;
+            await restartConnection(regionUrl: next);
+            return;
+          case GravixRestartStop(:final home):
+            // ran out: the policy's next attempt dials the session's region first
+            if (home != null) url = home;
+            signalClient.gravixForgetSilentHost();
+            rethrow;
+        }
       }
       final nextRegionUrl =
           await restartRegionStrategy?.getNextUrl() ??
@@ -3179,6 +3373,50 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         await handleReconnect(ClientDisconnectReason.leaveReconnect);
       } else if (event.action == lk_rtc.LeaveRequest_Action.RECONNECT || event.canReconnect) {
         fullReconnectOnNext = true;
+        // GRAVIX (0.15.0, drain move): the server's drain names regions: the full restart dials
+        // the first usable one; the node that sent it is remembered as refused for 60 s (by
+        // region) even when no named region is usable: it is draining.
+        // Round 3 (SPEC section 8 R1, REVIEW H3): only RECONNECT + reason MIGRATION + regions
+        // (the server's participant_regionmove.go). Round 2 moved on ANY RECONNECT naming
+        // regions; upstream attaches regions to ordinary RECONNECT leaves, so the day the fork
+        // fills GetRegionSettings every server-initiated full reconnect would have left the
+        // region and marked it bad. Any other RECONNECT keeps the 0.14.0 reconnect (same url).
+        // R2 (REVIEW M2): the targets are the leave's regions in SERVER order, then the SDK
+        // ladder, never the draining region; a failed target walks on (restartConnection).
+        final regions = event.regions;
+        final from = url;
+        final migration =
+            event.action == lk_rtc.LeaveRequest_Action.RECONNECT &&
+            event.reason == lk_models.DisconnectReason.MIGRATION;
+        // round 4 (SPEC R1-2): an EMPTY (or absent) regions list moves too: the draining region is
+        // marked bad for 60 s and the SDK ladder without it is walked (round 3 rejoined the
+        // draining node)
+        if (migration &&
+            from != null &&
+            GravixAutoRegion.failoverOn &&
+            GravixAutoRegion.drainMove &&
+            gravixIsAutoRegionHint(from)) {
+          final known = _gravixKnownRegions();
+          final fromRegion = gravixRegionOfUrl(from, known: known);
+          gravixNoteRegionRefused(from, region: fromRegion, cause: 'leave(migration)');
+          final ladder = gravixFleetRestart;
+          final moveTo = ladder != null
+              ? ladder.startDrain(from, [
+                  for (final r in regions?.regions ?? const <lk_rtc.RegionInfo>[]) (region: r.region, url: r.url),
+                ], sessionMedia: gravixSessionMedia ?? GravixRoomMedia.video)
+              : (regions != null ? gravixDrainMoveTarget(regions) : null);
+          if (moveTo != null) {
+            _gravixRestartUrl = moveTo;
+            // (a rung of the drain walk, not a media / latency move that retries its target)
+            _gravixDrainRestart = ladder != null;
+          }
+          GravixRegionLog.step(
+            'drainMove',
+            'from=${fromRegion ?? Uri.tryParse(from)?.host} cause=leave(migration) '
+                'offered=${regions?.regions.map((r) => r.region).join(',') ?? ''} '
+                '-> ${moveTo == null ? 'none (rejoin the same url)' : gravixRegionOfUrl(moveTo, known: known) ?? Uri.tryParse(moveTo)?.host}',
+          );
+        }
         if (resuming) {
           _abortResume(GravixResumeRejectedException('Leave{RECONNECT} (${event.reason}) during the resume'));
           return;

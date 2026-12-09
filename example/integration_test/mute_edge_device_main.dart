@@ -128,6 +128,7 @@ Future<void> main() async {
   Future<bool> join({required bool publishMic}) async {
     final c0 = DateTime.now();
     final ok = await svc.connect(
+      // ignore: deprecated_member_use (test-fleet tooling: a test fleet url is dialled as given)
       url: cfg['url'] as String,
       token: cfg['token'] as String,
       publishMic: publishMic,

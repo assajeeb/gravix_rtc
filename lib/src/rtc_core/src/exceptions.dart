@@ -32,7 +32,26 @@ enum ConnectionErrorReason { NotAllowed, InternalError, Timeout }
 class ConnectException extends GravixRtcException {
   final ConnectionErrorReason reason;
   final int statusCode;
-  ConnectException(String msg, {required this.reason, this.statusCode = 0}) : super._(msg);
+
+  /// GRAVIX (0.15.0): a draining node's refusal names a region that may serve the join
+  /// (server 2026-12-09: 503, `X-Gravix-Refusal`, JSON `retry_region` / `retry_url`). A
+  /// candidate only: the region ladder tries it next if it is a fleet region it may use.
+  GravixRetryHint? gravixRetryHint;
+
+  ConnectException(String msg, {required this.reason, this.statusCode = 0, this.gravixRetryHint}) : super._(msg);
+}
+
+/// GRAVIX (0.15.0): what a draining node's 503 says about where to go instead (see
+/// `gravixParseRetryHint`). Both fields optional: the server omits them when it has no
+/// region list. [refusal] is the `X-Gravix-Refusal` header (`no_serving_node`).
+class GravixRetryHint {
+  final String? region;
+  final String? url;
+  final String? refusal;
+  const GravixRetryHint({this.region, this.url, this.refusal});
+
+  @override
+  String toString() => 'GravixRetryHint(region: $region, url: $url, refusal: $refusal)';
 }
 
 /// The url names a host of Gravix's RETIRED server deployment (the media server

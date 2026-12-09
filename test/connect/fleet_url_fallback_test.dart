@@ -20,6 +20,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_snapshot.dart';
 import 'package:gravix_rtc/src/backend/gravix_token_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:gravix_rtc/src/connect/gravix_auto_region.dart';
 import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_cache.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_join_wait.dart';
@@ -356,7 +357,21 @@ void main() {
       expect(log(), contains('join -> dac1 source=nearest'));
       final ladder = <String>[];
       expect(await service(ladder, refuse: {dac.url}).connect(url: blr.url, token: 'opaque'), isTrue);
-      expect(ladder, [dac.url, blr.url], reason: 'the given url is the fallback');
+      // 0.15.0: the directory's next region (server ranking: dac1, sgp1, blr1); the given url
+      // is the last rung
+      expect(ladder, [dac.url, sgp.url], reason: log());
+      // (the refused-region memory would start the next connect past dac1: a fresh start)
+      gravixForgetRefusedRegions();
+      final all = <String>[];
+      expect(await service(all, refuse: {dac.url, sgp.url}).connect(url: blr.url, token: 'opaque'), isTrue);
+      expect(all, [dac.url, sgp.url, blr.url], reason: 'the given url is the last fallback');
+      // rollback: the given url right after the pick, as 0.14.0
+      gravixForgetRefusedRegions();
+      GravixAutoRegion.enabled = false;
+      final before = <String>[];
+      expect(await service(before, refuse: {dac.url}).connect(url: blr.url, token: 'opaque'), isTrue);
+      GravixAutoRegion.restoreDefaults();
+      expect(before, [dac.url, blr.url], reason: 'the given url is the fallback');
       gate.complete();
     });
 
@@ -495,8 +510,17 @@ void main() {
       final engine = _DialEngine([WebSocketException('refused')]);
       final room = Room(engine: engine);
       await room.connect(fleetHost, 'opaque', connectOptions: const ConnectOptions(joinRetries: 0));
-      expect(engine.dialled, [dac.url, fleetHost], reason: log());
+      // 0.15.0: the next measured region, the app's url last (GravixAutoRegion)
+      expect(engine.dialled, [dac.url, sgp.url], reason: log());
       await room.dispose();
+      gravixForgetRefusedRegions();
+      GravixAutoRegion.enabled = false;
+      final old = _DialEngine([WebSocketException('refused')]);
+      final r0 = Room(engine: old);
+      await r0.connect(fleetHost, 'opaque', connectOptions: const ConnectOptions(joinRetries: 0));
+      GravixAutoRegion.restoreDefaults();
+      expect(old.dialled, [dac.url, fleetHost], reason: 'rollback: the given url');
+      await r0.dispose();
     });
 
     test('a room home region: the home rule', () async {

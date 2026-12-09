@@ -107,6 +107,12 @@ class _VideoTrackRendererState extends State<VideoTrackRenderer> {
   bool _rendererReadyForWeb = false;
   double? _aspectRatio;
   EventsListener<TrackEvent>? _listener;
+  // GRAVIX (0.15.0 round 6, phones2 fl-stall): the track [_listener] listens to, the latest
+  // attach (an older one that waited at the native gate gives way), and what is bound to what
+  VideoTrack? _listenerTrack;
+  int _attachGen = 0;
+  rtc.VideoRenderer? _boundRenderer;
+  rtc.MediaStream? _boundStream;
   // Used to compute visibility information
   late VideoTrackViewRegistration _viewRegistration;
 
@@ -170,6 +176,8 @@ class _VideoTrackRendererState extends State<VideoTrackRenderer> {
   void _releaseRenderer({required bool dispose}) {
     final renderer = _renderer;
     _renderer = null;
+    _boundRenderer = null;
+    _boundStream = null;
     try {
       renderer?.onResize = null;
       renderer?.srcObject = null;
@@ -207,23 +215,53 @@ class _VideoTrackRendererState extends State<VideoTrackRenderer> {
     super.dispose();
   }
 
+  /// GRAVIX (0.15.0 round 6, phones2 fl-stall 23:23:32): binds [stream] to the renderer unless it
+  /// is already bound there. By object identity, never by stream id: a resubscribed track's new
+  /// stream carries the same id (participant | track sid) and must still be bound.
+  void _bind(rtc.MediaStream stream) {
+    final renderer = _renderer;
+    if (renderer == null) return;
+    if (identical(_boundRenderer, renderer) && identical(_boundStream, stream) && identical(renderer.srcObject, stream)) {
+      return;
+    }
+    renderer.srcObject = stream;
+    _boundRenderer = renderer;
+    _boundStream = stream;
+  }
+
+  /// GRAVIX (0.15.0 round 6): an attach that waited at the native gate goes on only if it is still
+  /// the latest one and its track is still the widget's.
+  bool _attachCurrent(int gen, VideoTrack track) => mounted && gen == _attachGen && identical(widget.track, track);
+
   Future<void> _attach() async {
+    // GRAVIX (0.15.0 round 6, phones2 fl-stall): this runs on EVERY build (the FutureBuilder's
+    // future). It used to set srcObject each time: a rebuild while the server's offer removed
+    // the old receiver (the receive watcher's resubscribe; the old track still the widget's)
+    // waited at the gate below, then bound the stream native onRemoveTrack had just disposed
+    // ("RTCVideoRenderer::setSrcObject: MediaStream has been disposed"). Now a stream is bound
+    // once ([_bind]), and only by the latest attach of the widget's current track.
+    final gen = ++_attachGen;
+    final track = widget.track;
     // GRAVIX (0.7.1): setting srcObject runs getTransceivers() natively.
     await GravixNativeGate.afterRemoteSet(what: 'rendererAttach');
-    if (!mounted) return;
-    _renderer?.srcObject = widget.track.mediaStream;
-    await _listener?.dispose();
-    _listener = widget.track.createListener()
-      ..on<TrackStreamUpdatedEvent>((event) async {
-        await GravixNativeGate.afterRemoteSet(what: 'rendererAttach');
-        if (!mounted) return;
-        _renderer?.srcObject = event.stream;
-      })
-      ..on<LocalTrackOptionsUpdatedEvent>((event) {
-        if (!mounted) return;
-        // force recompute of mirror mode
-        setState(() {});
-      });
+    if (!_attachCurrent(gen, track)) return;
+    _bind(track.mediaStream);
+    if (!identical(_listenerTrack, track) || _listener == null) {
+      unawaited(_listener?.dispose());
+      _listenerTrack = track;
+      _listener = track.createListener()
+        ..on<TrackStreamUpdatedEvent>((event) async {
+          final gen = ++_attachGen;
+          await GravixNativeGate.afterRemoteSet(what: 'rendererAttach');
+          if (!_attachCurrent(gen, track)) return;
+          _bind(track.mediaStream);
+        })
+        ..on<LocalTrackOptionsUpdatedEvent>((event) {
+          if (!mounted) return;
+          // force recompute of mirror mode
+          setState(() {});
+        });
+    }
     _renderer?.onResize = () {
       if (mounted) {
         setState(() {
@@ -243,6 +281,7 @@ class _VideoTrackRendererState extends State<VideoTrackRenderer> {
       final ownsRenderer = _renderer is rtc.RTCVideoRenderer && !identical(_renderer, oldWidget.cachedRenderer);
       unawaited(_listener?.dispose());
       _listener = null;
+      _listenerTrack = null;
       _aspectRatio = null;
       _releaseRenderer(dispose: ownsRenderer && oldWidget.autoDisposeRenderer);
     }
@@ -259,6 +298,8 @@ class _VideoTrackRendererState extends State<VideoTrackRenderer> {
 
     if ([BrowserType.safari, BrowserType.firefox].contains(lkBrowser()) && oldWidget.key != widget.key) {
       _renderer?.srcObject = widget.track.mediaStream;
+      _boundRenderer = _renderer;
+      _boundStream = widget.track.mediaStream;
     }
   }
 

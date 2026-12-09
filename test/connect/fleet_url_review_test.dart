@@ -18,6 +18,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gravix_rtc/src/backend/gravix_token_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:gravix_rtc/src/connect/gravix_auto_region.dart';
 import 'package:gravix_rtc/src/connect/gravix_init_measure.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_cache.dart';
 import 'package:gravix_rtc/src/connect/gravix_region_join_wait.dart';
@@ -324,7 +325,20 @@ void main() {
         fleetUrl,
         script: [ConnectException('down', reason: ConnectionErrorReason.InternalError)],
       );
-      expect(dialled, [dac.url, fleetUrl], reason: log());
+      // 0.15.0: a failed dial (not a 401) walks the auto-region ladder: the directory's next
+      // region, the app's url last
+      expect(dialled.first, dac.url, reason: log());
+      expect(dialled[1], isNot(fleetUrl), reason: log());
+      expect(log(), contains('failover from=dac1 cause=connect -> '));
+      // rollback: the given url once, as 0.14.0
+      gravixForgetRefusedRegions();
+      GravixAutoRegion.enabled = false;
+      final before = await raw(
+        fleetUrl,
+        script: [ConnectException('down', reason: ConnectionErrorReason.InternalError)],
+      );
+      GravixAutoRegion.restoreDefaults();
+      expect(before, [dac.url, fleetUrl], reason: log());
       expect(log(), contains('cause=connect(ConnectException) -> given url fra1.gravixcloud.com once'));
     });
 
@@ -333,7 +347,7 @@ void main() {
       final svc = service(tried, fail: {dac.url: unauthorized()});
       expect(await svc.connect(url: fleetUrl, token: 'opaque', media: GravixRoomMedia.video), isTrue);
       expect(tried, [dac.url, fleetUrl], reason: log());
-      expect(log(), contains('ladder pick=dac1.example.test refused cause=unauthorized(401) -> the app url'));
+      expect(log(), contains('pick=dac1.example.test refused cause=not-allowed(401) -> the app url'));
     });
 
     test('the service ladder: the app url refuses too -> the join fails after exactly that one more dial', () async {
@@ -343,7 +357,7 @@ void main() {
       expect(tried, [dac.url, fleetUrl]);
     });
 
-    test('the ladder itself: only a 401, only on another rung than the app url, once', () async {
+    test('the ladder itself: a refusal, only on another rung than the app url, once', () async {
       final tried = <String>[];
       Future<void> attempt(String u) async {
         tried.add(u);
@@ -359,7 +373,7 @@ void main() {
         throwsA(isA<ConnectException>()),
       );
       expect(tried, ['a']);
-      // a 403 is a real refusal
+      // 0.15.0 round 2 (the JS core): a 403 on the SDK's pick also goes to the app url once
       tried.clear();
       await expectLater(
         gravixConnectWithLadder(
@@ -372,7 +386,7 @@ void main() {
         ),
         throwsA(isA<ConnectException>()),
       );
-      expect(tried, ['a']);
+      expect(tried, ['a', 'app']);
     });
   });
 

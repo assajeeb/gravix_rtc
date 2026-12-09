@@ -149,9 +149,13 @@ void gravixNoteRegionDirectory(
   List<String>? shortlist,
   DateTime? at,
   bool console = false,
+  // 0.15.0: the device time zone when this answer was fetched (gravixTimeZoneKey); a
+  // saved copy carries the zone it was saved in (the same-place rule)
+  String? timeZone,
 }) {
   if (regions.isEmpty) return;
   _lastDirectoryAt = at ?? DateTime.now();
+  _lastDirectoryTimeZone = timeZone;
   _lastDirectoryConsole = console;
   _mediaBySlug.clear();
   for (final r in regions) {
@@ -163,6 +167,11 @@ void gravixNoteRegionDirectory(
 
 DateTime? _lastDirectoryAt;
 bool _lastDirectoryConsole = false;
+String? _lastDirectoryTimeZone;
+
+/// 0.15.0: the device time zone the last region directory was fetched in (a saved copy:
+/// the zone it was saved in); null when not known (an older SDK's copy, a test).
+String? gravixLastRegionDirectoryTimeZone() => _lastRegions.isEmpty ? null : _lastDirectoryTimeZone;
 
 /// 0.13.0: the last region directory is the Gravix console's (see [gravixNoteRegionDirectory]).
 bool gravixLastRegionDirectoryIsConsole() => _lastRegions.isNotEmpty && _lastDirectoryConsole;
@@ -269,33 +278,44 @@ String? gravixRoomOfToken(String? token) {
 /// region wins and the session moves if the room turns out to carry video. With
 /// [gravixMediaAutoDetect] off, nothing declared is video. Logs the decision and
 /// its cause. Never demotes a declared video.
-GravixRoomMedia gravixJoinMedia({GravixRoomMedia? declared, bool enableVideo = false, String? token, String? room}) {
+GravixRoomMedia gravixJoinMedia({
+  GravixRoomMedia? declared,
+  bool enableVideo = false,
+  String? token,
+  String? room,
+  // 0.15.0: false for a look-ahead (the URL-free start url) that must not log twice
+  bool log = true,
+}) {
+  void step(String a, String b) {
+    if (log) GravixRegionLog.step(a, b);
+  }
+
   if (declared == GravixRoomMedia.video) {
-    GravixRegionLog.step('media', 'media=video cause=declared');
+    step('media', 'media=video cause=declared');
     return GravixRoomMedia.video;
   }
   final said = declared == null ? 'auto' : 'declared audio';
   if (declared == null && !gravixMediaAutoDetect) {
-    GravixRegionLog.step('media', 'media=video cause=default');
+    step('media', 'media=video cause=default');
     return GravixRoomMedia.video;
   }
   if (enableVideo) {
-    GravixRegionLog.step('media', 'media=video cause=enableVideo ($said)');
+    step('media', 'media=video cause=enableVideo ($said)');
     return GravixRoomMedia.video;
   }
   if (gravixMediaHintFromToken(token) == GravixRoomMedia.video) {
-    GravixRegionLog.step('media', 'media=video cause=token-grant-camera ($said)');
+    step('media', 'media=video cause=token-grant-camera ($said)');
     return GravixRoomMedia.video;
   }
   if (declared == GravixRoomMedia.audio) {
-    GravixRegionLog.step('media', 'media=audio cause=declared');
+    step('media', 'media=audio cause=declared');
     return GravixRoomMedia.audio;
   }
   if (gravixRoomHadVideo(room ?? gravixRoomOfToken(token))) {
-    GravixRegionLog.step('media', 'media=video cause=room-had-video');
+    step('media', 'media=video cause=room-had-video');
     return GravixRoomMedia.video;
   }
-  GravixRegionLog.step('media', 'media=audio cause=auto');
+  step('media', 'media=audio cause=auto');
   return GravixRoomMedia.audio;
 }
 

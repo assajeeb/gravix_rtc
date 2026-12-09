@@ -90,6 +90,7 @@ void main() {
     final svc = GravixRoomService();
     expect(
       await svc.connect(
+        // ignore: deprecated_member_use (test-fleet tooling: a test fleet url is dialled as given)
         url: _url,
         token: _token,
         publishMic: true,

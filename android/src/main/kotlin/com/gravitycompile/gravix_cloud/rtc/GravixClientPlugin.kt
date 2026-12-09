@@ -815,6 +815,41 @@ class GravixClientPlugin : FlutterPlugin, MethodCallHandler {
 
   override fun onMethodCall(@NonNull call: MethodCall, @NonNull result: Result) {
     when (call.method) {
+      "h264EvenLayers" -> {
+        // 0.15.0 round 4 (phones1 B2): every H.264 simulcast layer at an even size, in
+        // flutter_webrtc's own encoder factory (GxH264EvenLayers). Called before each video
+        // publish; idempotent. enabled=false (the rollback) leaves the wrappers passing through.
+        val on = call.argument<Boolean>("enabled") ?: true
+        GxH264EvenLayers.enabled = on
+        val plugin = flutterWebRTCPlugin
+        val handler = try {
+          plugin?.let { p ->
+            var c: Class<*>? = p.javaClass
+            var found: Any? = null
+            while (c != null && found == null) {
+              found = try {
+                c.getDeclaredField("methodCallHandler").apply { isAccessible = true }.get(p)
+              } catch (_: NoSuchFieldException) {
+                null
+              }
+              c = c.superclass
+            }
+            found
+          }
+        } catch (_: Throwable) {
+          null
+        }
+        val status = if (on) GxH264EvenLayers.install(handler) else "off"
+        GxH264EvenLayers.log(false, "H.264 even layers: $status")
+        result.success(status)
+      }
+
+      "timeZoneId" -> {
+        // 0.15.0: the IANA time-zone name for the SDK's region pick on a cold start
+        // (Dart's DateTime only gives an offset and an abbreviation such as "+06").
+        result.success(java.util.TimeZone.getDefault().id)
+      }
+
       "startVisualizer" -> {
         handleStartVisualizer(call, result)
       }

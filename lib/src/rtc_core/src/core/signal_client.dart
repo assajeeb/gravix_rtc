@@ -22,6 +22,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:logging/logging.dart' show Level;
+import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../events.dart';
@@ -41,6 +42,8 @@ import '../support/websocket/signal_isolate.dart' show GravixSignalIsolateRuntim
 import '../support/websocket/standby.dart';
 import '../types/other.dart';
 import '../utils.dart' show Utils, UriExt;
+import '../../../connect/gravix_auto_region.dart'
+    show gravixParseRetryHint, gravixReasonForHttpStatus; // GRAVIX (0.15.0)
 
 class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
   ConnectionState _connectionState = ConnectionState.disconnected;
@@ -192,6 +195,17 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
   @internal
   Duration? gravixNextDialTimeout;
 
+  /// GRAVIX (0.15.0 round 2): [gravixNextDialTimeout] is a region-ladder rung's share of the
+  /// connect budget: the dial AND the /rtc/validate request after a refused socket fit in it
+  /// (bounded separately, a rung could take twice its share). Once, like the timeout.
+  @internal
+  bool gravixNextDialIsRung = false;
+
+  /// GRAVIX (0.15.0): tests: answers the `/rtc/validate` request after a refused socket
+  /// instead of the network. Null: the real request.
+  @visibleForTesting
+  Future<http.Response> Function(Uri uri)? gravixValidateGet;
+
   /// GRAVIX (0.10.2, GravixRecoveryOptions.reconnectDialTimeout): the next [connect] only: no
   /// connection up within this, the dial gives up (a dial whose connection is up keeps its
   /// bounds). Where the connector cannot tell (web, unbounded), it caps the dial timeout.
@@ -248,6 +262,9 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
     gravixNextDialTimeout = null;
     final gravixWithin = gravixNextConnectWithin;
     gravixNextConnectWithin = null;
+    final rungBound = gravixNextDialIsRung && gravixDialTimeout != null;
+    gravixNextDialIsRung = false;
+    final rungWatch = Stopwatch()..start();
     gravixLastDialNoConnection = false;
     var dialTimeout = gravixDialTimeout ?? connectOptions.timeouts.connection;
     // GRAVIX (0.10.2): a connector that cannot see the connection come up gets a shorter timeout
@@ -496,20 +513,39 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
           forceSecure: rtcUri.isSecureScheme,
         );
 
-        final validateResponse = await sdkHttpGet(
-          validateUri,
-          headers: {'Authorization': 'Bearer $token'},
-          networkOptions: roomOptions.networkOptions,
-          // GRAVIX (2026-10-11): bounded like the dial (null: unbounded, 0.4.14)
-          timeout: gravixDialBound,
-        );
+        // GRAVIX (0.15.0 round 2): a ladder rung's validate gets what is left of its share
+        // (at least 1 s: the answer that names the drained region is short and near)
+        var validateBound = gravixDialBound;
+        if (rungBound) {
+          final left = gravixDialTimeout - rungWatch.elapsed;
+          validateBound = left < const Duration(seconds: 1) ? const Duration(seconds: 1) : left;
+        }
+        final validateGet = gravixValidateGet;
+        final validateResponse = validateGet != null
+            ? await validateGet(validateUri)
+            : await sdkHttpGet(
+                validateUri,
+                headers: {'Authorization': 'Bearer $token'},
+                networkOptions: roomOptions.networkOptions,
+                // GRAVIX (2026-10-11): bounded like the dial (null: unbounded, 0.4.14)
+                timeout: validateBound,
+              );
         if (validateResponse.statusCode != 200) {
+          final status = validateResponse.statusCode;
           finalError = ConnectException(
             validateResponse.body,
-            reason: validateResponse.statusCode >= 400
-                ? ConnectionErrorReason.NotAllowed
-                : ConnectionErrorReason.InternalError,
-            statusCode: validateResponse.statusCode,
+            // GRAVIX (0.15.0): which statuses refuse the token is the JS core's (401 / 403,
+            // a 404 "requested room does not exist"). Up to 0.14.0 every status >= 400 was
+            // NotAllowed, so a drained node answering a NEW room with 500 (selector
+            // ErrNoAvailableNodes) or 503 counted as a refused token and no region
+            // failover ran: the join just failed.
+            reason: gravixReasonForHttpStatus(status, validateResponse.body),
+            statusCode: status,
+            // GRAVIX (0.15.0 round 2): a draining node's 503 (X-Gravix-Refusal, JSON body)
+            // names a region that may serve this join; the ladder tries it next
+            gravixRetryHint: status >= 500
+                ? gravixParseRetryHint(validateResponse.body, refusal: validateResponse.headers['x-gravix-refusal'])
+                : null,
           );
         }
       } catch (error) {

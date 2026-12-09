@@ -178,9 +178,7 @@ class _MeetingHomeState extends State<_MeetingHome> {
   // benchmark passes); the call screen has the mode toggle.
   final _room = GravixRoomService(noiseSuppression: const GravixNoiseSuppressionOptions());
 
-  // Empty on purpose: the server url comes from the token response
-  // ({token, url}). Only a pasted token needs one typed here.
-  final _urlCtrl = TextEditingController();
+  // 0.15.0: no server url anywhere: the SDK picks the region from the token.
   final _roomCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
   final _tokenUrlCtrl = TextEditingController();
@@ -231,7 +229,6 @@ class _MeetingHomeState extends State<_MeetingHome> {
   }
 
   Future<void> _join() async {
-    final url = _urlCtrl.text.trim();
     final roomId = _roomCtrl.text.trim();
     final name = _nameCtrl.text.trim();
     if (roomId.isEmpty || name.isEmpty) {
@@ -248,17 +245,14 @@ class _MeetingHomeState extends State<_MeetingHome> {
       GravixAudioRouting.v2 = _audioRoutingV2;
 
       // No secret on the device: either a token you pasted, or a token from
-      // YOUR backend's endpoint (it holds the gateway secret and answers with
-      // {token, url}; the server url comes from that response). See
+      // YOUR backend's endpoint (it holds the gateway secret). Since 0.15.0 the
+      // SDK picks the region: no server url is needed. See
       // doc/MIGRATION_TOKEN_PROVIDER.md.
       final token = _tokenCtrl.text.trim();
       final tokenUrl = _tokenUrlCtrl.text.trim();
       final GravixTokenProvider provider;
       if (token.isNotEmpty) {
-        if (url.isEmpty) {
-          throw StateError('Enter the server url with a pasted token.');
-        }
-        provider = GravixTokenProvider.literal(token: token, url: url);
+        provider = GravixTokenProvider.literal(token: token);
       } else if (tokenUrl.isNotEmpty) {
         provider = GravixTokenProvider.endpoint(Uri.parse(tokenUrl));
       } else {
@@ -283,7 +277,7 @@ class _MeetingHomeState extends State<_MeetingHome> {
       );
       if (!ok) {
         throw StateError(
-          'Connect failed — check the server url/token in the logs.',
+          'Connect failed — check the token in the logs.',
         );
       }
       _meetingTitle = roomId;
@@ -307,7 +301,6 @@ class _MeetingHomeState extends State<_MeetingHome> {
 
   @override
   void dispose() {
-    _urlCtrl.dispose();
     _roomCtrl.dispose();
     _nameCtrl.dispose();
     _tokenUrlCtrl.dispose();
@@ -335,7 +328,6 @@ class _MeetingHomeState extends State<_MeetingHome> {
           );
         }
         return _Lobby(
-          urlCtrl: _urlCtrl,
           roomCtrl: _roomCtrl,
           nameCtrl: _nameCtrl,
           tokenUrlCtrl: _tokenUrlCtrl,
@@ -375,7 +367,6 @@ class _MeetingHomeState extends State<_MeetingHome> {
 
 class _Lobby extends StatelessWidget {
   const _Lobby({
-    required this.urlCtrl,
     required this.roomCtrl,
     required this.nameCtrl,
     required this.tokenUrlCtrl,
@@ -391,7 +382,6 @@ class _Lobby extends StatelessWidget {
     required this.onToggle,
   });
 
-  final TextEditingController urlCtrl;
   final TextEditingController roomCtrl;
   final TextEditingController nameCtrl;
   final TextEditingController tokenUrlCtrl;
@@ -445,18 +435,6 @@ class _Lobby extends StatelessWidget {
                       labelText: 'Display name',
                       hintText: 'e.g. Alice',
                       border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: urlCtrl,
-                    keyboardType: TextInputType.url,
-                    decoration: const InputDecoration(
-                      labelText: 'RTC server url',
-                      hintText: 'From your token endpoint',
-                      border: OutlineInputBorder(),
-                      helperText:
-                          'Needed only with a pasted token.',
                     ),
                   ),
                   const SizedBox(height: 12),

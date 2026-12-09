@@ -34,6 +34,7 @@ import 'package:uuid/uuid.dart';
 import '../core/engine.dart';
 import '../core/gravix_join_camera.dart';
 import '../core/gravix_join_mic.dart';
+import '../core/gravix_video_encoding.dart';
 import '../core/room.dart';
 import '../core/signal_client.dart';
 import '../core/gravix_pub_log.dart';
@@ -632,6 +633,10 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   Future<LocalTrackPublication<LocalVideoTrack>?> gravixPublishJoinCamera(GravixJoinCameraAttempt join) async {
     final run = _publishRunners.forJoinCamera.run(() async {
       if (join.isAborted) return null;
+      // GRAVIX (0.15.0 round 5, REVIEW3 item 3): the join camera is the first video publish of
+      // GravixRoomService / prejoin / joinCamera apps and skips gravixBeforeVideoPublish: install
+      // the even H.264 layers here too (Android; never throws; before the encoders exist)
+      await gravixApplyH264EvenLayers();
       if (getTrackPublicationBySource(TrackSource.camera) != null) {
         logger.fine('join camera: a camera is published already');
         join.releaseOffer(false);

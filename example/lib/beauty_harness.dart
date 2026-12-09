@@ -154,7 +154,14 @@ class _BeautyHarnessScreenState extends State<BeautyHarnessScreen> {
       canPublish: publisher || c.str('canPub') == '1',
     ));
     final tokenMs = sw.elapsedMilliseconds;
-    final ok = await _room.connect(url: creds.url, token: creds.token, enableVideo: publisher);
+    // Test-fleet tooling only: a url the token server sends (a test fleet) is dialled as given;
+    // none = token-only, the SDK picks the region.
+    final ok = await _room.connect(
+      // ignore: deprecated_member_use
+      url: creds.url.isEmpty ? null : creds.url,
+      token: creds.token,
+      enableVideo: publisher,
+    );
     final connectMs = sw.elapsedMilliseconds - tokenMs;
     // The camera publish can complete after connect() returns: wait for the local track.
     var publishedMs = -1;

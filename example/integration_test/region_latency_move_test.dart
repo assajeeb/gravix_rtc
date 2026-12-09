@@ -38,6 +38,7 @@ void main() {
     void log(String s) => debugPrint('LATMOVE +${DateTime.now().difference(t0).inMilliseconds}ms $s');
 
     final svc = GravixRoomService();
+    // ignore: deprecated_member_use (test-fleet tooling: a test fleet url is dialled as given)
     final ok = await svc.connect(url: _url, token: _token, homeRegion: _home, media: GravixRoomMedia.audio);
     expect(ok, isTrue, reason: 'join failed');
     final room = svc.room!;
@@ -80,6 +81,7 @@ void main() {
     void log(String s) => debugPrint('LATWAIT +${DateTime.now().difference(t0).inMilliseconds}ms $s');
     final handle = gravixStartRegionMeasurement(regionsUrl: _regionsUrl);
     final svc = GravixRoomService();
+    // ignore: deprecated_member_use (test-fleet tooling: a test fleet url is dialled as given)
     final ok = await svc.connect(url: _url, token: _token, homeRegion: _home, media: GravixRoomMedia.audio);
     expect(ok, isTrue, reason: 'join failed');
     final region = svc.room!.connectedRegion;

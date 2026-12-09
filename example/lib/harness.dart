@@ -177,7 +177,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
   final _lines = <String>[];
 
   static const _fields = <(String, String, bool)>[
-    ('wsUrl', 'ws url (paste-token mode)', false),
+    ('wsUrl', 'test-fleet ws url (optional; empty = the SDK picks)', false),
     ('token', 'pasted token', true),
     ('tokenUrl', 'token-provider url (your backend)', false),
     ('tokenHeader', 'token-provider header  "Name: value"', true),
@@ -356,9 +356,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
 
     final GravixTokenProvider built;
     if (_c.str('token').isNotEmpty) {
-      if (_c.str('wsUrl').isEmpty) {
-        throw StateError('a pasted token needs wsUrl');
-      }
+      // 0.15.0: a pasted token is enough (wsUrl only for a test fleet, dialled as given)
       built = GravixTokenProvider.literal(
         token: _c.str('token'),
         url: _c.str('wsUrl'),
@@ -377,7 +375,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
             : const {},
       );
     } else {
-      throw StateError('set token+wsUrl, or tokenUrl');
+      throw StateError('set token, or tokenUrl');
     }
     return _provider = built;
   }

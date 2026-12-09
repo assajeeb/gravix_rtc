@@ -56,6 +56,7 @@ import 'gravix_region_report.dart';
 import 'gravix_region_sampler_isolate.dart';
 import 'gravix_region_selection.dart';
 import 'gravix_region_shortlist.dart';
+import 'gravix_auto_region.dart' show gravixTimeZoneKey;
 import 'gravix_region_snapshot.dart';
 import '../gravix_log.dart';
 
@@ -324,7 +325,9 @@ class GravixSharedPrefsRegionListStore implements GravixRegionListStore {
   @override
   void write(String key, String value) {
     unawaited(
-      _prefs.setString(key, value).then((_) {}, onError: (Object e) => gravixDebugPrint('region list not persisted: $e')),
+      _prefs
+          .setString(key, value)
+          .then((_) {}, onError: (Object e) => gravixDebugPrint('region list not persisted: $e')),
     );
   }
 }
@@ -1014,6 +1017,16 @@ DateTime _savedDirectoryAt(GravixRegionListStore st, String key) {
   return DateTime.fromMillisecondsSinceEpoch(0);
 }
 
+// The device time zone the directory under [key] was saved in (0.15.0); null: unknown.
+String? _savedDirectoryZone(GravixRegionListStore st, String key) {
+  try {
+    final z = st.read('$key:tz');
+    return z == null || z.isEmpty ? null : z;
+  } catch (_) {
+    return null;
+  }
+}
+
 class _Track {
   _Track(this.entry, this.source);
   final GravixRegionUrl entry;
@@ -1076,6 +1089,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
 
   GravixRegionDirectory dir;
   DateTime? dirAt; // null: answered now
+  String? dirZone; // 0.15.0: the device time zone of the directory (saved copy: when saved)
   _EarlySampling? early;
   try {
     if (regionUrls != null) {
@@ -1113,6 +1127,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
               shortlist: d.shortlist,
               at: _savedDirectoryAt(st, key),
               console: gravixIsConsoleRegionsUrl(regionsUrl),
+              timeZone: _savedDirectoryZone(st, key),
             );
           }
         } catch (_) {
@@ -1130,6 +1145,10 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
           st.write(key, json.encode(dir.toJson()));
           // 0.12.5: when, so a copy read back later is not taken for a fresh answer
           st.write('$key:at', '${DateTime.now().millisecondsSinceEpoch}');
+          // 0.15.0: and where (the device time zone), for the 48 h same-place rule
+          final zone = gravixTimeZoneKey();
+          if (zone != null) st.write('$key:tz', zone);
+          dirZone = zone;
         }
       } catch (e) {
         // Gateway unreachable: the list this device saw last. Never on the join path.
@@ -1138,6 +1157,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
         if (d == null || d.regions.isEmpty) rethrow;
         dir = d;
         dirAt = _savedDirectoryAt(st, key);
+        dirZone = _savedDirectoryZone(st, key);
         early?.stop();
         early = null;
       }
@@ -1164,6 +1184,7 @@ Future<GravixRegionMeasurementResult> gravixMeasureRegions({
     shortlist: dir.shortlist,
     at: dirAt,
     console: regionsUrl != null && gravixIsConsoleRegionsUrl(regionsUrl),
+    timeZone: regionUrls != null ? null : dirZone,
   );
   final mediaLimited = [
     for (final r in dir.regions)

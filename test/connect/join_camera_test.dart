@@ -15,12 +15,14 @@
 // open after a failed join or a leave.
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:gravix_rtc/src/connect/gravix_join_phases.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/engine.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/gravix_join_camera.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/gravix_join_mic.dart';
+import 'package:gravix_rtc/src/rtc_core/src/core/gravix_video_encoding.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/room.dart';
 import 'package:gravix_rtc/src/rtc_core/src/core/signal_client.dart';
 import 'package:gravix_rtc/src/rtc_core/src/events.dart';
@@ -247,6 +249,24 @@ void main() {
   });
 
   group('on', () {
+    // 0.15.0 round 5 (REVIEW3 item 3): the join camera publish is the app's first video publish
+    // for GravixRoomService / prejoin / joinCamera apps; the even-layers hook must run there too
+    test('Android: the join camera publish asks the plugin for even H.264 layers', () async {
+      gravixH264EvenLayersAndroidOverride = true;
+      addTearDown(() => gravixH264EvenLayersAndroidOverride = null);
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final enabled = <Object?>[];
+      messenger.setMockMethodCallHandler(const MethodChannel('gravix_client'), (call) async {
+        if (call.method == 'h264EvenLayers') enabled.add((call.arguments as Map)['enabled']);
+        return call.method == 'h264EvenLayers' ? 'wrapped=2' : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(const MethodChannel('gravix_client'), null));
+      final r = makeRoom();
+      await r.connect('wss://blr1.example', 'tok', connectOptions: opts(), joinCamera: joinCam());
+      expect(await eventually(() => camPubs(r).length == 1), isTrue);
+      expect(enabled, [true], reason: 'once, before the camera\'s encoders exist');
+    });
+
     test('the publisher\'s FIRST offer carries the camera; AddTrack goes out before it; one offer', () async {
       final r = makeRoom();
       final failures = <GravixJoinCameraFailedEvent>[];

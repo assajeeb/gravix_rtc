@@ -111,4 +111,6 @@ dependencies {
 
     // Plain JUnit 4: JVM unit tests (RealFftTest) need no Android runtime.
     testImplementation("junit:junit:4.13.2")
+    // GxH264EvenLayersTest: libwebrtc's plain Java types (Settings, SimulcastVideoEncoderFactory)
+    testImplementation("io.github.webrtc-sdk:android:144.7559.09")
 }

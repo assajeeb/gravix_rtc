@@ -164,7 +164,6 @@ from its SFU: room connected at +888 ms after the tap, microphone live at +1814 
 
 ```dart
 final ok = await room.connect(
-  url: url,
   token: token,
   publishMic: true,
   publishMicOnJoin: true,           // only with the microphone permission granted
@@ -209,7 +208,7 @@ room.events.on<GravixJoinCameraFailedEvent>((e) {
   log('join camera not published: ${e.reason.name} ${e.error}');
 });
 await room.connect(
-  url,
+  '', // URL-free: the SDK picks the region (0.15.0)
   token,
   joinMicrophone: GravixJoinMicrophone(createTrack: () => LocalAudioTrack.create(micOptions)),
   joinCamera: GravixJoinCamera(

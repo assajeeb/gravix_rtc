@@ -33,6 +33,12 @@ class RemoteVideoTrack extends RemoteTrack with VideoTrack {
   }) : super(TrackType.VIDEO, source, stream, track, receiver: receiver);
 
   VideoReceiverStats? prevStats;
+
+  /// GRAVIX (0.15.0 round 6, R13): the track monitor's last stats poll: when, and whether it found
+  /// this track's inbound-rtp entry. Null before the first poll, or when the poll could not read
+  /// the subscriber pc (no pc, an empty answer, a failure): unknown.
+  @internal
+  ({DateTime at, bool found})? gravixInboundPoll;
   num? _currentBitrate;
   num? get currentBitrate => _currentBitrate;
 
@@ -48,7 +54,13 @@ class RemoteVideoTrack extends RemoteTrack with VideoTrack {
       return false;
     }
     try {
+      gravixInboundPoll = null;
       final stats = await getReceiverStats();
+      // GRAVIX (0.15.0 round 6, R13): the poll's outcome, for the receive watcher. Only a pc that
+      // answered with reports makes "no entry" a fact (phones2 W-1: reports=0/12 on a receiver
+      // that never had a packet); no pc / an empty answer stays unknown.
+      final total = gravixLastStatsTotal;
+      if (total != null && total > 0) gravixInboundPoll = (at: DateTime.now(), found: stats != null);
 
       if (stats != null && prevStats != null && receiver != null) {
         final bitrate = computeBitrateForReceiverStats(stats, prevStats);

@@ -1,0 +1,362 @@
+{
+ "about": "Shared auto-region vectors (SPEC.md). Each SDK turns every case into a test. Regions are slugs; hosts come from the SDK's own snapshot/directory. 'fail' lists regions whose join fails with the given cause. 'dial' is the exact expected sequence of regions dialled in ONE connect; 'result' is joined region or error. Round 3 (SPEC \u00a78): 'marked' = regions remembered bad 60 s after the connect; 'leave' = server leave while connected 'on' a region; 'watcher' = receive-watcher vectors.",
+ "cases": [
+  {
+   "id": "V1-cold-bd-no-url",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": null,
+   "measurement": null,
+   "fail": {},
+   "dial": [
+    "dac1"
+   ],
+   "result": "dac1"
+  },
+  {
+   "id": "V2-cold-bd-blr1-hint",
+   "tz": "Asia/Dhaka",
+   "url": "wss://blr1.gravixcloud.com",
+   "directory": null,
+   "measurement": null,
+   "fail": {},
+   "dial": [
+    "dac1"
+   ],
+   "result": "dac1"
+  },
+  {
+   "id": "V3-measured-wins",
+   "tz": "Asia/Dhaka",
+   "url": "wss://blr1.gravixcloud.com",
+   "directory": "server-ranked:dac1,blr1,sgp1",
+   "measurement": {
+    "dac1": 40,
+    "blr1": 90,
+    "sgp1": 70
+   },
+   "fail": {},
+   "dial": [
+    "dac1"
+   ],
+   "result": "dac1"
+  },
+  {
+   "id": "V4-drained-500",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1,sgp1",
+   "measurement": null,
+   "fail": {
+    "dac1": "http-500-or-ws-closed-no-status"
+   },
+   "dial": [
+    "dac1",
+    "blr1"
+   ],
+   "result": "blr1"
+  },
+  {
+   "id": "V5-drained-hint-url-is-the-drained-one",
+   "tz": "Asia/Dhaka",
+   "url": "wss://dac1.gravixcloud.com",
+   "directory": null,
+   "measurement": null,
+   "fail": {
+    "dac1": "http-500-or-ws-closed-no-status"
+   },
+   "dial": [
+    "dac1",
+    "blr1"
+   ],
+   "result": "blr1",
+   "note": "no regionUrls, no directory: ladder from the built-in snapshot (tz order)"
+  },
+  {
+   "id": "V6-auth-refused-no-failover",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1",
+   "measurement": null,
+   "fail": {
+    "dac1": "401"
+   },
+   "dial": [
+    "dac1"
+   ],
+   "result": "error:not-allowed"
+  },
+  {
+   "id": "V7-cancel-no-failover",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1",
+   "measurement": null,
+   "fail": {
+    "dac1": "cancelled"
+   },
+   "dial": [
+    "dac1"
+   ],
+   "result": "error:cancelled"
+  },
+  {
+   "id": "V8-max-three-rungs",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1,sgp1,fra1",
+   "measurement": null,
+   "fail": {
+    "dac1": "ws-closed-no-status",
+    "blr1": "signal-timeout",
+    "sgp1": "http-503"
+   },
+   "dial": [
+    "dac1",
+    "blr1",
+    "sgp1"
+   ],
+   "result": "error:last-cause"
+  },
+  {
+   "id": "V9-recently-failed-not-first",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1",
+   "measurement": null,
+   "prior": {
+    "dac1": "failed 20 s ago"
+   },
+   "fail": {},
+   "dial": [
+    "blr1"
+   ],
+   "result": "blr1"
+  },
+  {
+   "id": "V10-non-fleet-as-given",
+   "tz": "Asia/Dhaka",
+   "url": "wss://rtc.example.com",
+   "directory": "server-ranked:dac1,blr1",
+   "measurement": null,
+   "fail": {},
+   "dial": [
+    "wss://rtc.example.com"
+   ],
+   "result": "wss://rtc.example.com"
+  },
+  {
+   "id": "V11-saudi-cold",
+   "tz": "Asia/Riyadh",
+   "url": "wss://dac1.gravixcloud.com",
+   "directory": null,
+   "measurement": null,
+   "fail": {},
+   "dial": [
+    "doh1"
+   ],
+   "result": "doh1"
+  },
+  {
+   "id": "V12-server-ranking-beats-tz",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:sgp1,dac1",
+   "measurement": null,
+   "fail": {},
+   "dial": [
+    "sgp1"
+   ],
+   "result": "sgp1",
+   "note": "our server's ranking for the caller (e.g. VPN exit) wins over the tz table"
+  },
+  {
+   "id": "V13-reconnect-without-migration-no-move",
+   "on": "dac1",
+   "leave": {
+    "action": "RECONNECT",
+    "reason": "UNKNOWN",
+    "regions": [
+     "blr1"
+    ]
+   },
+   "dial": [
+    "dac1"
+   ],
+   "marked": [],
+   "note": "R1: only MIGRATION moves; normal reconnect to current region"
+  },
+  {
+   "id": "V14-migration-target-fails",
+   "on": "dac1",
+   "leave": {
+    "action": "RECONNECT",
+    "reason": "MIGRATION",
+    "regions": [
+     "blr1",
+     "sgp1"
+    ]
+   },
+   "fail": {
+    "blr1": "ws-closed-no-status"
+   },
+   "dial": [
+    "blr1",
+    "sgp1"
+   ],
+   "result": "sgp1",
+   "marked": [
+    "dac1",
+    "blr1"
+   ],
+   "note": "R2+R3: server order, never back to dac1; dac1 marked on the leave, blr1 marked because a later rung joined"
+  },
+  {
+   "id": "V15-migration-no-usable-target",
+   "on": "dac1",
+   "session": "video",
+   "leave": {
+    "action": "RECONNECT",
+    "reason": "MIGRATION",
+    "regions": [
+     "doh1"
+    ]
+   },
+   "regionMedia": {
+    "doh1": "audio-only"
+   },
+   "tz": "Asia/Dhaka",
+   "dial": [
+    "blr1"
+   ],
+   "result": "blr1",
+   "marked": [
+    "dac1"
+   ],
+   "note": "R2: doh1 skipped (media), then SDK ladder minus dac1"
+  },
+  {
+   "id": "V16-http-400-one-more-rung-no-mark",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1,sgp1",
+   "fail": {
+    "dac1": "http-400",
+    "blr1": "http-400"
+   },
+   "dial": [
+    "dac1",
+    "blr1"
+   ],
+   "result": "error:http-400",
+   "marked": [],
+   "note": "R4"
+  },
+  {
+   "id": "V17-404-room-stops",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1",
+   "fail": {
+    "dac1": "http-404-room-not-found"
+   },
+   "dial": [
+    "dac1"
+   ],
+   "result": "error:room-not-found",
+   "marked": [],
+   "note": "R4"
+  },
+  {
+   "id": "V18-no-status-marks-only-if-later-joins",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1,sgp1,fra1",
+   "fail": {
+    "dac1": "ws-closed-no-status",
+    "blr1": "signal-timeout",
+    "sgp1": "http-503"
+   },
+   "dial": [
+    "dac1",
+    "blr1",
+    "sgp1"
+   ],
+   "result": "error:last-cause",
+   "marked": [
+    "sgp1"
+   ],
+   "note": "R3 applied to V8: only the server-answered failure is marked"
+  },
+  {
+   "id": "V19-slow-first-rung",
+   "tz": "Asia/Dhaka",
+   "url": null,
+   "directory": "server-ranked:dac1,blr1",
+   "fail": {
+    "dac1": "signal-timeout-at-platform-slow-bound"
+   },
+   "dial": [
+    "dac1",
+    "blr1"
+   ],
+   "bounds": [
+    "platform-slow",
+    "5s"
+   ],
+   "result": "blr1",
+   "marked": [
+    "dac1"
+   ],
+   "note": "R5: rung 1 keeps the slow bound; one more 5 s rung allowed after a timeout even past 15 s; dac1 marked because blr1 joined (R3)"
+  },
+  {
+   "id": "V20-404-own-pick-dials-app-url-once",
+   "tz": "Asia/Dhaka",
+   "url": "wss://blr1.gravixcloud.com",
+   "directory": "server-ranked:dac1,sgp1",
+   "fail": {
+    "dac1": "http-404-room-not-found"
+   },
+   "dial": [
+    "dac1",
+    "blr1"
+   ],
+   "result": "blr1",
+   "marked": [],
+   "note": "R4a-2: SDK's own pick 404 -> app's Gravix URL once, nothing marked; not when the failing region is the token's own region"
+  }
+ ],
+ "watcher": [
+  {
+   "id": "W1-keyframe-spacing",
+   "expect": "disable, then re-enable >= 300 ms later; recovery judged 3 s after re-enable",
+   "rule": "R6"
+  },
+  {
+   "id": "W2-give-up-after-3-cycles",
+   "stuck": "forever (publisher Active, no bytes)",
+   "expect": "cycles at t=0, >=30 s later, >=120 s after that; then give-up, no more actions",
+   "rule": "R7"
+  },
+  {
+   "id": "W3-re-arm",
+   "after": "give-up",
+   "event": "server PAUSED->ACTIVE after a pause >= 5 s OR publisher mute/unmute OR track replaced OR foreground OR frames decode continuously >= 30 s",
+   "expect": "counter reset; a new stuck episode gets cycle 1 at once",
+   "rule": "R7 + R7-2"
+  },
+  {
+   "id": "W4-no-explicit-active",
+   "stream": "server never sends ACTIVE, not paused",
+   "stuck": "bytes flat 4 s",
+   "expect": "cycle 1 runs",
+   "rule": "R8"
+  },
+  {
+   "id": "W5-lifecycle",
+   "expect": "watcher starts on connect; disconnect cancels the watcher and every pending keyframe/resubscribe timer (no action after disconnect)",
+   "rule": "R9"
+  }
+ ]
+}

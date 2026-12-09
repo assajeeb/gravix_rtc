@@ -1,5 +1,91 @@
 # Changelog
 
+## 0.15.0 — 2026-12-10
+
+### Added
+- **URL-free connect.** `GravixRoomService.connect(token: …)` (and `Room.connectToken(token)`, a
+  token response `{token}` with no `url`, `GravixTokenProvider.local/literal` without `url`): the SDK
+  picks the region. Order: a fresh measurement, the warm home region, the server's `est_rtt_ms`, the
+  nearest region of the server-ranked directory kept on the device (reused up to 48 h in the same
+  time zone), the built-in region list ranked by the device time zone. A video join never lands on an
+  audio-only region.
+- **Region failover.** A join that fails with HTTP 5xx (a draining node's 500 / 503, a 503 with no
+  body too), a closed socket, DNS or a timeout tries the next region: at most 3 per join; a new
+  region starts only within 15 s of the join's start. Every region's dial keeps the slow-network
+  bounds of 0.14.0 (hedged dial, 30 s cap, 45 s ceiling) until a region timed out; after that,
+  regions get 5 s, and exactly one more region may start right after a timeout even past 15 s. A
+  401 / 403 / 404 "requested room does not exist" stops the join; any other 4xx (400, 409, 429)
+  allows one more region only. The app's own `disconnect()` never fails over. A region whose server
+  answered 5xx is ordered last for 60 s; a failure with no server answer (or a timeout) only once a
+  later region joined (a phone offline is no region's fault); a 4xx never. A draining node's 503
+  `retry_region` / `retry_url` is tried next. Log:
+  `[GravixRegion] failover from=dac1 cause=http-500 -> blr1`, `retryHint from=dac1 -> sgp1`.
+- **Reconnect failover.** A full reconnect of a fleet session whose join fails walks the same
+  ladder (same cap, budget, 60 s memory, retry hint) instead of asking the failed node for its
+  region list; a server answer (a draining node's 503) leaves at once. Log: `restartFailover`.
+- **Drain move.** Only a server leave `RECONNECT` with reason `MIGRATION` moves the call: to the
+  named regions in the server's order (skipping this one, regions refused lately and
+  regions that do not take the session's media, by the SDK's own entry), then the SDK's own ladder;
+  never back to the draining region, at most 3 regions. A target that fails moves on to the next.
+  When every target failed, the later reconnect attempts keep leaving the draining region out until
+  one of them joins.
+  A `MIGRATION` leave that names no region still moves (the SDK's own ladder without the draining
+  region). The draining region is remembered for 60 s on every such leave. Any other `RECONNECT` rejoins the
+  same region, as in 0.14.0. Log: `drainMove`, `drainFailover`.
+- **One time-zone table** shared with the JS SDK (`kGravixTimeZoneRegionOrder`). The device's IANA
+  zone name comes from the new native `timeZoneId` method (Android, iOS); the UTC offset until then.
+- **Remote video receive watcher** (`GravixStuckVideoRefresh`, the JS SDK's rules): a wanted, visible,
+  unmuted remote video whose bytes rise while no frame is decoded (3 s), whose bytes stop while the
+  server has not paused it (4 s), or whose track never arrives (6 s) is recovered without a rejoin:
+  a keyframe request (the track settings go disabled, then back 300 ms later: the SFU folds a
+  quicker pair into nothing), then, still stuck 3 s after the re-enable, a resubscribe (a new receive
+  stream and decoder). At most 3 cycles per track (at once, after 30 s, after 120 s more), then it
+  gives up on that track until frames decode again for 30 s without a break, the server resumes a
+  stream it had paused for at least 5 s, the publisher's mute changes, the track or subscription is
+  replaced, or the app returns to the foreground. A settings change the app (or adaptive stream)
+  makes during the 300 ms gap is held and goes out with the re-enable, so it cannot cancel the
+  keyframe request. Not in the background, not while reconnecting; a screen share gets 3x the times; it
+  stops with every pending step on disconnect. Log: `[GravixVideo] keyframe|resubscribe|give-up|re-arm`.
+  A rendered track (a `VideoTrackRenderer` shows it) whose stats poll finds no inbound-rtp entry at
+  all for 4 s (a new receive stream that never had a packet: a publisher that stopped sending
+  without a mute) counts as media-stuck too, with the same cycles and give-up (lines end
+  ` inbound=none`). The `[GravixVideo]` lines print to the device log like `[GravixPub]`.
+- `GravixRoomService.lastConnectError`.
+- `Room.connectToken(token, …)`: the token-only raw join (same as `Room.connect('', token, …)`).
+- **Even H.264 simulcast layers (Android).** A camera that only offers 800x600 gave 540x405 /
+  180x135 layers; Android's hardware H.264 encoder refuses odd sizes, so the layer fell off H.264
+  (libvpx) and H.264 viewers saw nothing. Each H.264 layer encoder now gets the size rounded down to
+  even (the picture scaled, at most 1 px). Log: `[GravixVideo] H.264 layer 540x405 is odd: encoding
+  540x404`. Switch: `GravixVideoEncoding.h264EvenLayers` (fake-tested only, no phone run yet).
+
+### Changed
+- **A Gravix url is only a hint.** `connect(url: 'wss://…gravixcloud.com', …)` still works; that url
+  is now the last rung of the ladder. Any other url is dialled exactly as given.
+- **HTTP 5xx from the signalling validate is no longer "not allowed".** Up to 0.14.0 every status
+  ≥ 400 ended the join (and every failover) as a refused token; a draining node's 500 now fails over.
+  Only 401 / 403 (and a 404 "requested room does not exist") refuse the token, as in the JS SDK.
+- **Deprecated:** `GravixRoomService.connect(url:)` and `GravixJoinTarget(url:)` (pass only the token).
+  `GravixJoinTarget.url` and `GravixJoinCredentials.url` are optional (empty = URL-free).
+- The raw `Room.connect(url, token)`: its `url` is deprecated (a positional parameter cannot carry
+  `@Deprecated`; the dartdoc says so). Use `Room.connectToken(token)`. When the SDK's pick is refused (any not-allowed answer, was
+  401 only) the given Gravix url is tried once; never for a URL-free join.
+- A token response without `url` is no longer malformed.
+- `VideoTrackRenderer` binds a track's stream once instead of on every rebuild, and an attach that
+  waited for a remote description binds only if its track is still the widget's. A rebuild while a
+  resubscribe removed the old receiver set the disposed stream (`RTCVideoRenderer::setSrcObject:
+  MediaStream has been disposed`).
+- The reported SDK version (join timeline, analytics, join url `version`) is 0.15.0.
+
+### Rollback (one call, at app start, before the first join)
+- `GravixAutoRegion.rollbackTo0140()` turns every 0.15.0 switch off: `GravixAutoRegion.enabled`,
+  `.autoFailover`, `.timeZonePick`, `.retryHint`, `.drainMove`, `.restartLadder`,
+  `GravixStuckVideoRefresh.enabled` and `GravixVideoEncoding.h264EvenLayers`. Joins, failover, reconnects, drains and remote video then behave
+  as in 0.14.0. One difference stays: a join with no url still dials the SDK's start region (with no
+  ladder); 0.14.0 needed a url there. `GravixAutoRegion.restoreDefaults()`,
+  `GravixStuckVideoRefresh.restoreDefaults()` and `GravixVideoEncoding.restoreDefaults()` turn
+  everything on again.
+- Single parts: any of the switches above `= false`.
+
 ## 0.14.0 — 2026-12-08
 
 ### Added
